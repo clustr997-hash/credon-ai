@@ -335,8 +335,19 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     question = re.sub(r"^Question:\s*", "", question).strip()
     question = question.split("--- Internal Analysis ---")[0].strip()
 
-    # 1. Try Credon Brain's built-in knowledge
-    brain_answer = credon_answer(question)
+    # Agent synthesis prompts are long work logs, not questions. Never match
+    # them against the hardcoded Knowledge Base — a fuzzy match (e.g. the
+    # "how to train an ai model" entry, score > 0.58) would return a canned,
+    # off-topic answer for the agent's final report. Skip to source
+    # synthesis / the honest fallback instead.
+    is_agent_synthesis = (
+        len(question) > 500
+        or "Work log:" in user_msg
+        or "Synthesize" in user_msg
+    )
+
+    # 1. Try Credon Brain's built-in knowledge (not for agent synthesis)
+    brain_answer = credon_answer(question) if not is_agent_synthesis else None
     if brain_answer:
         return brain_answer
 
@@ -369,7 +380,7 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
                 "snippet": content_match.group(1).strip()[:400] if content_match else "",
             })
 
-        brain_with_sources = credon_answer(question, sources=parsed_sources)
+        brain_with_sources = credon_answer(question, sources=parsed_sources) if not is_agent_synthesis else None
         if brain_with_sources:
             return brain_with_sources
 
@@ -381,7 +392,7 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     except Exception:
         web_sources = []
     if web_sources:
-        brain_with_web = credon_answer(question, sources=web_sources)
+        brain_with_web = credon_answer(question, sources=web_sources) if not is_agent_synthesis else None
         if brain_with_web:
             return brain_with_web
         source_points = "\n".join(
@@ -563,6 +574,13 @@ def _cloud_retry_candidates(chosen: str) -> list[str]:
     # providers, but keep explicit order for registry-less setups).
     for brand_id in _BRAND_CHAIN:
         _add(brand_id)
+
+    # DeepSeek is a working lane on this deployment (see /health/providers)
+    # but the mesh has no deepseek lane and _add() excludes it, so it was
+    # never tried. Append it last when its key is configured.
+    deepseek_model = _deepseek_default_model()
+    if _deepseek_api_key() and deepseek_model not in ordered:
+        ordered.append(deepseek_model)
     return ordered
 
 

@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -73,6 +74,33 @@ def _owner_email() -> str:
     return os.getenv("OWNER_EMAIL", "").strip().lower()
 
 
+# Guest (no-email) agent runs are allowed, but capped so one user_id
+# cannot burn through paid cloud keys: 10 runs per rolling hour.
+_GUEST_AGENT_LIMIT = 10
+_GUEST_AGENT_WINDOW_SEC = 3600
+_guest_agent_runs: dict[str, list[float]] = {}
+_guest_agent_lock = threading.Lock()
+
+
+def _check_guest_rate_limit(user_id: str, auth_email: str) -> None:
+    """Raise 429 if a guest user_id has exceeded the hourly agent cap.
+
+    Signed-in users (any non-empty email) are not capped here.
+    """
+    if auth_email.strip():
+        return
+    now = time.time()
+    with _guest_agent_lock:
+        runs = [t for t in _guest_agent_runs.get(user_id, []) if now - t < _GUEST_AGENT_WINDOW_SEC]
+        if len(runs) >= _GUEST_AGENT_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Guest agent limit reached (10 runs/hour). Sign in to continue.",
+            )
+        runs.append(now)
+        _guest_agent_runs[user_id] = runs
+
+
 def _is_owner(email: str) -> bool:
     owner = _owner_email()
     return bool(owner and email.strip().lower() == owner)
@@ -96,7 +124,9 @@ class AgentToolbox:
     def __init__(self, req: AgentRunRequest, ws: Path):
         self.req = req
         self.ws = ws
-        self.authenticated = bool(req.user_id.strip() and req.auth_email.strip())
+        # Guests (user_id only, no email) may use agent tools. Email is
+        # optional; unsafe tools stay owner-gated via unsafe_enabled.
+        self.authenticated = bool(req.user_id.strip())
         self.owner = _is_owner(req.auth_email)
         self.unsafe_enabled = _unsafe_tools_enabled(req)
 
@@ -130,6 +160,18 @@ class AgentToolbox:
         safe.write_text(content[:60000], encoding="utf-8")
         rel = str(safe.relative_to(self.ws))
         return {"path": rel, "size": safe.stat().st_size, "preview": content[:600], "modified": datetime.now(timezone.utc).isoformat()}
+
+    def write_file_bytes(self, path: str, data: bytes) -> dict[str, Any]:
+        """Write binary data (e.g. a generated PDF) into the workspace.
+
+        Text-only write_file must not be used for PDFs.
+        """
+        self._require("workspace_write")
+        safe = _safe_workspace_path(self.ws, path)
+        safe.parent.mkdir(parents=True, exist_ok=True)
+        safe.write_bytes(data)
+        rel = str(safe.relative_to(self.ws))
+        return {"path": rel, "size": safe.stat().st_size, "preview": f"[binary file, {len(data)} bytes]", "modified": datetime.now(timezone.utc).isoformat()}
 
     def run_command(self, command: list[str], timeout: int = 20) -> tuple[bool, str]:
         self._require("command_execute")
@@ -211,6 +253,147 @@ def _workspace_brief(ws: Path) -> str:
     return "Workspace files from earlier steps:\n" + "\n".join(lines[:12])
 
 
+# ── Exam prep ────────────────────────────────────────────────────
+_EXAM_PREP_KEYWORDS = (
+    "exam", "cheat-sheet", "cheat sheet", "quiz", "pyq",
+    "question paper", "revision",
+)
+
+
+def _is_exam_prep(goal: str) -> bool:
+    g = goal.lower()
+    return any(k in g for k in _EXAM_PREP_KEYWORDS)
+
+
+def _exam_prep_plan(goal: str) -> list[dict[str, Any]]:
+    """Forced plan for exam-prep goals — no model call to draft the plan.
+
+    1. Research the topics. 2. Synthesize cheat-sheet points + 10 quiz
+    Q&As as structured JSON. 3. Write files (the PDF step after the final
+    answer generates cheat-sheet.pdf + quiz.pdf from that JSON).
+    """
+    return [
+        {"id": 1, "kind": "research", "title": "Research the exam topics",
+         "detail": goal, "search_query": goal},
+        {"id": 2, "kind": "reason", "title": "Draft cheat-sheet and quiz",
+         "detail": (
+             "From the research above, write 8-12 cheat-sheet points and exactly "
+             "10 quiz questions with short answers. Output them ONLY as a JSON block: "
+             '{"cheat_sheet_points": ["..."], '
+             '"quiz": [{"question": "...", "answer": "..."}]}'
+         )},
+        {"id": 3, "kind": "code", "title": "Write cheat-sheet and quiz files",
+         "detail": "Files are generated from the structured cheat-sheet and quiz in the final PDF step; no Python needed for this step.",
+         "python_code": ""},
+    ]
+
+
+def _extract_exam_structured(text: str) -> tuple[list[str], list[dict[str, str]]]:
+    """Extract (cheat-sheet points, quiz Q&As) from agent output.
+
+    Primary: a JSON block {"cheat_sheet_points": [...], "quiz": [...]}.
+    Fallback: markdown bullets under a Cheat Sheet heading, and
+    numbered questions with an "Answer:" line under a Quiz heading.
+    Returns ([], []) when nothing usable is found.
+    """
+    parsed = _extract_json(text)
+    if isinstance(parsed, dict):
+        points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()]
+        quiz: list[dict[str, str]] = []
+        for item in (parsed.get("quiz") or []):
+            if not isinstance(item, dict):
+                continue
+            q = str(item.get("question") or "").strip()
+            a = str(item.get("answer") or "").strip()
+            if q:
+                quiz.append({"question": q[:400], "answer": a[:400]})
+        if points or quiz:
+            return points[:15], quiz[:10]
+
+    points: list[str] = []
+    quiz: list[dict[str, str]] = []
+    current_section = ""
+    current_q: dict[str, str] | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            if "cheat" in stripped.lower():
+                current_section = "sheet"
+            elif "quiz" in stripped.lower():
+                current_section = "quiz"
+            else:
+                current_section = ""
+            continue
+        if current_section == "sheet" and re.match(r"^([-*•]|\d+[.)])\s+", stripped):
+            points.append(re.sub(r"^([-*•]|\d+[.)])\s+", "", stripped)[:300])
+        elif current_section == "quiz":
+            m_q = re.match(r"^(?:Q\s*\d+|\d+)[.)]\s+(.+)", stripped)
+            m_a = re.match(r"^(?:Ans(?:wer)?)\s*[:\-]\s*(.+)", stripped, re.I)
+            if m_q:
+                if current_q:
+                    quiz.append(current_q)
+                current_q = {"question": m_q.group(1).strip()[:400], "answer": ""}
+            elif m_a and current_q:
+                current_q["answer"] = m_a.group(1).strip()[:400]
+    if current_q:
+        quiz.append(current_q)
+    return points[:15], quiz[:10]
+
+
+def _make_exam_pdfs(
+    req: AgentRunRequest, final_answer: str, tools: AgentToolbox, ws: Path,
+) -> tuple[list[dict[str, Any]], str]:
+    """Generate cheat-sheet + quiz PDFs from the final answer.
+
+    Returns (file infos, note). Never raises: on any failure it returns
+    ([], <reason>) and the markdown report still stands.
+    """
+    try:
+        from app.services.doc_generator import generate_cheat_sheet_pdf, generate_pyq_pdf
+    except Exception as exc:  # noqa: BLE001
+        return [], f"PDF generator unavailable: {exc}"
+
+    points, quiz = _extract_exam_structured(final_answer)
+    if len(points) < 3 or len(quiz) < 5:
+        # Second chance: one structured extraction call over the report.
+        struct_prompt = (
+            "You are extracting structured exam-prep data. Use ONLY the report below.\n"
+            f"Goal: {req.goal}\n\nReport:\n{final_answer[:6000]}\n\n"
+            "Return ONLY valid JSON, no markdown fences, no other text:\n"
+            '{"cheat_sheet_points": ["8-12 short points"], '
+            '"quiz": [{"question": "...", "answer": "..."}]} with exactly 10 quiz items.'
+        )
+        try:
+            parsed = _extract_json(generate_sync([{"role": "user", "content": struct_prompt}]) or "")
+            if isinstance(parsed, dict):
+                points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()][:15]
+                quiz = [
+                    {"question": str(item.get("question") or "").strip()[:400],
+                     "answer": str(item.get("answer") or "").strip()[:400]}
+                    for item in (parsed.get("quiz") or [])
+                    if isinstance(item, dict) and str(item.get("question") or "").strip()
+                ][:10]
+        except Exception as exc:  # noqa: BLE001
+            return [], f"structured extraction failed: {exc}"
+
+    if len(points) < 3 or len(quiz) < 5:
+        return [], f"could not extract enough cheat-sheet points ({len(points)}) / quiz questions ({len(quiz)}) from the final answer"
+
+    goal_lower = req.goal.lower()
+    subject = "Machine Learning" if "machine learning" in goal_lower else ""
+    title = req.goal.strip()[:80] or "Exam Prep"
+    try:
+        sheet_bytes = generate_cheat_sheet_pdf(title, points, subject)
+        quiz_bytes = generate_pyq_pdf(f"{title} — Quiz", quiz, subject)
+        infos = [
+            tools.write_file_bytes("cheat-sheet.pdf", sheet_bytes),
+            tools.write_file_bytes("quiz.pdf", quiz_bytes),
+        ]
+        return infos, f"generated cheat-sheet.pdf ({len(points)} points) + quiz.pdf ({len(quiz)} questions)"
+    except Exception as exc:  # noqa: BLE001
+        return [], f"PDF generation failed: {exc}"
+
+
 _PLAN_PROMPT = """You are Credon Agent, an autonomous AI engineer and researcher working inside a sandbox workspace.
 
 Break the user's goal into at most {n} concrete executable steps. Each step is one kind:
@@ -234,6 +417,8 @@ User goal: {goal}"""
 
 
 def _build_plan(goal: str, max_steps: int, context: str, ws: Path, is_follow_up: bool) -> list[dict[str, Any]]:
+    if _is_exam_prep(goal):
+        return _exam_prep_plan(goal)
     ws_block = _workspace_brief(ws)
     prompt = _PLAN_PROMPT.format(n=max_steps, goal=goal, context_block=context[:1500], ws_block=ws_block)
     raw = generate_sync([{"role": "user", "content": prompt}])
@@ -386,6 +571,14 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         elif step["kind"] == "code":
             code = step.get("python_code") or ""
             terminal.append("$ credon run python --sandboxed")
+            if _is_exam_prep(req.goal) and "file" in (step.get("title") or "").lower():
+                # Exam-prep write-files step: the PDFs are generated from the
+                # structured cheat-sheet/quiz after the final answer, so there
+                # is no Python to run here. Never report "no code" for it.
+                terminal.append("→ files generated from the structured cheat-sheet/quiz in the PDF step")
+                collected.append(f"### Code step: {step['title']}\nStatus: ok (deferred to PDF step)\n")
+                yield _sse({"type": "step_done", "step_id": sid, "ok": True, "terminal": terminal[-40:]})
+                continue
             ok = False
             out = err = ""
             if code.strip():
@@ -443,7 +636,25 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         "If slides were requested, structure the answer with '## Slide N:' sections. "
         "Do not mention internal steps; deliver a polished result."
     )
-    final_answer = generate_sync([{"role": "user", "content": final_prompt}])
+    final_system = (
+        "You are Credon Agent's final writer. Use ONLY the work log below as your source. "
+        "Stay strictly on the stated goal — do not introduce unrelated topics, even if they appear in the work log. "
+        "If the goal asks for a cheat-sheet and a quiz, produce exactly those sections: "
+        "'## Cheat Sheet' with 8-12 bullet points, then '## Quiz' with exactly 10 numbered questions, "
+        "each followed by its answer on the next line starting 'Answer:'."
+    )
+    final_answer = generate_sync([
+        {"role": "system", "content": final_system},
+        {"role": "user", "content": final_prompt},
+    ])
+
+    if _is_exam_prep(req.goal):
+        pdf_infos, pdf_note = _make_exam_pdfs(req, final_answer, tools, ws)
+        for info in pdf_infos:
+            created_files.append(info)
+            yield _sse(tools.event("workspace.write", "ok", f"wrote {info['path']}", files_changed=[info["path"]]))
+            yield _sse({"type": "file", "step_id": 0, "file": info})
+        yield _sse(tools.event("exam_pdfs", "ok" if pdf_infos else "error", pdf_note))
 
     report_info = tools.write_file(f"report-{datetime.now(timezone.utc).strftime('%H%M%S')}.md",
                                    f"# {req.goal}\n\n{final_answer}")
@@ -491,6 +702,7 @@ async def agent_run(body: AgentRunRequest):
     probe_ws = _workspace(body.user_id, body.session_id)
     if not AgentToolbox(body, probe_ws).authenticated:
         raise HTTPException(status_code=401, detail="Authenticated session required for agent tools")
+    _check_guest_rate_limit(body.user_id, body.auth_email)
     return StreamingResponse(
         _agent_stream(body),
         media_type="text/event-stream",

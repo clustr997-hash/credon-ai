@@ -68,6 +68,18 @@ def _strip_markdown(text: str) -> str:
     return text
 
 
+def _multi_cell_full(pdf: Any, h: float, text: str) -> None:
+    """Full-width multi_cell that works on fpdf2 2.x.
+
+    fpdf2's multi_cell defaults new_x to RIGHT, so a following
+    multi_cell(0, ...) would see zero available width and raise
+    "Not enough horizontal space to render a single character".
+    Reset x to the left margin first.
+    """
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(0, h, text)
+
+
 def generate_notes_pdf(
     title: str,
     content: str,
@@ -142,11 +154,11 @@ def generate_notes_pdf(
             if len(stripped) < 80 and not stripped.endswith((".", ",", ";")):
                 pdf.set_font("Helvetica", "B", 13)
                 pdf.ln(3)
-                pdf.multi_cell(0, 7, _safe_text(stripped))
+                _multi_cell_full(pdf, 7, _safe_text(stripped))
                 pdf.ln(1)
             else:
                 pdf.set_font("Helvetica", "", 11)
-                pdf.multi_cell(0, 6, _safe_text(stripped))
+                _multi_cell_full(pdf, 6, _safe_text(stripped))
 
     # Footer
     pdf.ln(10)
@@ -254,13 +266,13 @@ def generate_pyq_pdf(
         pdf.set_font("Helvetica", "B", 11)
         marks_str = f" [{marks} marks]" if marks else ""
         year_str = f" ({q_year})" if q_year else ""
-        pdf.multi_cell(0, 6, _safe_text(f"Q{i}.{marks_str}{year_str} {_strip_markdown(question_text)}"))
+        _multi_cell_full(pdf, 6, _safe_text(f"Q{i}.{marks_str}{year_str} {_strip_markdown(question_text)}"))
 
         # Answer (if provided)
         if answer:
             pdf.set_font("Helvetica", "", 10)
             pdf.set_text_color(60, 60, 60)
-            pdf.multi_cell(0, 5, _safe_text(f"Ans: {_strip_markdown(answer)}"))
+            _multi_cell_full(pdf, 5, _safe_text(f"Ans: {_strip_markdown(answer)}"))
             pdf.set_text_color(0, 0, 0)
 
         pdf.ln(4)

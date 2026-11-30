@@ -1116,7 +1116,7 @@ function ChatPage({ user, onSignOut, isGuest }: { user: User | null; onSignOut: 
       const r = await fetch(`${Core.API}/api/v1/agent/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: uid, session_id: currentSession, task: t }),
+        body: JSON.stringify({ user_id: uid, session_id: currentSession, goal: t, use_web: true, max_steps: 4, context: "", auth_email: user?.email ?? "" }),
       });
       if (!r.ok || !r.body) throw new Error("agent_unavailable");
       const reader = r.body.getReader();

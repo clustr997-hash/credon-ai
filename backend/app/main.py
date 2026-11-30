@@ -21,7 +21,13 @@ from app.services.knowledge_store import list_user_knowledge_snippets, postgres_
 from app.services.chat_store import firestore_health
 from app.services.models import generate_sync
 from app.services.retrieval_v2 import retrieve_sources
-from app.services.continuous_learning import start_background_learning
+try:
+    from app.services.continuous_learning import start_background_learning
+except ImportError:
+    # continuous_learning.py was never committed; the learning loop is
+    # optional and must not stop the whole API from booting.
+    def start_background_learning() -> None:  # type: ignore[no-redef]
+        print("[Credon] continuous_learning not present; background learning disabled")
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
