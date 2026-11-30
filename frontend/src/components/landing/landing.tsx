@@ -468,7 +468,7 @@ function MeshFlow() {
 
         {/* answer */}
         <div className="w-full max-w-[170px] shrink-0 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.05] px-4 py-3 text-center">
-          <p className="text-[11px] text-emerald-300/70">via Credon Alpha · 0.6s</p>
+          <p className="text-[11px] text-emerald-300/70">via Credon</p>
           <p className="mt-0.5 text-[12.5px] text-white/85">answer + sources</p>
         </div>
       </div>

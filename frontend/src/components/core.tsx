@@ -1082,8 +1082,8 @@ export function SettingsModal({ open, onClose, webSearch, setWebSearch, deepThin
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-lg bg-linear-to-br from-cyan-500 to-blue-600 flex items-center justify-center text-stone-900 dark:text-white font-bold text-sm shrink-0">C</div>
                 <div>
-                  <p className="text-sm font-semibold text-stone-900 dark:text-white">Credon Alpha 1</p>
-                  <p className="text-xs text-stone-500 dark:text-zinc-400">Multi-model AI with automatic routing &middot; Always picks the best model for your query</p>
+                  <p className="text-sm font-semibold text-stone-900 dark:text-white">Credon</p>
+                  <p className="text-xs text-stone-500 dark:text-zinc-400">One model — real answers, checked against live sources</p>
                 </div>
               </div>
             </div>
@@ -1228,7 +1228,7 @@ export function SettingsModal({ open, onClose, webSearch, setWebSearch, deepThin
           <div>
             <h3 className="text-sm font-medium text-stone-700 dark:text-zinc-300 mb-1">About</h3>
             <p className="text-xs text-stone-500 dark:text-zinc-500 leading-relaxed">
-              Credon AI is your intelligent assistant. It combines web search, multi-model reasoning, math solving, and image analysis to give you accurate, well-structured answers.
+              Credon AI is your intelligent assistant. It combines live web search, one real model, math solving, and image analysis to give you accurate, well-structured answers.
             </p>
           </div>
 

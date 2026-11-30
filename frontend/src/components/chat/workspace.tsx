@@ -42,6 +42,7 @@ import { AgentPanel, ScheduleDialog } from "./agent-panel";
 import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
+import { CredonAvatar } from "@/components/credon-avatar";
 import { DownloadsModal } from "@/components/modals/downloads-modal";
 import { ProfileModal, type MemoryProfile } from "@/components/modals/profile-modal";
 import { KnowledgeModal } from "@/components/modals/knowledge-modal";
@@ -183,13 +184,10 @@ export function Workspace() {
           prev.length
             ? prev
             : [
-                { id: "credon-alpha", label: "Credon Alpha", provider: "credon", description: "Fast, capable — the everyday default", default: true },
-                { id: "credon-alpha-reasoning", label: "Credon Alpha Reasoning", provider: "credon", description: "Thinks step by step for hard problems" },
-                { id: "credon-deep", label: "Credon Deep", provider: "credon", description: "Extended reasoning for hard research" },
-                { id: "credon-scout", label: "Credon Scout", provider: "credon", description: "Reads images and dense documents" },
+                { id: "credon", label: "Credon", provider: "credon", description: "One model — real answers, checked against live sources", default: true },
               ]
         );
-        setSelectedModel((prev) => prev || "credon-alpha");
+        setSelectedModel((prev) => prev || "credon");
       }
     });
 
@@ -893,7 +891,7 @@ export function Workspace() {
           next[idx] = {
             ...next[idx],
             text:
-              `### Route A · Credon Alpha\n\n${a || "…"}\n\n---\n\n### Route B · Credon Deep\n\n${b || "…"}`,
+              `### Route A · Direct\n\n${a || "…"}\n\n---\n\n### Route B · Step by step\n\n${b || "…"}`,
           };
         }
         return next;
@@ -1146,6 +1144,10 @@ export function Workspace() {
               <path d="M4 6h16M4 12h16M4 18h16" />
             </svg>
           </button>
+          <CredonAvatar size={26} thinking={streaming} />
+          <span className="truncate text-[13.5px] font-semibold" style={{ color: "var(--text)" }}>
+            Credon
+          </span>
           <span className="truncate text-[13.5px] font-medium" style={{ color: "var(--text-dim)" }}>
             {sessions.find((s) => s.session_id === currentSession)?.preview?.slice(0, 48) || (messages.length ? "Current chat" : "New chat")}
           </span>

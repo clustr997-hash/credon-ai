@@ -22,7 +22,7 @@ import {
   IconVolume,
   IconX,
 } from "./icons";
-import { CredonMark } from "@/components/logo";
+import { CredonAvatar } from "@/components/credon-avatar";
 
 const FEEDBACK_REASONS = [
   { id: "incorrect", label: "Incorrect" },
@@ -307,7 +307,7 @@ export function ChatMessage({
   return (
     <div className="message-bubble group pr-10">
       <div className="mb-2 flex items-center gap-2">
-        <CredonMark size={22} />
+        <CredonAvatar size={26} thinking={message.streaming} />
         <span className="text-[13px] font-semibold tracking-tight">Credon</span>
         {message.confidence && !message.streaming && (
           <span
@@ -507,7 +507,7 @@ function IconImageFallback() {
 export function TypingIndicator({ stage }: { stage: string }) {
   return (
     <div className="message-bubble flex items-center gap-2.5 py-1">
-      <CredonMark size={22} animate />
+      <CredonAvatar size={24} thinking />
       <span className="shimmer-text text-[13.5px]">{stage}</span>
       <span className="flex gap-1">
         <span className="pulse-dot h-1 w-1 rounded-full bg-[var(--accent)]" />
@@ -547,8 +547,11 @@ export function EmptyStateHero({
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 pb-24">
-      <CredonMark size={44} animate />
-      <h1 className="anim-fade-up mt-6 text-balance text-center font-display text-[32px] leading-tight tracking-tight md:text-[42px]">
+      <CredonAvatar size={68} />
+      <p className="anim-fade-up mt-5 text-center text-[14px]" style={{ color: "var(--text-dim)" }}>
+        Hi, I&apos;m Credon — ask me anything, or give me a job.
+      </p>
+      <h1 className="anim-fade-up mt-3 text-balance text-center font-display text-[32px] leading-tight tracking-tight md:text-[42px]">
         {greeting}{name ? `, ${name}` : ""}.
         <br />
         <em className="italic" style={{ color: "var(--accent-text)" }}>

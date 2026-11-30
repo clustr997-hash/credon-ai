@@ -98,11 +98,11 @@ KNOWLEDGE_BASE: dict[str, dict[str, str]] = {
         "thinking": "User asking about capabilities. Listing all major features. High confidence — describing own functionality.",
     },
     "who are you": {
-        "answer": "I'm **Credon AI** — an intelligent research assistant built to think, search, and learn.\n\n### What Makes Me Different:\n- **I think first**: I analyze questions before answering, showing my reasoning\n- **I search smart**: Web search with multiple fallback providers\n- **I learn**: Every conversation makes me smarter\n- **I'm honest**: I tell you my confidence level and cite sources\n- **I speak naturally**: Like talking to a smart friend, not a robot\n\n### My Model:\n**Credon Alpha 1** — an adaptive routing engine that combines multiple AI technologies for the best possible answer.\n\n**You might also want to know:**\n- What technology powers Credon AI?\n- How does Credon learn from conversations?\n- What topics are you best at?",
+        "answer": "I'm **Credon AI** — an intelligent research assistant built to think, search, and learn.\n\n### What Makes Me Different:\n- **I think first**: I analyze questions before answering, showing my reasoning\n- **I search smart**: Web search with multiple fallback providers\n- **I learn**: Every conversation makes me smarter\n- **I'm honest**: I tell you my confidence level and cite sources\n- **I speak naturally**: Like talking to a smart friend, not a robot\n\n### My Model:\n**Credon** — one real model, backed by DeepSeek, with live web search.\n\n**You might also want to know:**\n- What technology powers Credon AI?\n- How does Credon learn from conversations?\n- What topics are you best at?",
         "thinking": "Identity question. Describing Credon AI's unique features and approach.",
     },
     "what is credon ai": {
-        "answer": "**Credon AI** is an intelligent research assistant that combines multiple AI technologies into one cohesive experience.\n\n### Key Features:\n- **Adaptive Model Routing**: Automatically picks the best AI model for each question\n- **Web Search Integration**: Searches multiple providers with automatic fallbacks\n- **Thinking & Reasoning**: Shows its thought process transparently\n- **Self-Learning**: Gets smarter with every conversation\n- **Math Support**: Step-by-step solutions with LaTeX rendering\n- **Code Generation**: Helps write and debug code\n- **Multi-language**: Works in English and Hinglish\n\n### Model: Credon Alpha 1\nAn adaptive engine that routes queries intelligently — simple questions get fast answers, complex ones get deep reasoning.\n\n**You might also want to know:**\n- How does Credon AI's thinking work?\n- What models power Credon?\n- How can I get the best answers from Credon?",
+        "answer": "**Credon AI** is an intelligent research assistant that combines multiple AI technologies into one cohesive experience.\n\n### Key Features:\n- **One model**: Credon — a single real model, no fake model list\n- **Web Search Integration**: Searches multiple providers with automatic fallbacks\n- **Thinking & Reasoning**: Shows its thought process transparently\n- **Self-Learning**: Gets smarter with every conversation\n- **Math Support**: Step-by-step solutions with LaTeX rendering\n- **Code Generation**: Helps write and debug code\n- **Multi-language**: Works in English and Hinglish\n\n### Model: Credon\nOne real model, backed by DeepSeek, with live web search.\n\n**You might also want to know:**\n- How does Credon AI's thinking work?\n- What models power Credon?\n- How can I get the best answers from Credon?",
         "thinking": "User asking about Credon AI itself. Covering features, capabilities, and architecture.",
     },
     # ─── Math ───
@@ -444,6 +444,15 @@ def learn_from_conversation(question: str, answer: str, confidence: str = "mediu
         "building a comprehensive response",
         "here's what i found about",
         "huntington ingalls",  # Specific bad example
+        # Honest fallbacks are not knowledge — never learn "I couldn't
+        # answer this" as the answer to a question (it would teach Credon
+        # that Paris has no capital, etc.).
+        "wasn't able to find",
+        "couldn't verify",
+        "couldn't find sources",
+        "i used internal fallback",
+        "reliable context for this exact request is still limited",
+        "the model wasn't available",
     ]
     if any(marker in answer.lower() for marker in blocked_answer_markers):
         return
@@ -677,34 +686,40 @@ def credon_answer(
 
     q_terms = _key_terms(q_norm)
 
-    # 2. Multi-strategy knowledge matching with relevance guard
+    # 2. Multi-strategy knowledge matching with relevance guard.
+    # The hardcoded knowledge base is a handful of hand-written entries.
+    # It may only answer short, near-exact questions. A long or factual
+    # question must go to the real model (or an honest "couldn't verify"
+    # answer) — fuzzy-matching it to a canned entry is how Credon used
+    # to return confident, off-topic answers.
     best_match = None
     best_score = 0.0
 
-    for key, entry in KNOWLEDGE_BASE.items():
-        key_terms = _key_terms(key)
-        term_overlap = len(q_terms & key_terms) if q_terms and key_terms else 0
+    if len(q) <= 140:
+        for key, entry in KNOWLEDGE_BASE.items():
+            key_terms = _key_terms(key)
+            term_overlap = len(q_terms & key_terms) if q_terms and key_terms else 0
 
-        # For content queries, skip entries with no meaningful term overlap.
-        if q_terms and term_overlap == 0:
-            continue
+            # For content queries, skip entries with no meaningful term overlap.
+            if q_terms and term_overlap == 0:
+                continue
 
-        # Strategy 1: Direct similarity
-        sim = _similarity(q_norm, key)
-        if sim > best_score:
-            best_score = sim
-            best_match = entry
-
-        # Strategy 2: Keyword overlap (NEW)
-        q_words = set(q_norm.split())
-        key_words = set(key.split())
-        overlap = len(q_words & key_words)
-        keyword_score = overlap / max(len(key_words), 1)
-
-        if keyword_score > 0.5 and overlap >= 2:
-            if keyword_score > best_score:
-                best_score = keyword_score
+            # Strategy 1: Direct similarity
+            sim = _similarity(q_norm, key)
+            if sim > best_score:
+                best_score = sim
                 best_match = entry
+
+            # Strategy 2: Keyword overlap (NEW)
+            q_words = set(q_norm.split())
+            key_words = set(key.split())
+            overlap = len(q_words & key_words)
+            keyword_score = overlap / max(len(key_words), 1)
+
+            if keyword_score > 0.5 and overlap >= 2:
+                if keyword_score > best_score:
+                    best_score = keyword_score
+                    best_match = entry
 
     # Keep threshold moderate but enforce relevance through term overlap guard above.
     if best_match and best_score > 0.58:

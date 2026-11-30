@@ -1,4 +1,4 @@
-"""Credon Alpha 1 — Multi-model Orchestration Engine.
+"""Credon — Single-model Orchestration Engine.
 
 This is the core intelligence behind Credon AI's "Adaptive Routing Engine".
 Instead of using a single model, Credon queries multiple AI models in parallel,
@@ -11,7 +11,7 @@ Flow:
 4. Post-evaluate for coherence and factual consistency
 5. Return the final answer
 
-The user never sees which model was used — they just see "Credon Alpha 1".
+The user never sees which provider is behind it — they just see "Credon".
 """
 
 from __future__ import annotations
@@ -145,9 +145,11 @@ def _classify_intent(query: str) -> IntentType:
         return IntentType.MATH_QUESTION
     if re.search(r"\b(code|debug|bug|fix|python|javascript|java|c\+\+|typescript|sql|function|api|compile|refactor)\b", q):
         return IntentType.CODING_TASK
-    if re.search(r"\b(latest|news|trend|what is|explain|compare|research|source|evidence|history|facts?)\b", q):
-        return IntentType.FACTUAL_KNOWLEDGE
-    return IntentType.GENERAL_CHAT
+    # Everything else is a factual question for the real model — NOT a
+    # greeting. The old default (GENERAL_CHAT) made orchestrate_sync reply
+    # "Hey there! How can I help?" to real questions like "how do I train
+    # an AI model from scratch?".
+    return IntentType.FACTUAL_KNOWLEDGE
 
 
 def _general_chat_reply(query: str) -> str:
@@ -203,12 +205,12 @@ def orchestrate_sync(
                 except Exception:
                     continue
     except Exception as exc:
-        print(f"[Credon Alpha] Parallel query error: {exc}")
+        print(f"[Credon] Parallel query error: {exc}")
 
     elapsed = round(time.time() - t0, 2)
 
     if not results:
-        print(f"[Credon Alpha] No parallel results in {elapsed}s, falling back to sequential")
+        print(f"[Credon] No parallel results in {elapsed}s, falling back to sequential")
         return _single_model_sync(messages, model=model_hint)
 
     # Score all results
@@ -233,7 +235,7 @@ def orchestrate_sync(
             best_score = scored[1][0]
 
     print(
-        f"[Credon Alpha] Selected {best_model} "
+        f"[Credon] Selected {best_model} "
         f"(score={best_score:.2f}) from {len(results)} models in {elapsed}s"
     )
 

@@ -30,53 +30,42 @@ class ModelInfo:
     default: bool = False
 
 
-# ── Credon model family (user-facing) ───────────────────────────
-# Each brand id maps to a free-tier endpoint internally. The UI only
-# ever sees the Credon name — provider routing stays server-side.
+# ── Credon model: exactly ONE ────────────────────────────────────
+# Credon is one model, not a family of renamed models. It is backed by
+# DeepSeek (the only cloud provider with a working key on this deployment).
+# Old brand ids (credon-alpha, credon-deep, credon-scout, ...) are mapped
+# to "credon" so stale frontend selections keep working.
 BRAND_MODELS: dict[str, dict[str, str]] = {
-    "credon-alpha": {
-        "provider": "groq",
-        "api_model": "llama-3.3-70b-versatile",
-        "label": "Credon Alpha",
-        "description": "Fast, capable — the everyday default",
-    },
-    "credon-alpha-reasoning": {
-        "provider": "groq",
-        "api_model": "openai/gpt-oss-120b",
-        "label": "Credon Alpha Reasoning",
-        "description": "Thinks step by step — math, logic, code",
-    },
-    "credon-alpha-flash": {
-        "provider": "groq",
-        "api_model": "openai/gpt-oss-20b",
-        "label": "Credon Alpha Flash",
-        "description": "Quickest replies for simple tasks",
-    },
-    "credon-deep": {
-        "provider": "openrouter",
-        "api_model": "deepseek/deepseek-r1:free",
-        "label": "Credon Deep",
-        "description": "Extended reasoning for hard research",
-    },
-    "credon-scout": {
-        "provider": "gemini",
-        "api_model": "gemini-2.5-flash",
-        "label": "Credon Scout",
-        "description": "Multimodal — reads images and dense documents",
+    "credon": {
+        "provider": "deepseek",
+        "api_model": "deepseek-reasoner",
+        "label": "Credon",
+        "description": "One model — real answers, checked against live sources",
     },
 }
 
-_BRAND_CHAIN = [
-    "credon-alpha",
-    "credon-alpha-reasoning",
-    "credon-alpha-flash",
-    "credon-deep",
-    "credon-scout",
-]
+# Old brand ids → the single model (backwards compatibility only).
+_LEGACY_MODEL_IDS: dict[str, str] = {
+    "credon-alpha": "credon",
+    "credon-alpha-reasoning": "credon",
+    "credon-alpha-flash": "credon",
+    "credon-deep": "credon",
+    "credon-scout": "credon",
+}
+
+_BRAND_CHAIN = ["credon"]
+
+
+def normalize_model_id(model: str | None) -> str:
+    """Map any model id (including stale/legacy ones) to the single model."""
+    if not model:
+        return "credon"
+    mid = model.strip()
+    return _LEGACY_MODEL_IDS.get(mid, "credon" if mid.startswith("credon") else mid)
 
 
 def _brand_entry(model: str) -> dict[str, str] | None:
-    return BRAND_MODELS.get(model)
+    return BRAND_MODELS.get(normalize_model_id(model))
 
 
 def _static_models_from_brands() -> list[ModelInfo]:
@@ -88,7 +77,7 @@ def _static_models_from_brands() -> list[ModelInfo]:
                 entry["label"],
                 entry["provider"],
                 entry["description"],
-                default=brand_id == "credon-alpha",
+                default=brand_id == "credon",
             )
         )
     return models
@@ -193,7 +182,12 @@ def _cloud_api_model(model: str) -> str:
         return model.split("/", 1)[1] if "/" in model[5:] else model[5:]
     brand = _brand_entry(model)
     if brand:
+        # Honour DEEPSEEK_MODEL env override for the single model.
+        if brand["provider"] == "deepseek":
+            return _deepseek_default_model()
         return brand["api_model"]
+    if model.startswith("deepseek"):
+        return model
     if ":" in model and model.split(":", 1)[0] in {"groq", "or", "gem"}:
         return model.split(":", 1)[1]
     return model
@@ -245,23 +239,8 @@ def list_available_models() -> list[dict[str, Any]]:
 
 
 def default_model() -> str:
-    """Best default: the Credon brand model whose provider has a key,
-    in family priority order."""
-    for brand_id in _BRAND_CHAIN:
-        entry = BRAND_MODELS[brand_id]
-        api_key, _ = _provider_credentials(entry["provider"])
-        if api_key:
-            return brand_id
-
-    mode = _runtime_mode()
-    if mode != "cloud":
-        env = os.getenv("OLLAMA_MODEL")
-        if env:
-            return env
-    for m in _STATIC_MODELS:
-        if m.default:
-            return m.id
-    return next((m.id for m in _STATIC_MODELS), "credon-alpha")
+    """There is exactly one model: Credon (DeepSeek-backed)."""
+    return "credon"
 
 
 # ── Generation helpers ───────────────────────────────────────────
@@ -319,11 +298,34 @@ def _is_ollama_available(model: str | None = None) -> bool:
     return bool(available)
 
 
+def _is_deterministic_short(question: str) -> bool:
+    """True only for greetings / simple math / very short fixed phrases.
+
+    The hardcoded Brain knowledge base may answer ONLY these. A factual
+    question — however short — must go to the real model or to an honest
+    "I couldn't verify this" answer, never to a fuzzy-matched canned entry.
+    """
+    q = question.strip().lower()
+    if not q or len(q) > 80:
+        return False
+    if re.fullmatch(r"(hi|hello|hey|hii+|yo|good (morning|afternoon|evening|night)|thanks?|thank you|bye|ok|okay)[!.? ]*", q):
+        return True
+    # Simple arithmetic, e.g. "12 + 8" / "what is 15*3?"
+    if re.search(r"\d+\s*[+\-*/^%]\s*\d+", q):
+        return True
+    return False
+
+
 def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
-    """Built-in intelligence when Ollama is not available.
-    Uses Credon Brain's knowledge base + web sources.
-    NEVER mentions being limited, in lite mode, or having issues."""
-    from .credon_brain import credon_answer
+    """Last resort when the real model is unavailable.
+
+    Rules: the model is tried first by the caller. Here we may (a) answer
+    a greeting / simple maths deterministically, (b) summarise real web
+    sources with their URLs, or (c) say honestly that we could not verify
+    an answer. We NEVER return a fuzzy-matched canned knowledge-base
+    answer for a factual question.
+    """
+    from .credon_brain import credon_answer, _answer_from_sources_improved
 
     user_msg = ""
     for m in messages:
@@ -346,12 +348,13 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         or "Synthesize" in user_msg
     )
 
-    # 1. Try Credon Brain's built-in knowledge (not for agent synthesis)
-    brain_answer = credon_answer(question) if not is_agent_synthesis else None
-    if brain_answer:
-        return brain_answer
+    # 1. Deterministic short answers only (greeting / simple maths).
+    if not is_agent_synthesis and _is_deterministic_short(question):
+        brain_answer = credon_answer(question)
+        if brain_answer:
+            return brain_answer
 
-    # 2. Extract source content and synthesize
+    # 2. Extract source content and synthesize from the sources only.
     sources_text = ""
     if "--- Sources ---" in user_msg:
         sources_text = user_msg.split("--- Sources ---")[1].strip()
@@ -380,9 +383,10 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
                 "snippet": content_match.group(1).strip()[:400] if content_match else "",
             })
 
-        brain_with_sources = credon_answer(question, sources=parsed_sources) if not is_agent_synthesis else None
-        if brain_with_sources:
-            return brain_with_sources
+        if not is_agent_synthesis and parsed_sources:
+            synthesised = _answer_from_sources_improved(question, parsed_sources, "en")
+            if synthesised:
+                return synthesised
 
     # 3. DuckDuckGo web fallback when local/cloud generation and Credon Brain do not have enough context.
     try:
@@ -392,9 +396,10 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     except Exception:
         web_sources = []
     if web_sources:
-        brain_with_web = credon_answer(question, sources=web_sources) if not is_agent_synthesis else None
-        if brain_with_web:
-            return brain_with_web
+        if not is_agent_synthesis:
+            synthesised = _answer_from_sources_improved(question, web_sources, "en")
+            if synthesised:
+                return synthesised
         source_points = "\n".join(
             f"- **{src.get('title') or 'Source'}**: {(src.get('snippet') or '').strip()[:220]}"
             for src in web_sources[:3]
@@ -433,7 +438,7 @@ def generate_stream(
     model: str | None = None,
 ) -> Generator[str, None, None]:
     """Stream tokens with deterministic fallback: selected → cloud → local → Brain."""
-    chosen = model or default_model()
+    chosen = normalize_model_id(model) if model else default_model()
     mode = _runtime_mode()
 
     cloud_candidates = _cloud_retry_candidates(chosen)
@@ -498,7 +503,7 @@ def generate_sync(
     model: str | None = None,
 ) -> str:
     """Synchronous generation with deterministic fallback: selected → cloud → local → Brain."""
-    chosen = model or default_model()
+    chosen = normalize_model_id(model) if model else default_model()
     mode = _runtime_mode()
 
     for candidate in _cloud_retry_candidates(chosen):
@@ -537,51 +542,16 @@ def generate_sync(
 
 
 def _cloud_retry_candidates(chosen: str) -> list[str]:
-    """Score-ordered failover across the Credon Unlimited Mesh.
+    """One model, one lane: Credon on DeepSeek.
 
-    The chosen brand model goes first; remaining lanes are ordered by the
-    mesh routing score (headroom, speed, capability, cooldown health).
+    DeepSeek is the only cloud provider with a working key on this
+    deployment (Groq returns 401, OpenRouter/Gemini have no keys).
+    There is deliberately no multi-model failover — a second, broken
+    model is worse than an honest "I couldn't answer that" fallback.
     """
-    from . import mesh
-
-    ordered: list[str] = []
-
-    def _add(model_id: str | None) -> None:
-        mid = (model_id or "").strip()
-        if not mid or mid in ordered:
-            return
-        provider = _cloud_provider_for_model(mid)
-        if not provider or provider not in CLOUD_PROVIDERS or provider == "deepseek":
-            return
-        api_key, _ = _provider_credentials(provider)
-        if api_key:
-            ordered.append(mid)
-
-    _add(chosen)
-
-    # Mesh-scored lanes → synthetic brand ids resolved per lane.
-    try:
-        for candidate in mesh.route(task="chat", tokens_needed=1500)[:6]:
-            lane = candidate["lane"]
-            model = candidate["model"]
-            synthetic = f"mesh:{lane}/{model}"
-            if synthetic not in ordered:
-                ordered.append(synthetic)
-    except Exception:
-        pass
-
-    # Brand-family fallbacks (registry-driven lanes already cover these
-    # providers, but keep explicit order for registry-less setups).
-    for brand_id in _BRAND_CHAIN:
-        _add(brand_id)
-
-    # DeepSeek is a working lane on this deployment (see /health/providers)
-    # but the mesh has no deepseek lane and _add() excludes it, so it was
-    # never tried. Append it last when its key is configured.
-    deepseek_model = _deepseek_default_model()
-    if _deepseek_api_key() and deepseek_model not in ordered:
-        ordered.append(deepseek_model)
-    return ordered
+    if not _deepseek_api_key():
+        return []
+    return [_deepseek_default_model()]
 
 
 def cloud_retry_candidates(chosen: str) -> list[str]:

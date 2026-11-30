@@ -1807,7 +1807,7 @@ function ChatPage({ user, onSignOut, isGuest }: { user: User | null; onSignOut: 
           <span className="font-semibold tracking-tight text-sm sm:text-base bg-linear-to-r from-stone-900 to-stone-600 dark:from-white dark:to-zinc-300 bg-clip-text text-transparent">CREDON-AI</span>
           <button type="button" onClick={() => setSettingsOpen(true)}
             className="ml-auto flex items-center gap-1.5 text-xs text-stone-500 dark:text-zinc-400 hover:text-stone-800 dark:hover:text-stone-800 dark:text-zinc-200 bg-stone-200/70 dark:bg-zinc-800/60 hover:bg-stone-200/70 dark:hover:bg-stone-200 dark:bg-zinc-800 px-2 sm:px-3 py-1.5 rounded-lg border border-stone-300/70 dark:border-zinc-700/40 transition" title="Settings">
-            <span className="hidden sm:inline">Credon Alpha Max</span>
+            <span className="hidden sm:inline">Credon</span>
             <span className="sm:hidden">Settings</span>
           </button>
         </header>
@@ -1817,7 +1817,7 @@ function ChatPage({ user, onSignOut, isGuest }: { user: User | null; onSignOut: 
           {isEmptyChat ? (
             <div className="min-h-full flex flex-col items-center justify-end px-4 sm:px-6 pb-5">
               <h2 className="welcome-title text-2xl sm:text-3xl md:text-4xl font-medium text-center tracking-tight mb-2 text-stone-900 dark:text-zinc-100">What can I help with?</h2>
-              <p className="welcome-subtitle text-stone-500 dark:text-zinc-500 text-xs sm:text-sm mb-6 text-center">Search, reason, create, and solve â€” powered by multi-model AI.</p>
+              <p className="welcome-subtitle text-stone-500 dark:text-zinc-500 text-xs sm:text-sm mb-6 text-center">Search, reason, create, and solve — powered by Credon.</p>
             </div>
           ) : transcriptLoading ? (
             <div className="max-w-3xl mx-auto px-3 sm:px-6 py-6 space-y-4">

@@ -55,9 +55,6 @@ export function Composer({
   onModeChange,
   web,
   onWebChange,
-  models,
-  selectedModel,
-  onSelectModel,
   attachments,
   onAttachFiles,
   onRemoveAttachment,
@@ -98,7 +95,6 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [promptLibOpen, setPromptLibOpen] = useState(false);
   const [prompts, setPrompts] = useState<SavedPrompt[]>([]);
@@ -122,7 +118,6 @@ export function Composer({
 
   useEffect(() => {
     if (!streaming) return;
-    setModelMenuOpen(false);
     setPlusOpen(false);
   }, [streaming]);
 
@@ -133,7 +128,6 @@ export function Composer({
     }
     if (e.key === "Escape") {
       setPlusOpen(false);
-      setModelMenuOpen(false);
       setPromptLibOpen(false);
     }
   }
@@ -150,7 +144,6 @@ export function Composer({
   const slashMatches = slashQuery !== null
     ? SLASH_COMMANDS.filter((c) => c.name.slice(1).startsWith(slashQuery))
     : [];
-  const activeModel = models.find((m) => m.id === selectedModel);
 
   return (
     <div
@@ -373,56 +366,15 @@ export function Composer({
             </svg>
           </button>
 
-          {/* model picker */}
-          <div className="relative shrink-0">
-            <button
-              onClick={() => setModelMenuOpen((v) => !v)}
-              disabled={streaming}
-              className="flex max-w-[86px] items-center gap-1 rounded-full border px-2 py-1.5 text-[11.5px] font-medium transition-colors hover:border-[var(--border-strong)] disabled:opacity-50 sm:max-w-none sm:px-2.5 sm:text-[12px]"
-              style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}
-            >
-              <span className="truncate">{activeModel?.label?.replace("Credon ", "") || "Alpha"}</span>
-              <IconChevronDown size={12} />
-            </button>
-            {modelMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setModelMenuOpen(false)} />
-                <div
-                  className="anim-scale-in absolute bottom-full right-0 z-40 mb-2 w-72 origin-bottom-right overflow-hidden rounded-xl border shadow-xl"
-                  style={{ borderColor: "var(--border-strong)", background: "var(--surface-2)", boxShadow: "var(--shadow-pop)" }}
-                >
-                  <p className="border-b px-3.5 pb-2 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.12em]" style={{ borderColor: "var(--border)", color: "var(--text-faint)" }}>
-                    Credon model family
-                  </p>
-                  <ul className="max-h-72 overflow-y-auto p-1.5">
-                    {models.map((model) => (
-                      <li key={model.id}>
-                        <button
-                          onClick={() => { onSelectModel(model.id); setModelMenuOpen(false); }}
-                          className="w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.04]"
-                        >
-                          <span className="flex items-center gap-2">
-                            <span className="text-[13px]" style={{ color: model.id === selectedModel ? "var(--accent-text)" : "var(--text)" }}>
-                              {model.label}
-                            </span>
-                            {model.id === selectedModel && <span className="ml-auto" style={{ color: "var(--accent-text)" }}>✓</span>}
-                          </span>
-                          <span className="mt-0.5 block truncate text-[11.5px]" style={{ color: "var(--text-faint)" }}>
-                            {model.description}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                    {models.length === 0 && (
-                      <li className="px-3 py-2 text-[12.5px]" style={{ color: "var(--text-faint)" }}>
-                        Credon Alpha picks the best route automatically.
-                      </li>
-                    )}
-                  </ul>
-                </div>
-              </>
-            )}
-          </div>
+          {/* one model — no picker. Credon is the only model. */}
+          <span
+            className="flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11.5px] font-medium sm:text-[12px]"
+            style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}
+            title="Credon — one model, real answers checked against live sources"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+            Credon
+          </span>
 
           {/* mic */}
           <button
@@ -460,7 +412,7 @@ export function Composer({
       </div>
 
       <p className="mt-2 text-center text-[11px]" style={{ color: "var(--text-faint)" }}>
-        Credon Alpha · can make mistakes
+        Credon · can make mistakes — check important facts
       </p>
 
       {/* prompt library */}

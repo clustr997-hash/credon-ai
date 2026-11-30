@@ -66,7 +66,7 @@ class UserModel:
 @dataclass
 class SelfModel:
     """Who am I? — capabilities, confidence calibration, recent errors."""
-    identity: str = "Credon Alpha 1 — Continuous Cognitive Architecture"
+    identity: str = "Credon — Continuous Cognitive Architecture"
     strengths: list[str] = field(default_factory=lambda: ["language", "reasoning", "coding", "web-research"])
     weaknesses: list[str] = field(default_factory=lambda: ["long-horizon planning", "physical action"])
     recent_surprises: list[str] = field(default_factory=list)

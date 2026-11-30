@@ -109,7 +109,7 @@ export function SettingsModal({
         {(
           [
             ["general", "General"],
-            ["models", "Models"],
+            ["models", "Model"],
             ["memory", "Memory"],
             ...(isOwner ? ([["self", "Self-improve"]] as const) : []),
           ] as const
@@ -157,7 +157,7 @@ export function SettingsModal({
       {tab === "models" && (
         <div className="space-y-2">
           <p className="!mt-0 mb-1 text-[12.5px] leading-relaxed" style={{ color: "var(--text-dim)" }}>
-            Credon picks the best route for every message automatically. Pick a family member to bias the choice.
+            Credon is one model — no picking needed. It answers every message itself, checked against live sources when web search is on.
           </p>
           {models.map((model) => {
             const active = model.id === selectedModel;

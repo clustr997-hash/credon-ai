@@ -157,32 +157,11 @@ def _response_cache_set(key: str, payload: dict[str, Any]) -> None:
 
 PUBLIC_CREDON_MODELS: list[dict[str, str | bool]] = [
     {
-        "id": "credon-alpha",
-        "label": "Credon Alpha",
+        "id": "credon",
+        "label": "Credon",
         "provider": "credon",
-        "description": "Fast, capable — the everyday default",
+        "description": "One model — real answers, checked against live sources",
         "default": True,
-        "available": True,
-    },
-    {
-        "id": "credon-alpha-reasoning",
-        "label": "Credon Alpha Reasoning",
-        "provider": "credon",
-        "description": "Thinks step by step for hard problems",
-        "available": True,
-    },
-    {
-        "id": "credon-deep",
-        "label": "Credon Deep",
-        "provider": "credon",
-        "description": "Extended reasoning for hard research",
-        "available": True,
-    },
-    {
-        "id": "credon-scout",
-        "label": "Credon Scout",
-        "provider": "credon",
-        "description": "Reads images and dense documents",
         "available": True,
     },
 ]
@@ -204,6 +183,25 @@ def _is_greeting(query: str) -> bool:
         r"^yo+$", r"^sup$", r"^what'?s? up",
     ]
     return any(re.search(p, q) for p in greeting_patterns)
+
+
+def _is_honest_fallback(answer: str) -> bool:
+    """True when the answer is an honest "I couldn't verify this" fallback.
+
+    Such answers must never be reported with high confidence, and must
+    never be saved as learned knowledge.
+    """
+    low = answer.lower()
+    return any(
+        marker in low
+        for marker in (
+            "wasn't able to find",
+            "couldn't verify",
+            "couldn't find sources",
+            "the model wasn't available",
+            "reliable context for this exact request is still limited",
+        )
+    )
 
 
 def _is_intro_query(query: str) -> bool:
@@ -585,41 +583,8 @@ def _has_available_model() -> bool:
 
 
 def _choose_internal_model(query: str, use_web: bool) -> str:
-    """Smart model routing — pick the best model for the task.
-    Uses progressive selection: simple→fast, math/code→reasoning, complex→powerful.
-    Falls back to cloud models when no local Ollama models are available."""
-    try:
-        all_models = list_available_models()
-        local: set[str] = {
-            str(m.get("id"))
-            for m in all_models
-            if bool(m.get("available")) and str(m.get("provider")) == "ollama"
-        }
-        cloud: set[str] = {
-            str(m.get("id"))
-            for m in all_models
-            if bool(m.get("available")) and str(m.get("provider")) == "cloud"
-        }
-    except Exception:
-        local = set()
-        cloud = set()
-
-    def pick(candidates: list[str]) -> str:
-        # Try local Ollama models first
-        for candidate in candidates:
-            if candidate in local:
-                return candidate
-        # Fallback to cloud models
-        for candidate in ["deepseek-reasoner", "deepseek-chat", "groq:llama-3.3-70b-versatile"]:
-            if candidate in cloud:
-                return candidate
-        return candidates[0]
-
-    if _is_simple_query(query):
-        return pick(["qwen3:4b", "deepseek-r1:1.5b", "qwen3:8b", "deepseek-r1:8b", "deepseek-chat", "groq:llama-3.3-70b-versatile"])
-    if _is_math_query(query):
-        return pick(["qwen3:8b", "deepseek-r1:8b", "deepseek-reasoner", "deepseek-chat", "groq:deepseek-r1-distill-llama-70b", "qwen3:4b"])
-    return pick(["qwen3:8b", "deepseek-r1:8b", "deepseek-reasoner", "deepseek-chat", "groq:llama-3.3-70b-versatile", "qwen3:4b"])
+    """There is exactly one model: Credon (DeepSeek-backed)."""
+    return "credon"
 
 
 def _is_visual_query_local(query: str) -> bool:
@@ -1104,36 +1069,14 @@ def _maybe_prefer_brain_answer(
     thinking: str,
     model_used: str,
 ) -> tuple[str, str]:
-    """Arbitrate between model answer and brain synthesis using validator metrics.
+    """The real model's answer always wins.
 
-    Returns (chosen_answer, chosen_source) where chosen_source is "model" or "brain".
+    The old behaviour let a fuzzy-matched canned Brain answer replace
+    the model's answer when the Brain scored higher — that is how
+    confident, off-topic answers reached users. Kept as a function so
+    call sites do not change.
     """
-    model_report = validate_answer(query, model_answer, sources, thinking, model_used)
-    brain_candidate = credon_answer(query, sources=sources or None, target_language=target_language)
-    if not brain_candidate:
-        return model_answer, "model"
-
-    brain_answer = _clean_answer(brain_candidate)
-    brain_report = validate_answer(query, brain_answer, sources, "", "credon-brain")
-
-    model_score = (
-        (0.45 * float(model_report.get("relevancy_score", 0.0)))
-        + (0.45 * float(model_report.get("source_coverage", 0.0)))
-        + (0.10 if bool(model_report.get("valid")) else 0.0)
-    )
-    brain_score = (
-        (0.45 * float(brain_report.get("relevancy_score", 0.0)))
-        + (0.45 * float(brain_report.get("source_coverage", 0.0)))
-        + (0.10 if bool(brain_report.get("valid")) else 0.0)
-    )
-
-    prefer_brain = False
-    if brain_report.get("confidence") == "high" and model_report.get("confidence") != "high":
-        prefer_brain = True
-    elif brain_score >= model_score + 0.08:
-        prefer_brain = True
-
-    return (brain_answer, "brain") if prefer_brain else (model_answer, "model")
+    return model_answer, "model"
 
 
 def _latest_assistant_context(transcript: list[dict[str, str]]) -> str:
@@ -1151,7 +1094,8 @@ def _latest_assistant_context(transcript: list[dict[str, str]]) -> str:
 def get_models() -> dict[str, object]:
     """Return the public Credon model family.
     All provider routing and orchestration happens internally."""
-    models = _public_model()
+    # The endpoint reflects the single-model registry in models.py.
+    models = list_available_models()
     default_model = next((model for model in models if model.get("default") is True), models[0])
     return {
         "models": models,
@@ -1428,28 +1372,30 @@ def chat(payload: ChatRequest) -> ChatResponse:
 
     instant_mode = (not payload.use_web) and (not payload.deep_think)
     if instant_mode:
+        # No Brain shortcut: the real model answers, even with web off.
+        # If it cannot, generate_grounded_answer returns an honest fallback.
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
-        fast_answer = credon_answer(cleaned_query, sources=None, target_language=target_language)
-        if not fast_answer:
-            fast_answer = generate_grounded_answer(
-                working_query,
-                [],
-                target_language,
-                model=chosen_model,
-                thinking="",
-                product_mode=product_mode,
-                answer_style=answer_style,
-            )
+        fast_answer = generate_grounded_answer(
+            working_query,
+            [],
+            target_language,
+            model=chosen_model,
+            thinking="",
+            product_mode=product_mode,
+            answer_style=answer_style,
+        )
         answer = _clean_answer(fast_answer)
         suggestions = extract_suggestions(answer)
         answer = trim_answer_suggestions(answer)
+        instant_confidence: Literal["high", "medium", "low"] = "low" if _is_honest_fallback(answer) else "high"
         save_message(payload.user_id, payload.session_id, "assistant", answer)
-        learn_from_conversation(cleaned_query, answer, "high")
+        if not _is_honest_fallback(answer):
+            learn_from_conversation(cleaned_query, answer, "high")
         elapsed = int((perf_counter() - start) * 1000)
         return ChatResponse(
             answer=answer,
             language=target_language,
-            confidence="high",
+            confidence=instant_confidence,
             sources=[],
             images=[],
             suggestions=suggestions,
@@ -1518,30 +1464,9 @@ def chat(payload: ChatRequest) -> ChatResponse:
     else:
         confidence = "low"
 
-    if not has_model:
-        brain_answer = credon_answer(working_query, sources=results or None, target_language=target_language)
-        if brain_answer:
-            answer = _clean_answer(brain_answer)
-            save_message(payload.user_id, payload.session_id, "assistant", answer)
-            learn_from_conversation(cleaned_query, answer, confidence)
-            elapsed = int((perf_counter() - start) * 1000)
-            return ChatResponse(
-                answer=answer,
-                language=target_language,
-                confidence=confidence,
-                sources=_source_models(results),
-                images=[],
-                latency_ms=elapsed,
-                metadata={
-                    "routing": {
-                        "selected_route": "credon_answer_fallback",
-                        "score": round(quick_score, 4),
-                        "reason": "model_unavailable",
-                    },
-                    "evaluator": eval_diag,
-                },
-            )
-
+    # No Brain fallback when the model is unavailable: fall through to
+    # model generation, which returns an honest "couldn't verify" answer
+    # instead of a confident canned one.
     # Thinking step
     thinking = think_about_sources(working_query, results, model=chosen_model) if payload.deep_think else ""
 
@@ -1884,28 +1809,30 @@ def chat_stream(payload: ChatRequest):
 
     instant_mode = (not payload.use_web) and (not payload.deep_think)
     if instant_mode:
+        # No Brain shortcut: the real model answers, even with web off.
+        # If it cannot, generate_grounded_answer returns an honest fallback.
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
-        fast_answer = credon_answer(cleaned_query, sources=None, target_language=target_language)
-        if not fast_answer:
-            fast_answer = generate_grounded_answer(
-                working_query,
-                [],
-                target_language,
-                model=chosen_model,
-                thinking="",
-                product_mode=product_mode,
-                answer_style=answer_style,
-            )
+        fast_answer = generate_grounded_answer(
+            working_query,
+            [],
+            target_language,
+            model=chosen_model,
+            thinking="",
+            product_mode=product_mode,
+            answer_style=answer_style,
+        )
         answer_text = _clean_answer(fast_answer)
         suggestions = extract_suggestions(answer_text)
         answer_text = trim_answer_suggestions(answer_text)
+        instant_confidence = "low" if _is_honest_fallback(answer_text) else "high"
         save_message(payload.user_id, payload.session_id, "assistant", answer_text)
-        learn_from_conversation(cleaned_query, answer_text, "high")
+        if not _is_honest_fallback(answer_text):
+            learn_from_conversation(cleaned_query, answer_text, "high")
         elapsed = int((perf_counter() - start) * 1000)
 
         def _instant_events():
             yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"
-            yield f"data: {_json.dumps({'type': 'done', 'confidence': 'high', 'sources': [], 'images': [], 'suggestions': suggestions, 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'instant_mode_stream', 'reason': 'web_off_deepthink_off', 'score': 1.0}}})}\n\n"
+            yield f"data: {_json.dumps({'type': 'done', 'confidence': instant_confidence, 'sources': [], 'images': [], 'suggestions': suggestions, 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'instant_mode_stream', 'reason': 'web_off_deepthink_off', 'score': 1.0}}})}\n\n"
 
         return StreamingResponse(_instant_events(), media_type="text/event-stream")
 
@@ -1965,18 +1892,13 @@ def chat_stream(payload: ChatRequest):
         try:
             yield from _stream_events_inner()
         except Exception as exc:
-            # RESILIENCE: If anything crashes, always return a Brain answer
+            # RESILIENCE: if anything crashes, say so honestly — never
+            # invent an answer from the canned Brain.
             logger.error("Stream pipeline error: %s", exc, exc_info=True)
-            brain_recovery = credon_answer(cleaned_query, sources=None, target_language=target_language)
-            if not brain_recovery:
-                brain_recovery = (
-                    f"I'm working on answering **\"{cleaned_query}\"**. "
-                    "Let me try a different approach — rephrase your question or try again in a moment.\n\n"
-                    "**You might also want to know:**\n"
-                    "- Can you break this question into parts?\n"
-                    "- Try a more specific version?\n"
-                    "- Ask about a related topic?"
-                )
+            brain_recovery = (
+                f"Something went wrong while answering **\"{cleaned_query}\"**. "
+                "Please try again in a moment — or break the question into parts."
+            )
             save_message(payload.user_id, payload.session_id, "assistant", brain_recovery)
             elapsed = int((perf_counter() - start) * 1000)
             yield f"data: {_json.dumps({'type': 'token', 'content': brain_recovery})}\n\n"
@@ -2005,27 +1927,8 @@ def chat_stream(payload: ChatRequest):
         else:
             confidence = "low"
 
-        if not has_model:
-            brain_answer = credon_answer(working_query, sources=results or None, target_language=target_language)
-            if brain_answer:
-                answer_text = _clean_answer(brain_answer)
-                thinking = credon_think(working_query, sources=results or None) if payload.deep_think else ""
-                suggestions = extract_suggestions(answer_text)
-                answer_text = trim_answer_suggestions(answer_text)
-                save_message(
-                    payload.user_id, payload.session_id, "assistant", answer_text,
-                    thinking=thinking, confidence=confidence,
-                    sources=sources_payload,
-                )
-                learn_from_conversation(cleaned_query, answer_text, confidence)
-                elapsed = int((perf_counter() - start) * 1000)
-                if thinking:
-                    yield f"data: {_json.dumps({'type': 'thinking', 'content': thinking})}\n\n"
-                yield f"data: {_json.dumps({'type': 'sources', 'sources': sources_payload, 'confidence': confidence, 'images': []})}\n\n"
-                yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"
-                yield f"data: {_json.dumps({'type': 'done', 'latency_ms': elapsed, 'suggestions': suggestions, 'metadata': {'routing': {'selected_route': 'credon_answer_fallback_stream', 'score': round(quick_score, 4), 'reason': 'model_unavailable'}, 'evaluator': eval_diag}})}\n\n"
-                return
-
+        # No Brain fallback when the model is unavailable: the pipeline
+        # below returns an honest "couldn't verify" answer instead.
         # Stage 2: Thinking / Evaluating — only for complex queries
         should_think = payload.deep_think and (len(results) >= 2 or _is_math_query(cleaned_query) or len(cleaned_query.split()) > 8)
         if should_think:
@@ -2072,12 +1975,13 @@ def chat_stream(payload: ChatRequest):
 
         answer_text = _clean_answer("".join(full_answer))
 
-        # If model returned empty/degraded, fall back to Brain
+        # If the model returned empty/degraded, say so honestly.
         if not answer_text or len(answer_text.strip()) < 20:
-            brain_fallback = credon_answer(cleaned_query, sources=results or None, target_language=target_language)
-            if brain_fallback and len(brain_fallback) > len(answer_text or ""):
-                answer_text = _clean_answer(brain_fallback)
-                yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"
+            answer_text = (
+                f"I couldn't verify an answer for **\"{cleaned_query}\"** right now. "
+                "Please try again in a moment, or make the question more specific."
+            )
+            yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"
 
         # Extract suggestions before trimming
         suggestions = extract_suggestions(answer_text)

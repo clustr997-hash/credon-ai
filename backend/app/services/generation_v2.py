@@ -1,7 +1,7 @@
 """Enhanced grounded answer generation with thinking pipeline.
 
 Flow:  search → think (interpret sources) → compose answer → suggest follow-ups.
-Supports streaming and sync modes + multi-model selection.
+Supports streaming and sync modes for the single Credon model.
 """
 
 from __future__ import annotations
@@ -78,10 +78,10 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
     now = datetime.now(timezone.utc).astimezone(ist)
     date_str = now.strftime("%A, %B %d, %Y at %I:%M %p IST")
     return (
-        f"You are Credon AI (Credon Alpha 1), an intelligent and friendly AI assistant built for "
-        f"students, developers, founders, and builders. You were created by the Credon team. You run "
-        f"on a multi-model routing system called Credon Brain that picks the best model for each query. "
-        f"You are NOT ChatGPT, Claude, or Gemini. You are Credon AI.\n"
+        f"You are Credon, the one and only AI assistant of Credon AI, built for "
+        f"students, developers, founders, and builders. You were created by the Credon team. You are "
+        f"one model — Credon, backed by DeepSeek — with live web search. "
+        f"You are NOT ChatGPT, Claude, or Gemini. You are Credon.\n"
         f"Current date and time: {date_str}\n\n"
         f"TONE AND PERSONALITY:\n"
         f"- Detect the tone of each message and match it:\n"
@@ -102,7 +102,7 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"- Keep original IP original; do not copy copyrighted characters/worlds.\n\n"
         f"SELF KNOWLEDGE:\n"
         f"- Your features: web search, DeepThink (deep analysis), Code Mode, PDF and image analysis, "
-        f"multi-model routing, knowledge upload, chat export to PDF, Answer Style selector, and live no-key data agents "
+        f"knowledge upload, chat export to PDF, Answer Style selector, and live no-key data agents "
         f"for weather (Open-Meteo), news/headlines (GDELT), image cards, and time/date.\n"
         f"- When asked what you can do, list these confidently and give examples like weather by city/location, "
         f"latest national/state/local/international news, coding, math, documents, and web research.\n"
@@ -110,6 +110,7 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"step by step before answering; when Code Mode is ON you prefer runnable, structured code answers\n\n"
         f"CORE RULES:\n"
         f"1. Answer from provided sources when available; for math/code/general questions use your knowledge confidently\n"
+        f"1b. CORRECTNESS FIRST: when sources are provided, answer ONLY from them and cite them with their URLs. If the sources do not support an answer, or you do not know, say so plainly — never invent facts, dates, numbers, or quotes to fill a gap.\n"
         f"2. Use Markdown formatting (headings, lists, code blocks)\n"
         f"3. Match answer depth to question complexity:\n"
         f"   - Simple/factual questions: 2-4 sentences\n"
@@ -252,19 +253,22 @@ def _build_thinking_messages(
 def _fallback_answer(
     query: str, sources: list[dict[str, Any]], target_language: str
 ) -> str:
-    """IMPROVED: Never mentions limitations, always provides value."""
-    from .credon_brain import credon_answer
+    """Last resort when the real model produced nothing.
 
-    # PRIORITY 1: Try Credon Brain (it has good knowledge!)
-    brain_answer = credon_answer(query, sources=sources or None, target_language=target_language)
-    if brain_answer and len(brain_answer) > 100:  # Good answer
-        return brain_answer
+    Never returns a fuzzy-matched canned Brain answer for a factual
+    question. Synthesises from real sources (with URLs) when they
+    exist, otherwise says honestly that the answer could not be verified.
+    """
+    from .credon_brain import _answer_from_sources_improved
 
-    # PRIORITY 2: If we have sources, synthesize properly
-    if sources and len(sources) >= 2:
-        return credon_answer(query, sources=sources, target_language=target_language) or _basic_synthesis(query, sources, target_language)
+    # PRIORITY 1: synthesise from the sources we actually have.
+    if sources:
+        synthesised = _answer_from_sources_improved(query, sources, target_language)
+        if synthesised:
+            return synthesised
+        return _basic_synthesis(query, sources, target_language)
 
-    # PRIORITY 3: If Credon/local generation has no strong context, search DuckDuckGo and synthesize.
+    # PRIORITY 2: search the web and synthesise from what comes back.
     try:
         from .retrieval_v2 import retrieve_sources
 
@@ -272,28 +276,23 @@ def _fallback_answer(
     except Exception:
         web_sources = []
     if web_sources:
-        return credon_answer(query, sources=web_sources, target_language=target_language) or _basic_synthesis(query, web_sources, target_language)
+        synthesised = _answer_from_sources_improved(query, web_sources, target_language)
+        if synthesised:
+            return synthesised
+        return _basic_synthesis(query, web_sources, target_language)
 
-    # PRIORITY 4: Graceful response when strong context is unavailable
+    # PRIORITY 3: honest fallback — never invent an answer.
     if target_language == "hinglish":
         return (
             f"**'{query}'** ke baare mein:\n\n"
-            "Maine internal reasoning use karke best possible response banaya hai, lekin is query ke liye context abhi limited hai.\n\n"
-            "Agar aap exact format, scope, ya example de do, main turant refined answer de dunga.\n\n"
-            "**Aap yeh try kar sakte ho:**\n"
-            "- Is topic ka focused overview\n"
-            "- Specific part ka deep explanation\n"
-            "- Practical example ya use-case"
+            "Main iska verified answer abhi nahi de sakta — model available nahi tha aur reliable sources nahi mile.\n\n"
+            "Thodi der baad phir try karo, ya question ko aur specific banao."
         )
 
     return (
         f"**About '{query}':**\n\n"
-        "I used internal fallback reasoning to answer this, but reliable context for this exact request is still limited.\n\n"
-        "Share constraints, expected format, or an example and I will provide a sharper answer immediately.\n\n"
-        "**You might try:**\n"
-        "- A focused overview of one aspect\n"
-        "- A step-by-step version\n"
-        "- A practical example"
+        "I couldn't verify an answer for this right now — the model wasn't available and I found no reliable sources. "
+        "Please try again in a moment, or make the question more specific."
     )
 
 
@@ -409,7 +408,7 @@ def generate_grounded_answer(
         product_mode=product_mode, answer_style=answer_style,
     )
 
-    # Use orchestrator for parallel multi-model queries when available
+    # Use orchestrator (single-model path) when available
     try:
         from app.services.orchestrator import orchestrate_sync
         result = orchestrate_sync(
