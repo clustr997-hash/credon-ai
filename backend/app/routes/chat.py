@@ -1148,6 +1148,21 @@ def _extract_document_questions(doc: str) -> list[dict[str, str]]:
     return questions
 
 
+def _clean_document_question(qtext: str) -> str:
+    """Strip exam metadata from a PYQ question before it is searched
+    with or synthesised from: the 'Q1(a)' label, '(6 marks)', 'Summer
+    2022'. Those tokens pollute the search query and the term overlap —
+    live, they skewed retrieval toward PYQ/file-system pages instead of
+    DBMS definitions, so Q1(a) came back unanswered while Q1(b) worked.
+    Display keeps the original text; only retrieval/synthesis use this."""
+    q = qtext.strip()
+    q = re.sub(r"^Q\s*\d+\s*\([a-zA-Z]\)\s*", "", q)
+    q = re.sub(r"^Q\s*\d+\s*[-–:.]\s*", "", q)
+    q = re.sub(r"\(\s*\d+\s*marks?\s*\)", "", q)
+    q = re.sub(r"\b(Summer|Winter)\s+\d{4}\b", "", q)
+    return re.sub(r"\s+", " ", q).strip()
+
+
 def _answer_document_task(doc: str, query: str, target_language: str) -> tuple[str, list[dict[str, Any]]]:
     """Answer the questions inside the attached document. The document
     supplies the QUESTIONS; web retrieval supplies the answers (the model
@@ -1167,31 +1182,44 @@ def _answer_document_task(doc: str, query: str, target_language: str) -> tuple[s
     if not questions:
         return "", []
     first = questions[0]
-    pool = _tag_sources(
-        retrieve_sources(f"{first['label']} {first['text']}", max_results=8), "web"
-    )
+    # Pool query: the first question's FIRST clause only ("What is DBMS?").
+    # The full multi-part question ("What is DBMS? Explain the need...
+    # Write any three applications...") gets re-shaped inside retrieval
+    # into a keyword dump and returns junk; a short natural question
+    # retrieves clean definition pages.
+    _first_clean = _clean_document_question(f"{first['label']} {first['text']}")
+    _first_clause = _first_clean.split("?")[0].strip()
+    pool_query = (_first_clause + "?") if _first_clause else _first_clean
+    pool = _tag_sources(retrieve_sources(pool_query, max_results=8), "web")
     all_web: list[dict[str, Any]] = list(pool)
     answered: list[str] = []
     unanswered: list[str] = []
     for q in questions[:8]:
         qtext = f"{q['label']} {q['text']}"
+        clean_q = _clean_document_question(qtext)
         try:
-            ans = _answer_from_sources_improved(qtext, pool, target_language, context_text=doc[:1500])
+            ans = _answer_from_sources_improved(clean_q, pool, target_language, context_text=doc[:1500])
         except Exception:
             ans = ""
         if not ans or _is_honest_fallback(ans):
             # This question needs its own sources — retrieve on the
-            # question itself, asked naturally, and retry once.
-            try:
-                own = _tag_sources(retrieve_sources(qtext, max_results=6), "web")
-            except Exception:
-                own = []
-            if own:
-                all_web.extend(own)
+            # question itself, asked naturally, and retry once. The retry
+            # uses the question's FIRST clause only ("What is DBMS?"):
+            # for the first question the pool query IS the full question,
+            # so retrying the full text would be a wasted duplicate call.
+            first_clause = clean_q.split("?")[0].strip()
+            retry_q = (first_clause + "?") if first_clause else clean_q
+            if retry_q != pool_query:
                 try:
-                    ans = _answer_from_sources_improved(qtext, own, target_language, context_text=doc[:1500])
+                    own = _tag_sources(retrieve_sources(retry_q, max_results=6), "web")
                 except Exception:
-                    ans = ""
+                    own = []
+                if own:
+                    all_web.extend(own)
+                    try:
+                        ans = _answer_from_sources_improved(clean_q, own, target_language, context_text=doc[:1500])
+                    except Exception:
+                        ans = ""
         if not ans or _is_honest_fallback(ans):
             unanswered.append(f"{q['label']} — {q['text'][:100]}")
             continue
