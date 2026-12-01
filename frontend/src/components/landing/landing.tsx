@@ -46,9 +46,10 @@ function Reveal({
 }
 
 const NAV_LINKS = [
-  { label: "Capabilities", href: "#capabilities" },
+  { label: "How it works", href: "#how" },
+  { label: "Jobs", href: "#capabilities" },
   { label: "Agent", href: "#agent" },
-  { label: "Under the hood", href: "#models" },
+  { label: "Engine", href: "#models" },
 ];
 
 /* Small inline icons — pure SVG, no emoji, no new assets. */
@@ -115,41 +116,80 @@ function ArrowIcon({ className = "" }: { className?: string }) {
   );
 }
 
-const CAPABILITIES: {
+const JOBS: {
   icon: (props: { className?: string }) => React.ReactNode;
   title: string;
   line: string;
+  sample: string;
 }[] = [
   {
     icon: CapIcon,
     title: "Exam prep",
     line: "Notes and past papers in, a study plan, cheat sheet and quiz out — built around what you get wrong.",
+    sample: "Make a 7-day study plan for DBMS unit 1",
   },
   {
     icon: SearchIcon,
     title: "Research with live sources",
     line: "Credon searches the live web and links every claim, so you can check the source yourself.",
+    sample: "Explain how transformers work, with sources",
   },
   {
     icon: DocIcon,
     title: "Documents",
     line: "Attach a PDF and ask about it — Credon answers from the file's own text, not from a guess.",
+    sample: "Summarise this PDF and quiz me on it",
   },
   {
     icon: AgentIcon,
     title: "Agent jobs",
     line: "Give it a goal and it plans, writes and runs code in a sandbox, then shows you every step.",
+    sample: "Build a small expense calculator for me",
   },
   {
     icon: ScaleIcon,
     title: "Answer Refinery",
     line: "Paste answers from other AIs and Credon scores them against what you actually asked for, then blends the best parts.",
+    sample: "Compare these two answers and blend the best",
   },
   {
     icon: SparkIcon,
     title: "Skills",
     line: "Focused tools for student jobs — exam prep, PDFs, research, code review — each one does a finished job.",
+    sample: "Review my code and point out the bugs",
   },
+];
+
+const TRY_PROMPTS = [
+  "Explain transformers simply",
+  "Make a 7-day DBMS study plan",
+  "Quiz me on operating systems",
+];
+
+const HOW_STEPS = [
+  {
+    n: "1",
+    title: "You ask",
+    line: "Type a question or attach a PDF. No signup needed to try.",
+  },
+  {
+    n: "2",
+    title: "Credon checks",
+    line: "It searches the live web, reads your file, and plans the work before answering.",
+  },
+  {
+    n: "3",
+    title: "Finished work back",
+    line: "An answer with sources, a plan, or a cheat sheet — or an honest “I can't reach a model right now” instead of a made-up answer.",
+  },
+];
+
+const AGENT_STEPS = ["Plan", "Research", "Code", "Report"];
+
+const PROVIDERS = [
+  { name: "DeepSeek", role: "First in line — the temporary engine", dot: "bg-[#e08158]" },
+  { name: "Groq", role: "Fallback if DeepSeek is unreachable", dot: "bg-stone-400" },
+  { name: "Gemini", role: "Fallback if Groq is unreachable", dot: "bg-stone-400" },
 ];
 
 export default function LandingPage() {
@@ -175,13 +215,15 @@ export default function LandingPage() {
 
   return (
     <div className="min-h-dvh bg-[#FAF9F6] text-stone-900 antialiased selection:bg-[#c9653c]/15">
-      {/* ═══ NAV ═══ */}
-      <header
-        className={`fixed inset-x-0 top-0 z-50 transition-all duration-300 ${
-          scrolled ? "bg-[#FAF9F6]/85 backdrop-blur-xl border-b border-stone-900/[0.06]" : ""
-        }`}
-      >
-        <nav className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5">
+      {/* ═══ NAV — floating pill, not a full-width bar ═══ */}
+      <header className="fixed inset-x-3 top-3 z-50 sm:inset-x-5">
+        <nav
+          className={`mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 rounded-full border px-3 pl-4 transition-all duration-300 sm:px-4 ${
+            scrolled
+              ? "border-stone-900/[0.08] bg-white/90 shadow-lg shadow-stone-900/[0.07] backdrop-blur-xl"
+              : "border-stone-900/[0.06] bg-white/70 shadow-sm backdrop-blur-lg"
+          }`}
+        >
           <Link href="/" className="flex items-center gap-2.5 transition-opacity hover:opacity-75">
             <CredonMark size={28} />
             <span className="text-[17px] font-semibold tracking-tight">
@@ -189,12 +231,12 @@ export default function LandingPage() {
             </span>
           </Link>
 
-          <div className="hidden items-center gap-1 md:flex">
+          <div className="hidden items-center gap-1 lg:flex">
             {NAV_LINKS.map((link) => (
               <a
                 key={link.href}
                 href={link.href}
-                className="rounded-lg px-3.5 py-2 text-sm text-stone-600 transition-colors hover:bg-stone-900/[0.04] hover:text-stone-900"
+                className="rounded-full px-3.5 py-2 text-sm text-stone-600 transition-colors hover:bg-stone-900/[0.04] hover:text-stone-900"
               >
                 {link.label}
               </a>
@@ -204,13 +246,13 @@ export default function LandingPage() {
           <div className="flex items-center gap-2">
             <Link
               href="/login"
-              className="hidden rounded-lg px-3.5 py-2 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-900/[0.05] sm:block"
+              className="hidden rounded-full px-3.5 py-2 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-900/[0.05] sm:block"
             >
               Sign in
             </Link>
             <Link
               href="/register"
-              className="rounded-lg bg-stone-900 px-4 py-2 text-sm font-medium text-white shadow-sm transition-all hover:-translate-y-px hover:bg-stone-800 hover:shadow-md active:translate-y-0"
+              className="rounded-full bg-stone-900 px-4 py-2 text-sm font-medium text-white shadow-sm transition-all hover:-translate-y-px hover:bg-stone-800 hover:shadow-md active:translate-y-0"
             >
               Start free
             </Link>
@@ -218,40 +260,47 @@ export default function LandingPage() {
         </nav>
       </header>
 
-      {/* ═══ HERO — Credon the character, front and centre ═══ */}
-      <section className="relative overflow-hidden px-5 pb-20 pt-28 md:pt-36">
-        {/* warm orange wash behind the character */}
-        <div
-          aria-hidden
-          className="pointer-events-none absolute right-[-160px] top-[-120px] h-[560px] w-[560px] rounded-full opacity-70"
-          style={{ background: "radial-gradient(closest-side, rgba(224,129,88,0.20), transparent)" }}
-        />
-        <div
-          aria-hidden
-          className="pointer-events-none absolute left-[-180px] bottom-[-200px] h-[420px] w-[420px] rounded-full opacity-50"
-          style={{ background: "radial-gradient(closest-side, rgba(224,129,88,0.10), transparent)" }}
-        />
+      {/* ═══ HERO — dark stage card, avatar on top, everything centred ═══ */}
+      <section className="px-3 pt-24 sm:px-5 sm:pt-28">
+        <div className="relative mx-auto max-w-6xl overflow-hidden rounded-[2rem] bg-[#16130f] px-5 pb-14 pt-12 text-center sm:rounded-[2.5rem] md:pb-20 md:pt-16">
+          {/* warm glow, centred this time — no side blob */}
+          <div
+            aria-hidden
+            className="pointer-events-none absolute left-1/2 top-[-220px] h-[480px] w-[720px] -translate-x-1/2 rounded-full opacity-80"
+            style={{ background: "radial-gradient(closest-side, rgba(224,129,88,0.28), transparent)" }}
+          />
+          <div
+            aria-hidden
+            className="pointer-events-none absolute bottom-[-260px] left-1/2 h-[420px] w-[680px] -translate-x-1/2 rounded-full opacity-40"
+            style={{ background: "radial-gradient(closest-side, rgba(224,129,88,0.16), transparent)" }}
+          />
 
-        <div className="relative mx-auto grid max-w-6xl items-center gap-12 md:grid-cols-[1.05fr_0.95fr] md:gap-8">
-          {/* copy */}
-          <div className="text-center md:text-left">
-            <div className="anim-fade-up mb-6 inline-flex items-center gap-2 rounded-full border border-stone-900/[0.08] bg-white/70 px-3.5 py-1.5 text-[13px] text-stone-600 shadow-sm">
-              <span className="relative flex h-1.5 w-1.5">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#c9653c] opacity-60" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-[#c9653c]" />
-              </span>
-              Free to start · no signup needed to try
+          <div className="relative">
+            {/* the character, first thing you see */}
+            <div className="anim-fade-up mx-auto w-fit">
+              <div className="rounded-full border border-white/15 bg-white/[0.04] p-2 shadow-[0_20px_60px_-20px_rgba(224,129,88,0.5)]">
+                <div className="rounded-full bg-gradient-to-b from-[#f6c39e] via-[#eda87e] to-[#e08158] p-1.5">
+                  <CredonAvatar size={168} />
+                </div>
+              </div>
             </div>
 
-            <h1 className="anim-fade-up d-1 text-balance font-display text-[42px] leading-[1.06] tracking-[-0.02em] md:text-[64px]">
-              Meet Credon.{" "}
-              <em className="italic text-[#b4552e]">Ask it anything —</em>{" "}
-              get finished work back.
+            <p className="anim-fade-up d-1 mt-7 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-[13px] text-stone-300">
+              <span className="relative flex h-1.5 w-1.5">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#e08158] opacity-60" />
+                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-[#e08158]" />
+              </span>
+              Free to start · no signup needed to try
+            </p>
+
+            <h1 className="anim-fade-up d-1 mx-auto mt-5 max-w-2xl text-balance font-display text-[40px] leading-[1.05] tracking-[-0.02em] text-[#FAF9F6] md:text-[60px]">
+              One question in.{" "}
+              <em className="italic text-[#f0956c]">Finished work out.</em>
             </h1>
 
-            <p className="anim-fade-up d-2 mx-auto mt-6 max-w-xl text-balance text-[17px] leading-relaxed text-stone-600 md:mx-0 md:text-lg">
-              Credon researches the live web, reads your documents, and turns
-              your questions into finished answers — with sources you can check.
+            <p className="anim-fade-up d-2 mx-auto mt-5 max-w-xl text-balance text-[16.5px] leading-relaxed text-stone-300 md:text-lg">
+              Credon is an AI that researches the live web, reads your documents, and does the
+              job — with sources you can check, and an honest answer when it can&rsquo;t.
             </p>
 
             {/* working hero composer — typing here jumps straight into Credon */}
@@ -260,7 +309,7 @@ export default function LandingPage() {
                 e.preventDefault();
                 launch(heroQuery);
               }}
-              className="anim-fade-up d-3 mx-auto mt-9 flex w-full max-w-xl items-center gap-2 rounded-2xl border border-stone-900/10 bg-white p-2 shadow-lg shadow-stone-900/[0.06] transition-all focus-within:border-[#c9653c]/40 focus-within:shadow-xl md:mx-0"
+              className="anim-fade-up d-3 mx-auto mt-8 flex w-full max-w-xl items-center gap-2 rounded-2xl border border-white/10 bg-white p-2 shadow-2xl shadow-black/40 transition-all focus-within:border-[#c9653c]/50"
             >
               <input
                 value={heroQuery}
@@ -281,245 +330,312 @@ export default function LandingPage() {
               </button>
             </form>
 
-            <div className="anim-fade-up d-4 mt-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-[13px] text-stone-500 md:justify-start">
-              <Link
-                href="/app"
-                className="inline-flex items-center gap-1.5 font-medium text-[#b4552e] hover:underline"
-              >
+            {/* tap a prompt — it asks straight away */}
+            <div className="anim-fade-up d-4 mt-5 flex flex-wrap items-center justify-center gap-2">
+              <span className="text-[13px] text-stone-400">Try:</span>
+              {TRY_PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => launch(prompt)}
+                  disabled={launching}
+                  className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-[13px] text-stone-200 transition-colors hover:border-[#e08158]/50 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+
+            <div className="anim-fade-up d-4 mt-6 text-[13px] text-stone-400">
+              <Link href="/app" className="inline-flex items-center gap-1.5 font-medium text-[#f0956c] hover:underline">
                 Open Credon <ArrowIcon className="h-3.5 w-3.5" />
               </Link>
-              <span aria-hidden className="hidden text-stone-300 sm:inline">·</span>
-              <span>
-                <Link href="/register" className="font-medium text-stone-700 hover:underline">
-                  Create an account
-                </Link>{" "}
-                to save everything
-              </span>
-            </div>
-          </div>
-
-          {/* the character — large, on its own warm stage */}
-          <div className="anim-fade-up d-2 relative mx-auto w-full max-w-[420px]">
-            <div
-              aria-hidden
-              className="absolute inset-x-4 top-6 bottom-2 rounded-[48%_52%_46%_54%/58%_46%_54%_42%] bg-gradient-to-b from-[#f6c39e] via-[#eda87e] to-[#e08158] shadow-[0_24px_60px_-18px_rgba(185,90,50,0.45)]"
-            />
-            {/* dotted orbit ring */}
-            <div
-              aria-hidden
-              className="absolute inset-x-0 top-2 bottom-0 rounded-[48%_52%_46%_54%/58%_46%_54%_42%] border border-dashed border-[#b4552e]/25"
-            />
-            <div className="relative flex flex-col items-center px-6 pb-8 pt-10">
-              {/* speech bubble */}
-              <div className="anim-float relative mb-2 rounded-2xl rounded-bl-md bg-white px-4 py-2.5 text-[14px] font-medium text-stone-800 shadow-md shadow-stone-900/10">
-                Hi, I&rsquo;m Credon — what are we working on today?
-              </div>
-              <CredonAvatar size={216} />
-              {/* floating chips — what Credon actually does */}
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                {["Exam prep", "Live sources", "PDFs", "Agent jobs"].map((chip) => (
-                  <span
-                    key={chip}
-                    className="rounded-full border border-white/60 bg-white/80 px-3 py-1 text-[12px] font-medium text-stone-700 shadow-sm backdrop-blur"
-                  >
-                    {chip}
-                  </span>
-                ))}
-              </div>
+              <span aria-hidden className="mx-2 text-stone-600">·</span>
+              <Link href="/register" className="font-medium text-stone-200 hover:underline">
+                Create an account
+              </Link>{" "}
+              to save everything
             </div>
           </div>
         </div>
       </section>
 
-      {/* ═══ CAPABILITIES — what Credon really does, one honest line each ═══ */}
-      <section id="capabilities" className="mx-auto max-w-6xl scroll-mt-20 px-5 py-20 md:py-28">
-        <Reveal>
+      {/* ═══ HOW IT WORKS — three steps, new section ═══ */}
+      <section id="how" className="mx-auto max-w-6xl scroll-mt-24 px-5 py-16 md:py-24">
+        <Reveal className="text-center">
           <p className="mb-3 text-[13px] font-semibold uppercase tracking-[0.14em] text-[#b4552e]">
-            What Credon does
+            How it works
           </p>
-          <h2 className="max-w-xl font-display text-4xl leading-tight tracking-tight md:text-5xl">
-            Six jobs. No pretending.
+          <h2 className="mx-auto max-w-xl font-display text-3xl leading-tight tracking-tight md:text-[42px]">
+            Ask. Credon checks. Work comes back.
           </h2>
-          <p className="mt-4 max-w-xl leading-relaxed text-stone-600">
-            Everything below works today. Nothing here is a mockup, a roadmap
-            promise, or a feature from another product.
-          </p>
         </Reveal>
-        <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {CAPABILITIES.map((cap, i) => (
-            <Reveal key={cap.title} delay={i % 3 === 1 ? "d-1" : i % 3 === 2 ? "d-2" : ""}>
-              <div className="flex h-full flex-col rounded-2xl border border-stone-900/[0.07] bg-white p-6 shadow-sm transition-all duration-300 hover:-translate-y-1 hover:shadow-lg">
-                <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-[#c9653c]/10 text-[#b4552e]">
-                  <cap.icon className="h-5.5 w-5.5" />
+        <div className="mt-10 grid gap-4 md:grid-cols-3">
+          {HOW_STEPS.map((step, i) => (
+            <Reveal key={step.n} delay={i === 1 ? "d-1" : i === 2 ? "d-2" : ""}>
+              <div className="relative h-full rounded-2xl border border-stone-900/[0.07] bg-white p-6 shadow-sm">
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#c9653c]/10 font-display text-[17px] font-semibold text-[#b4552e]">
+                  {step.n}
                 </span>
-                <h3 className="text-[17px] font-semibold tracking-tight">{cap.title}</h3>
-                <p className="mt-2 text-[14.5px] leading-relaxed text-stone-600">{cap.line}</p>
+                <h3 className="mt-4 text-[17px] font-semibold tracking-tight">{step.title}</h3>
+                <p className="mt-2 text-[14.5px] leading-relaxed text-stone-600">{step.line}</p>
               </div>
             </Reveal>
           ))}
         </div>
       </section>
 
-      {/* ═══ AGENT ═══ */}
-      <section id="agent" className="border-y border-stone-900/[0.06] bg-[#F3F1EC] scroll-mt-20">
-        <div className="mx-auto grid max-w-6xl items-center gap-14 px-5 py-24 md:grid-cols-2 md:py-32">
+      {/* ═══ JOBS — a numbered list, not a card grid ═══ */}
+      <section id="capabilities" className="scroll-mt-24 border-y border-stone-900/[0.06] bg-white">
+        <div className="mx-auto max-w-6xl px-5 py-16 md:py-24">
           <Reveal>
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <p className="mb-3 text-[13px] font-semibold uppercase tracking-[0.14em] text-[#b4552e]">
+                  What Credon does
+                </p>
+                <h2 className="max-w-xl font-display text-3xl leading-tight tracking-tight md:text-[42px]">
+                  Six jobs it actually does.
+                </h2>
+              </div>
+              <p className="max-w-sm text-[14.5px] leading-relaxed text-stone-500">
+                Everything below works today. Nothing here is a mockup, a roadmap promise, or a
+                feature from another product.
+              </p>
+            </div>
+          </Reveal>
+
+          <div className="mt-10">
+            {JOBS.map((job, i) => (
+              <Reveal key={job.title} delay={i % 2 === 1 ? "d-1" : ""}>
+                <div className="flex flex-col gap-3 border-t border-stone-900/[0.07] py-6 last:border-b sm:flex-row sm:items-start sm:gap-6">
+                  <span className="hidden font-mono text-[13px] text-stone-400 sm:block sm:pt-1">
+                    {String(i + 1).padStart(2, "0")}
+                  </span>
+                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#c9653c]/10 text-[#b4552e]">
+                    <job.icon className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-[17px] font-semibold tracking-tight">{job.title}</h3>
+                    <p className="mt-1 max-w-2xl text-[14.5px] leading-relaxed text-stone-600">
+                      {job.line}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => launch(job.sample)}
+                    disabled={launching}
+                    className="group inline-flex shrink-0 items-center gap-1.5 self-start rounded-full border border-stone-900/10 px-3.5 py-1.5 text-[13px] font-medium text-stone-700 transition-colors hover:border-[#c9653c]/40 hover:text-[#b4552e] disabled:opacity-40 sm:mt-1"
+                    title={`Ask Credon: ${job.sample}`}
+                  >
+                    Try it
+                    <ArrowIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                </div>
+              </Reveal>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* ═══ AGENT — centred: stepper, then the terminal, then the detail ═══ */}
+      <section id="agent" className="scroll-mt-24">
+        <div className="mx-auto max-w-6xl px-5 py-16 md:py-24">
+          <Reveal className="text-center">
             <p className="mb-3 text-[13px] font-semibold uppercase tracking-[0.14em] text-[#b4552e]">
               Agent mode
             </p>
-            <h2 className="font-display text-4xl leading-tight tracking-tight md:text-5xl">
+            <h2 className="mx-auto max-w-2xl font-display text-3xl leading-tight tracking-tight md:text-[42px]">
               Give it a goal. Watch the plan unfold.
             </h2>
-            <p className="mt-5 max-w-lg leading-relaxed text-stone-600">
-              Flip one switch and Credon stops answering sentence-by-sentence and starts
-              working like an engineer: it drafts a plan, searches, computes, self-checks
-              in a terminal, and delivers the finished result.
+            <p className="mx-auto mt-4 max-w-xl leading-relaxed text-stone-600">
+              Flip one switch and Credon stops answering sentence-by-sentence and starts working
+              like an engineer — drafting a plan, searching, computing, and delivering the
+              finished result.
             </p>
-            <ul className="mt-7 space-y-3.5">
+          </Reveal>
+
+          {/* the four agent phases, as a stepper */}
+          <Reveal delay="d-1">
+            <ol className="mx-auto mt-10 flex max-w-2xl items-center justify-between gap-1 sm:gap-2">
+              {AGENT_STEPS.map((step, i) => (
+                <li key={step} className="flex flex-1 flex-col items-center gap-2 text-center">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full border border-[#c9653c]/30 bg-white font-mono text-[12px] font-semibold text-[#b4552e] shadow-sm">
+                    {i + 1}
+                  </span>
+                  <span className="text-[12.5px] font-medium text-stone-700 sm:text-[13.5px]">{step}</span>
+                  {i < AGENT_STEPS.length - 1 && (
+                    <span aria-hidden className="hidden" />
+                  )}
+                </li>
+              ))}
+            </ol>
+          </Reveal>
+
+          <Reveal delay="d-2">
+            <div className="mx-auto mt-8 max-w-2xl">
+              <AgentCard />
+            </div>
+          </Reveal>
+
+          <Reveal delay="d-2">
+            <div className="mx-auto mt-8 grid max-w-3xl gap-3 sm:grid-cols-2">
               {[
                 "Plans multi-step workflows before touching anything",
                 "Runs Python in a locked-down sandbox with timeouts",
                 "Streams every step live — nothing hidden",
                 "Synthesizes a final report with sources",
               ].map((item) => (
-                <li key={item} className="flex items-start gap-3 text-[15px] text-stone-700">
-                  <span className="mt-1 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full bg-[#c9653c]/12 text-[10px] text-[#b4552e]">
+                <p key={item} className="flex items-start gap-2.5 rounded-xl border border-stone-900/[0.06] bg-white px-4 py-3 text-[14px] leading-snug text-stone-700 shadow-sm">
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#c9653c]/12 text-[10px] text-[#b4552e]">
                     ✓
                   </span>
                   {item}
-                </li>
+                </p>
               ))}
-            </ul>
-            <Link
-              href="/app"
-              className="mt-9 inline-flex h-11 items-center gap-2 rounded-xl bg-stone-900 px-6 text-[15px] font-medium text-white transition-all hover:-translate-y-0.5 hover:shadow-lg"
-            >
-              Try Agent mode →
-            </Link>
-          </Reveal>
-
-          <Reveal delay="d-2">
-            <AgentCard />
+            </div>
+            <div className="mt-8 text-center">
+              <Link
+                href="/app"
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-stone-900 px-6 text-[15px] font-medium text-white transition-all hover:-translate-y-0.5 hover:shadow-lg"
+              >
+                Try Agent mode →
+              </Link>
+            </div>
           </Reveal>
         </div>
       </section>
 
-      {/* ═══ UNDER THE HOOD — one model, honest about the engine ═══ */}
-      <section id="models" className="scroll-mt-20">
-        <div className="mx-auto max-w-6xl px-5 py-24 md:py-32">
-          <Reveal className="text-center">
+      {/* ═══ UNDER THE HOOD — provider list + plain truth, side by side ═══ */}
+      <section id="models" className="scroll-mt-24 border-t border-stone-900/[0.06] bg-[#F3F1EC]">
+        <div className="mx-auto max-w-6xl px-5 py-16 md:py-24">
+          <Reveal>
             <p className="mb-3 text-[13px] font-semibold uppercase tracking-[0.14em] text-[#b4552e]">
               Under the hood
             </p>
-            <h2 className="mx-auto max-w-2xl font-display text-4xl leading-tight tracking-tight md:text-5xl">
-              One question. One Credon mind.
+            <h2 className="max-w-xl font-display text-3xl leading-tight tracking-tight md:text-[42px]">
+              One Credon mind, three engines behind it.
             </h2>
-            <p className="mx-auto mt-5 max-w-xl text-stone-600">
-              Credon answers with one model, backed by a fallback chain across DeepSeek, Groq
-              and Gemini — and when no provider is reachable it says so instead of inventing an
-              answer.{" "}
-              <Link href="/status" className="font-medium text-[#b4552e] hover:underline">
-                See live provider status →
-              </Link>
-            </p>
           </Reveal>
 
-          <Reveal delay="d-1">
-            <MeshFlow />
-          </Reveal>
+          <div className="mt-10 grid gap-5 md:grid-cols-2">
+            <Reveal>
+              <div className="h-full rounded-2xl border border-stone-900/[0.07] bg-white p-6 shadow-sm md:p-7">
+                <p className="text-[13px] font-semibold uppercase tracking-[0.12em] text-stone-400">
+                  Fallback chain
+                </p>
+                <ul className="mt-5 space-y-5">
+                  {PROVIDERS.map((p) => (
+                    <li key={p.name} className="flex items-start gap-3">
+                      <span className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ${p.dot}`} />
+                      <div>
+                        <p className="font-mono text-[15px] font-semibold text-stone-900">{p.name}</p>
+                        <p className="mt-0.5 text-[13.5px] text-stone-500">{p.role}</p>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-6 border-t border-stone-900/[0.06] pt-4 text-[13.5px] leading-relaxed text-stone-600">
+                  The first live provider answers. If none is live, Credon says so instead of
+                  inventing an answer.{" "}
+                  <Link href="/status" className="font-medium text-[#b4552e] hover:underline">
+                    See live provider status →
+                  </Link>
+                </p>
+              </div>
+            </Reveal>
 
-          <Reveal delay="d-2">
-            <div className="mx-auto mt-12 grid max-w-3xl grid-cols-2 gap-4 sm:grid-cols-4">
-              {[
-                { n: "1", l: "model — Credon" },
-                { n: "3", l: "providers in the fallback chain" },
-                { n: "Live", l: "provider status on the status page" },
-                { n: "Free", l: "to try, no card needed" },
-              ].map((stat) => (
-                <div key={stat.l} className="rounded-2xl border border-stone-900/[0.07] bg-white p-5 text-center shadow-sm">
-                  <p className="font-display text-3xl tracking-tight text-[#b4552e]">{stat.n}</p>
-                  <p className="mt-1 text-[12.5px] text-stone-500">{stat.l}</p>
-                </div>
-              ))}
-            </div>
-          </Reveal>
-
-          {/* the plain truth about the model */}
-          <Reveal delay="d-2">
-            <p className="mx-auto mt-10 max-w-xl rounded-2xl border border-[#c9653c]/20 bg-[#c9653c]/[0.06] px-5 py-4 text-center text-[14px] leading-relaxed text-stone-700">
-              Plainly: Credon doesn&rsquo;t have a trained model of its own yet — a
-              fine-tune pilot is in progress. Until then DeepSeek, Groq and Gemini
-              are the temporary engine underneath, not Credon&rsquo;s identity. What
-              makes an answer Credon&rsquo;s is the research, the checking, and the
-              finished work on top.
-            </p>
-          </Reveal>
+            <Reveal delay="d-1">
+              <div className="flex h-full flex-col justify-center rounded-2xl border border-[#c9653c]/20 bg-[#c9653c]/[0.06] p-6 md:p-7">
+                <p className="text-[13px] font-semibold uppercase tracking-[0.12em] text-[#b4552e]">
+                  The plain truth
+                </p>
+                <p className="mt-4 text-[16px] leading-relaxed text-stone-800">
+                  Credon doesn&rsquo;t have a trained model of its own yet — a fine-tune pilot is
+                  in progress. Until then DeepSeek, Groq and Gemini are the temporary engine
+                  underneath, not Credon&rsquo;s identity.
+                </p>
+                <p className="mt-4 text-[14.5px] leading-relaxed text-stone-600">
+                  What makes an answer Credon&rsquo;s is the research, the checking, and the
+                  finished work on top.
+                </p>
+              </div>
+            </Reveal>
+          </div>
         </div>
       </section>
 
-      {/* ═══ FINAL CTA ═══ */}
-      <section className="px-5 pb-28">
-        <Reveal className="grain relative mx-auto max-w-5xl overflow-hidden rounded-3xl bg-stone-900 px-8 py-20 text-center md:py-24">
-          <div
-            aria-hidden
-            className="pointer-events-none absolute left-1/2 top-[-180px] h-[420px] w-[720px] -translate-x-1/2 rounded-full"
-            style={{ background: "radial-gradient(closest-side, rgba(224,129,88,0.25), transparent)" }}
-          />
-          <div className="relative mb-6 flex justify-center">
-            <CredonAvatar size={72} />
-          </div>
-          <h2 className="relative font-display text-4xl leading-tight text-[#FAF9F6] md:text-5xl">
-            Your next big answer is one question away.
+      {/* ═══ FINAL CTA — plain, light, no card ═══ */}
+      <section className="px-5 py-20 text-center md:py-28">
+        <Reveal>
+          <h2 className="mx-auto max-w-xl font-display text-4xl leading-tight tracking-tight md:text-5xl">
+            Start with one question.
           </h2>
-          <p className="relative mx-auto mt-4 max-w-md text-stone-300">
+          <p className="mx-auto mt-4 max-w-md leading-relaxed text-stone-600">
             Open Credon free and turn hours of tab-hopping into minutes of focused work.
           </p>
-          <Link
-            href="/app"
-            className="relative mt-8 inline-flex h-12 items-center gap-2 rounded-xl bg-[#c9653c] px-8 text-[15px] font-medium text-white shadow-lg shadow-black/30 transition-all hover:-translate-y-0.5 hover:bg-[#b4552e]"
-          >
-            Open Credon →
-          </Link>
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+            <Link
+              href="/app"
+              className="inline-flex h-12 items-center gap-2 rounded-xl bg-[#c9653c] px-8 text-[15px] font-medium text-white shadow-lg shadow-[#c9653c]/25 transition-all hover:-translate-y-0.5 hover:bg-[#b4552e]"
+            >
+              Open Credon →
+            </Link>
+            <Link
+              href="/register"
+              className="inline-flex h-12 items-center rounded-xl border border-stone-900/10 bg-white px-8 text-[15px] font-medium text-stone-800 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-md"
+            >
+              Create an account
+            </Link>
+          </div>
+          <p className="mt-5 text-[13px] text-stone-400">Free to try · no card needed</p>
         </Reveal>
       </section>
 
       {/* ═══ FOOTER ═══ */}
-      <footer className="border-t border-stone-900/[0.06] px-5 py-12">
-        <div className="mx-auto grid max-w-6xl gap-10 md:grid-cols-[1.4fr_1fr_1fr]">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <CredonMark size={24} />
-              <span className="text-[15px] font-semibold">Credon AI</span>
+      <footer className="border-t border-stone-900/[0.06] bg-white px-5 py-12">
+        <div className="mx-auto max-w-6xl">
+          <div className="flex flex-wrap items-start justify-between gap-8">
+            <div className="max-w-xs">
+              <div className="flex items-center gap-2.5">
+                <CredonMark size={24} />
+                <span className="text-[15px] font-semibold">Credon AI</span>
+              </div>
+              <p className="mt-3 text-[13.5px] leading-relaxed text-stone-500">
+                An agentic AI workspace that researches, reasons, reads your documents and builds —
+                free for students, researchers and builders.
+              </p>
+              <p className="mt-4 text-[12.5px] text-stone-400">Research · Reason · Build</p>
             </div>
-            <p className="mt-3 max-w-xs text-[13.5px] leading-relaxed text-stone-500">
-              An agentic AI workspace that researches, reasons, reads your documents and builds —
-              free for students, researchers and builders.
-            </p>
+            <div className="grid grid-cols-2 gap-10 sm:gap-16">
+              <div>
+                <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-stone-400">Product</p>
+                <ul className="space-y-2 text-[13.5px] text-stone-600">
+                  <li><a href="#capabilities" className="transition-colors hover:text-stone-900">Capabilities</a></li>
+                  <li><a href="#agent" className="transition-colors hover:text-stone-900">Agent mode</a></li>
+                  <li><a href="#models" className="transition-colors hover:text-stone-900">Under the hood</a></li>
+                  <li><Link href="/changelog" className="transition-colors hover:text-stone-900">Changelog</Link></li>
+                  <li><Link href="/status" className="transition-colors hover:text-stone-900">Status</Link></li>
+                </ul>
+              </div>
+              <div>
+                <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-stone-400">Company & legal</p>
+                <ul className="space-y-2 text-[13.5px] text-stone-600">
+                  <li><Link href="/about" className="transition-colors hover:text-stone-900">About Credon</Link></li>
+                  <li><Link href="/help" className="transition-colors hover:text-stone-900">Help & FAQ</Link></li>
+                  <li><Link href="/privacy" className="transition-colors hover:text-stone-900">Privacy policy</Link></li>
+                  <li><Link href="/terms" className="transition-colors hover:text-stone-900">Terms of use</Link></li>
+                  <li><Link href="/login" className="transition-colors hover:text-stone-900">Sign in</Link></li>
+                </ul>
+              </div>
+            </div>
           </div>
-          <div>
-            <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-stone-400">Product</p>
-            <ul className="space-y-2 text-[13.5px] text-stone-600">
-              <li><a href="#capabilities" className="transition-colors hover:text-stone-900">Capabilities</a></li>
-              <li><a href="#agent" className="transition-colors hover:text-stone-900">Agent mode</a></li>
-              <li><a href="#models" className="transition-colors hover:text-stone-900">Under the hood</a></li>
-              <li><Link href="/changelog" className="transition-colors hover:text-stone-900">Changelog</Link></li>
-              <li><Link href="/status" className="transition-colors hover:text-stone-900">Status</Link></li>
-            </ul>
+          <div className="mt-10 flex flex-col items-center justify-between gap-3 border-t border-stone-900/[0.06] pt-6 sm:flex-row">
+            <p className="text-[12.5px] text-stone-400">© {new Date().getFullYear()} Credon AI. All rights reserved.</p>
+            <Link href="/app" className="text-[12.5px] font-medium text-[#b4552e] hover:underline">
+              Open Credon →
+            </Link>
           </div>
-          <div>
-            <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-stone-400">Company & legal</p>
-            <ul className="space-y-2 text-[13.5px] text-stone-600">
-              <li><Link href="/about" className="transition-colors hover:text-stone-900">About Credon</Link></li>
-              <li><Link href="/help" className="transition-colors hover:text-stone-900">Help & FAQ</Link></li>
-              <li><Link href="/privacy" className="transition-colors hover:text-stone-900">Privacy policy</Link></li>
-              <li><Link href="/terms" className="transition-colors hover:text-stone-900">Terms of use</Link></li>
-              <li><Link href="/login" className="transition-colors hover:text-stone-900">Sign in</Link></li>
-            </ul>
-          </div>
-        </div>
-        <div className="mx-auto mt-10 flex max-w-6xl flex-col items-center justify-between gap-3 border-t border-stone-900/[0.06] pt-6 sm:flex-row">
-          <p className="text-[12.5px] text-stone-400">© {new Date().getFullYear()} Credon AI. All rights reserved.</p>
-          <p className="text-[12.5px] text-stone-400">Research · Reason · Build</p>
         </div>
       </footer>
     </div>
@@ -527,55 +643,6 @@ export default function LandingPage() {
 }
 
 /* ═══════════ pieces ═══════════ */
-
-function MeshFlow() {
-  const lanes = ["DeepSeek", "Groq", "Gemini"];
-  return (
-    <div className="mx-auto mt-12 max-w-3xl overflow-hidden rounded-2xl border border-stone-900/[0.08] bg-[#0d0d10] p-6 shadow-xl md:p-8">
-      <div className="flex flex-col items-center gap-6 md:flex-row md:gap-4">
-        {/* question */}
-        <div className="w-full max-w-[180px] shrink-0 rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 text-center">
-          <p className="text-[12px] text-white/45">your question</p>
-          <p className="mt-0.5 font-mono text-[12.5px] text-white/85">&quot;explain transformers&quot;</p>
-        </div>
-
-        {/* arrow */}
-        <svg width="24" height="24" viewBox="0 0 24 24" className="shrink-0 rotate-90 text-white/25 md:rotate-0" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-          <path d="M4 12h16m0 0-5-5m5 5-5 5" />
-        </svg>
-
-        {/* mesh core */}
-        <div className="relative flex-1 rounded-xl border border-[#e08158]/25 bg-[#e08158]/[0.05] p-4">
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {lanes.map((lane, i) => (
-              <span
-                key={lane}
-                className="anim-fade-in rounded-full border border-[#e08158]/30 bg-[#e08158]/10 px-3 py-1 font-mono text-[11px] text-[#f0956c]"
-                style={{ animationDelay: `${i * 0.1}s` }}
-              >
-                {lane}
-              </span>
-            ))}
-          </div>
-          <p className="mt-3 text-center text-[11.5px] leading-relaxed text-white/40">
-            fallback chain — first live provider answers; if none is live, Credon says so
-          </p>
-        </div>
-
-        {/* arrow */}
-        <svg width="24" height="24" viewBox="0 0 24 24" className="shrink-0 rotate-90 text-white/25 md:rotate-0" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-          <path d="M4 12h16m0 0-5-5m5 5-5 5" />
-        </svg>
-
-        {/* answer */}
-        <div className="w-full max-w-[170px] shrink-0 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.05] px-4 py-3 text-center">
-          <p className="text-[11px] text-emerald-300/70">via Credon</p>
-          <p className="mt-0.5 text-[12.5px] text-white/85">answer + sources</p>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 function AgentCard() {
   const lines = [
