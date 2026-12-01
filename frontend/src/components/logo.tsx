@@ -3,11 +3,63 @@
 import { useId } from "react";
 
 /**
- * Credon mark — an aperture: nested arcs opening toward a spark node.
- * Focus, insight, always-on intelligence.
+ * Credon mark — Swapnil's official logo
+ * (~/workspace/user/media_library/image/Screenshot_2026_1201_173951.png):
+ * an orange rounded-square tile with a single thick white "C" swirl —
+ * a near-circle open to the right, slightly taller than wide — and a
+ * small white dot at its centre. No spark, no second arc: the PNG is
+ * one bold swirl plus the dot.
+ *
+ * Geometry measured off the PNG (120x122, tile 62x62 at x35–96/y49–110):
+ * swirl centreline runs from the upper-right tip, over the top, around
+ * the left and down to the lower-right tip, opening ~90° on the right;
+ * stroke ~2.8 units, centre dot r~1.8, tile corner radius ~9.
+ *
  * Gradient IDs are unique per instance (useId) so multiple marks
  * on one page can never break each other's paint.
  */
+
+/** The mark's inner artwork (defs + tile + swirl + dot), no outer svg. */
+export function CredonMarkArt({
+  bgId,
+  coreId,
+  dotClassName,
+}: {
+  bgId: string;
+  coreId: string;
+  /** Extra class on the centre dot (avatar blink/bob hooks). */
+  dotClassName?: string;
+}) {
+  return (
+    <>
+      <defs>
+        <linearGradient id={bgId} x1="3" y1="2" x2="29" y2="31" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#F2A87F" />
+          <stop offset="0.55" stopColor="#E4835B" />
+          <stop offset="1" stopColor="#C9663D" />
+        </linearGradient>
+        <radialGradient id={coreId} cx="0.35" cy="0.3" r="1">
+          <stop stopColor="#FFFFFF" />
+          <stop offset="1" stopColor="#FFE3D1" />
+        </radialGradient>
+      </defs>
+
+      <rect x="1" y="1" width="30" height="30" rx="9" fill={`url(#${bgId})`} />
+
+      {/* the swirl: one thick white C, open to the right */}
+      <path
+        d="M20.7 9 A 7.2 8 0 1 0 22 20.2"
+        stroke="#FFFFFF"
+        strokeWidth="2.8"
+        strokeLinecap="round"
+        pathLength={100}
+      />
+      {/* centre dot */}
+      <circle cx="16" cy="16" r="1.8" fill={`url(#${coreId})`} className={dotClassName} />
+    </>
+  );
+}
+
 export function CredonMark({
   size = 32,
   animate = false,
@@ -20,7 +72,6 @@ export function CredonMark({
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const bgId = `cbg${uid}`;
   const coreId = `ccore${uid}`;
-  const arc = animate ? "logo-draw" : undefined;
 
   return (
     <svg
@@ -29,45 +80,10 @@ export function CredonMark({
       viewBox="0 0 32 32"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className={className}
+      className={`${animate ? "logo-draw" : ""} ${className}`}
       aria-hidden
     >
-      <defs>
-        <linearGradient id={bgId} x1="3" y1="2" x2="29" y2="31" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#F5A97F" />
-          <stop offset="0.55" stopColor="#E08158" />
-          <stop offset="1" stopColor="#BC4E28" />
-        </linearGradient>
-        <radialGradient id={coreId} cx="0.35" cy="0.3" r="1">
-          <stop stopColor="#FFFFFF" />
-          <stop offset="1" stopColor="#FFE3D1" />
-        </radialGradient>
-      </defs>
-
-      <rect x="1" y="1" width="30" height="30" rx="9" fill={`url(#${bgId})`} />
-
-      {/* outer aperture arc */}
-      <path
-        d="M22.6 9.2 A 8.1 8.1 0 1 0 24.3 20.6"
-        stroke="#FFFFFF"
-        strokeWidth="2.7"
-        strokeLinecap="round"
-        pathLength={100}
-        className={arc}
-      />
-      {/* inner aperture arc */}
-      <path
-        d="M19.2 12.6 A 4.6 4.6 0 1 0 20.1 19.7"
-        stroke="rgba(255,255,255,0.82)"
-        strokeWidth="2.3"
-        strokeLinecap="round"
-        pathLength={100}
-        className={arc}
-      />
-      {/* core */}
-      <circle cx="16" cy="16" r="2" fill={`url(#${coreId})`} />
-      {/* spark node in the opening */}
-      <circle cx="23.6" cy="8.4" r="1.7" fill="#FFFFFF" />
+      <CredonMarkArt bgId={bgId} coreId={coreId} />
     </svg>
   );
 }

@@ -1,19 +1,23 @@
 "use client";
 
 import { useEffect, useId, useState } from "react";
+import { CredonMarkArt } from "@/components/logo";
 
 /**
- * CredonAvatar — Credon's face, Muse-style behaviours, Credon's own look.
+ * CredonAvatar — Credon's face is the official logo mark (the orange
+ * tile with the white C-swirl and centre dot), with Muse-style behaviours.
  *
- * - Persistent animated presence: gentle idle bob + blinking eyes.
+ * - Persistent animated presence: gentle idle bob + the centre dot
+ *   blinking/pulsing.
  * - Working scene instead of a spinner: while working, Credon sits at a
- *   little laptop, typing — eyes bob, face pulses.
+ *   little laptop, typing — the mark lifts, the dot bobs, keys flash.
  * - Acknowledgement: pass a changing `ackKey` (e.g. bump it when the user
  *   sends a message) and the avatar does a quick bounce/nod.
- * - Changeable look: classic / sunglasses / headphones / cap. The chosen
- *   look is saved in localStorage and every CredonAvatar on screen picks
- *   it up (via a `credon-look-changed` event), so the look also appears
- *   in the working scene and next to messages.
+ * - Changeable look: classic / sunglasses / headphones / cap, drawn as
+ *   overlays on the logo mark. The chosen look is saved in localStorage
+ *   and every CredonAvatar on screen picks it up (via a
+ *   `credon-look-changed` event), so the look also appears in the
+ *   working scene and next to messages.
  *
  * Pure SVG + CSS, no image files, no new dependencies.
  *
@@ -99,6 +103,7 @@ export function CredonAvatar({
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const bgId = `cav${uid}`;
+  const coreId = `cavc${uid}`;
   const [storedLook, setStoredLook] = useState<CredonLook>("classic");
 
   useEffect(() => {
@@ -137,47 +142,25 @@ export function CredonAvatar({
           xmlns="http://www.w3.org/2000/svg"
           aria-hidden
         >
-          {/* face */}
-          <rect x="2" y="2" width="44" height="44" rx="14" fill={`url(#${bgId})`} />
-          <defs>
-            <linearGradient id={bgId} x1="6" y1="4" x2="42" y2="46" gradientUnits="userSpaceOnUse">
-              <stop stopColor="#F5A97F" />
-              <stop offset="0.55" stopColor="#E08158" />
-              <stop offset="1" stopColor="#BC4E28" />
-            </linearGradient>
-          </defs>
-
-          {/* face group lifts a touch when the laptop appears */}
-          <g transform={isWorking ? "translate(0 -3)" : undefined}>
-            {/* eyes */}
-            {resolvedLook === "shades" ? (
-              <g>
-                <rect x="12" y="15.5" width="10.5" height="7" rx="3.5" fill="#1F1F24" />
-                <rect x="25.5" y="15.5" width="10.5" height="7" rx="3.5" fill="#1F1F24" />
-                <path d="M22.5 18.5 H25.5" stroke="#1F1F24" strokeWidth="2" strokeLinecap="round" />
-                <circle cx="15" cy="17.5" r="1.2" fill="rgba(255,255,255,0.75)" />
-                <circle cx="28.5" cy="17.5" r="1.2" fill="rgba(255,255,255,0.75)" />
-              </g>
-            ) : (
-              <g>
-                <circle className="credon-avatar-eye" cx="18" cy="20" r="3.2" fill="#FFFFFF" />
-                <circle className="credon-avatar-eye credon-avatar-eye-2" cx="30" cy="20" r="3.2" fill="#FFFFFF" />
-              </g>
-            )}
-            {/* cheeks */}
-            <circle cx="13.5" cy="27" r="2.4" fill="rgba(255,255,255,0.35)" />
-            <circle cx="34.5" cy="27" r="2.4" fill="rgba(255,255,255,0.35)" />
-            {/* smile */}
-            <path
-              d="M18 29.5 Q24 35 30 29.5"
-              stroke="#FFFFFF"
-              strokeWidth="2.6"
-              strokeLinecap="round"
-              fill="none"
-            />
+          {/* the logo mark — the face. Its artboard is 32 units, scaled
+              into this 48-unit one; the group lifts a touch when the
+              laptop appears. */}
+          <g transform={isWorking ? "translate(0 -3) scale(1.5)" : "scale(1.5)"}>
+            <CredonMarkArt bgId={bgId} coreId={coreId} dotClassName="credon-avatar-eye" />
           </g>
 
-          {/* cap — sits on top of the face */}
+          {/* sunglasses — lenses over the mark's upper half */}
+          {resolvedLook === "shades" && (
+            <g>
+              <rect x="12" y="15.5" width="10.5" height="7" rx="3.5" fill="#1F1F24" />
+              <rect x="25.5" y="15.5" width="10.5" height="7" rx="3.5" fill="#1F1F24" />
+              <path d="M22.5 18.5 H25.5" stroke="#1F1F24" strokeWidth="2" strokeLinecap="round" />
+              <circle cx="15" cy="17.5" r="1.2" fill="rgba(255,255,255,0.75)" />
+              <circle cx="28.5" cy="17.5" r="1.2" fill="rgba(255,255,255,0.75)" />
+            </g>
+          )}
+
+          {/* cap — sits on top of the tile */}
           {resolvedLook === "cap" && (
             <g>
               <path d="M7 15 Q7 3 24 3 Q41 3 41 15 L41 16.5 L7 16.5 Z" fill="#2B2B30" />
@@ -205,9 +188,6 @@ export function CredonAvatar({
               <rect x="9" y="42" width="30" height="3.4" rx="1.7" fill="#2B2B30" />
             </g>
           )}
-
-          {/* spark */}
-          <circle cx="38" cy="10" r="2" fill="#FFFFFF" />
         </svg>
       </span>
       <style jsx>{`
