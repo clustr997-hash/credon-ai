@@ -10,7 +10,7 @@ free Colab/Kaggle GPUs.
 
 | File | What it is |
 | --- | --- |
-| `credon_distill_pilot.jsonl` | Pilot training set. 150 examples (batches 1–3 of the 500-example pilot). |
+| `credon_distill_pilot.jsonl` | Pilot training set. 200 examples (batches 1–4 of the 500-example pilot). |
 | `credon_distill_pilot.meta.json` | Per-line category of the pilot file, plus the mix counts. |
 | `credon_distill_eval.jsonl` | Held-out blind-test set. 50 questions + reference answers. Never train on this file. |
 | `credon_distill_eval.meta.json` | Meta for the eval file. |
@@ -33,20 +33,22 @@ exactly, so the training pipeline can consume the file directly:
 - `output`: Credon's answer, in Credon's voice.
 - `system`: identical in every example. Never vary it.
 
-## Mix (pilot batches 1–3: 150)
+## Mix (pilot batches 1–4: 200)
 
 | Category | Count | Share |
 | --- | --- | --- |
-| `concept` — DSA, DBMS, OS, CN, ML, maths, electronics, explained simply | 60 | 40% |
-| `study_plan` — concrete day-by-day plans | 36 | 24% |
-| `cited_research` — answers with real sources, including honest "I cannot verify" cases | 30 | 20% |
-| `hinglish` — natural Roman-script Hinglish, never translated English | 24 | 16% |
+| `concept` — DSA, DBMS, OS, CN, ML, maths, electronics, explained simply | 80 | 40% |
+| `study_plan` — concrete day-by-day plans | 48 | 24% |
+| `cited_research` — answers with real sources, including honest "I cannot verify" cases | 40 | 20% |
+| `hinglish` — natural Roman-script Hinglish, never translated English | 32 | 16% |
 
 Batch 2 (lines 51–100) added: computer networks (OSI, DNS, HTTP/HTTPS, subnetting, router vs switch), electronics (Ohm's law, transistor, AC/DC, logic gates, capacitor, diode), maths (derivative, integration, Bayes, matrices), more DSA/OS/ML (quicksort, BFS vs DFS, semaphores, bias-variance), and more "cannot verify" research cases (world population, next World Cup winner, exact star count).
 
 Batch 3 (lines 101–150) added: more maths (probability, mean/median/mode, standard deviation, vectors, eigenvalues, permutations vs combinations, conditional probability), more CN (TCP three-way handshake, IPv4 vs IPv6, HTTP methods, MAC address, firewall), more electronics (op-amp, flip-flops, microcontroller vs microprocessor), more DSA (graphs, dynamic programming, Dijkstra, heap, greedy), more "cannot verify" research cases (Sensex next month, next IPL winner, exact grains of sand), and cited research with verified live sources (Burj Khalifa, Mariana Trench, Ada Lovelace, Tim Berners-Lee, UN membership, speed of sound, gold).
 
 The eval file is now at the plan's 50 questions: 20 concepts, 10 study plans, 10 current facts, 5 Hinglish, 5 trick questions.
+
+Batch 4 (lines 151–200) is the s1 + DeepSeek-R1 experiment (arXiv:2501.19393, arXiv:2501.12948): examples picked for difficulty, diversity and quality rather than coverage - more multi-step reasoning (multi-hop, compare-and-decide, debug-a-mistake), harder study plans, fewer trivial one-line facts. 15 of the 50 carry a short, real-content R1-style reasoning trace (`<think>...</think>`, 2–5 sentences) before the final answer; the final answer is complete on its own, and no trace is ever empty (the pilot eval showed empty think blocks leaking into answers). 6 of the 50 are honest-answers examples on sensitive topics other AIs usually refuse - phishing, the dark web, alcohol harm reduction, the encryption-backdoor debate, vaping risks, cannabis history - answered fully, factually and educationally, with risks and lawful context stated. Hard boundary, never crossed: no instructions to commit crimes, make weapons or harmful substances, evade law enforcement, or harm anyone.
 
 ## Quality rules (non-negotiable)
 
@@ -86,9 +88,9 @@ encoding damage. It also checks the meta file's category counts.
 4. If a new example is a question that already exists in the eval file,
    rewrite the question or move it to eval — overlap is rejected.
 
-## Growing 150 to 500
+## Growing 200 to 500
 
-- Batches 4–10: repeat in batches of 50 until 500. Keep the mix at 40/25/20/15.
+- Batches 5–10: repeat in batches of 50 until 500. Keep the mix at 40/25/20/15.
 - The plan's hand-written gold 100 set the ceiling: the best examples
   are written by Swapnil himself, in his own words. Teacher drafts are
   the floor, not the ceiling.
