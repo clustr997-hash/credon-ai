@@ -942,6 +942,11 @@ def _answer_from_sources_improved(
     meanings, fragments only, junk only) — callers must then fall through
     to the honest 'couldn't verify' answer instead of pasting fragments.
     """
+    # Safety net: this function echoes the query back as the answer
+    # heading, so a leaked '[Response style instructions: ...]' block in
+    # the query would appear verbatim in user-visible text. Style hints
+    # belong in the system message only — strip any that slip through.
+    query = re.sub(r"\[Response style instructions:[^\]]*\]", "", query, flags=re.DOTALL)
     if not sources:
         if target_language == "hinglish":
             return (

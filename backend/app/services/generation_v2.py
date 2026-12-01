@@ -223,6 +223,7 @@ def _build_messages(
     thinking: str = "",
     product_mode: str | None = None,
     answer_style: str | None = None,
+    style_hints: str | None = None,
 ) -> list[dict[str, str]]:
     lang_hint = (
         "\nReply in natural Hinglish (Hindi+English in Latin script)."
@@ -241,8 +242,16 @@ def _build_messages(
         # No sources — math, coding, general knowledge, or casual chat
         user_msg = f"Question: {query}{lang_hint}{analysis}"
 
+    # Response-style hints (concise/detailed/news/math/…) live in the
+    # SYSTEM message only. They must never be appended to the user query:
+    # fallback answers echo the query back as a heading, so a hint block
+    # in the query would leak into user-visible text verbatim.
+    system_content = _system_prompt(product_mode, answer_style)
+    if style_hints and style_hints.strip():
+        system_content += "\n\nResponse style for this request:\n" + style_hints.strip()
+
     return [
-        {"role": "system", "content": _system_prompt(product_mode, answer_style)},
+        {"role": "system", "content": system_content},
         {"role": "user", "content": user_msg},
     ]
 
@@ -263,6 +272,17 @@ def _build_thinking_messages(
 
 # ── Fallback (no model) ─────────────────────────────────────────
 
+_STYLE_INSTRUCTIONS_RE = re.compile(r"\[Response style instructions:[^\]]*\]", re.DOTALL)
+
+
+def _strip_style_instructions(text: str) -> str:
+    """Safety net: remove any leaked '[Response style instructions: ...]'
+    block from user-visible text. Internal style hints must live in the
+    system message only; if another path ever shapes a query with them,
+    they still can never appear in an answer."""
+    return _STYLE_INSTRUCTIONS_RE.sub("", text)
+
+
 def _fallback_answer(
     query: str, sources: list[dict[str, Any]], target_language: str
 ) -> str:
@@ -272,6 +292,7 @@ def _fallback_answer(
     question. Synthesises from real sources (with URLs) when they
     exist, otherwise says honestly that the answer could not be verified.
     """
+    query = _strip_style_instructions(query)
     from .credon_brain import _answer_from_sources_improved
 
     # PRIORITY 1: synthesise from the sources we actually have.
@@ -379,6 +400,7 @@ def generate_answer_stream(
     thinking: str = "",
     product_mode: str | None = None,
     answer_style: str | None = None,
+    style_hints: str | None = None,
 ) -> Generator[str, None, None]:
     if not _use_model():
         yield _fallback_answer(query, sources, target_language)
@@ -386,6 +408,7 @@ def generate_answer_stream(
     msgs = _build_messages(
         query, sources, target_language, thinking=thinking,
         product_mode=product_mode, answer_style=answer_style,
+        style_hints=style_hints,
     )
     had_output = False
     for token in generate_stream(msgs, model=model):
@@ -403,12 +426,14 @@ def generate_grounded_answer(
     thinking: str = "",
     product_mode: str | None = None,
     answer_style: str | None = None,
+    style_hints: str | None = None,
 ) -> str:
     if not _use_model():
         return _fallback_answer(query, sources, target_language)
     msgs = _build_messages(
         query, sources, target_language, thinking=thinking,
         product_mode=product_mode, answer_style=answer_style,
+        style_hints=style_hints,
     )
 
     # Use orchestrator (single-model path) when available

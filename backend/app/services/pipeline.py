@@ -23,13 +23,13 @@ Rules for the visible final response:
 6. For creative writing/story/comic continuation requests, continue the story immediately in the user's format. Do not merely suggest directions, summarize, or ask the user to choose.
 """
 
-def build_pipeline_messages(query: str, sources: list[dict[str, Any]], target_language: str, analysis: dict[str, Any], context: str = "") -> list[dict[str, str]]:
+def build_pipeline_messages(query: str, sources: list[dict[str, Any]], target_language: str, analysis: dict[str, Any], context: str = "", style_hints: str | None = None) -> list[dict[str, str]]:
     intent = analysis.get("intent", "General")
     mode = analysis.get("mode", "Casual chat")
     ref_content = analysis.get("referenced_content", "")
 
     # Base system prompt
-    base_msgs = _build_messages(query, sources, target_language)
+    base_msgs = _build_messages(query, sources, target_language, style_hints=style_hints)
     system_msg = base_msgs[0]['content']
 
     # Inject planner/critic instructions
@@ -52,7 +52,8 @@ def generate_pipeline_stream(
     target_language: str,
     transcript: list[dict[str, str]],
     model: str | None = None,
-    context: str = ""
+    context: str = "",
+    style_hints: str | None = None,
 ) -> Generator[str, None, None]:
     if not _use_model():
         yield _fallback_answer(query, sources, target_language)
@@ -63,7 +64,7 @@ def generate_pipeline_stream(
     print(f"[Pipeline] Analysis: {analysis}")
 
     # Step 2 & 3: Plan & Generate
-    msgs = build_pipeline_messages(query, sources, target_language, analysis, context)
+    msgs = build_pipeline_messages(query, sources, target_language, analysis, context, style_hints=style_hints)
 
     had_output = False
     buffer = ""

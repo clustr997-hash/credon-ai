@@ -352,6 +352,11 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     question = user_msg.split("--- Sources ---")[0].strip()
     question = re.sub(r"^Question:\s*", "", question).strip()
     question = question.split("--- Internal Analysis ---")[0].strip()
+    # Safety net: the question is echoed back as the fallback answer's
+    # heading (capped at 200 chars), so a leaked '[Response style
+    # instructions: ...]' block in it would appear verbatim in
+    # user-visible text. Style hints belong in the system message only.
+    question = re.sub(r"\[Response style instructions:[^\]]*\]", "", question, flags=re.DOTALL).strip()
 
     # Agent synthesis prompts are long work logs, not questions. Never match
     # them against the hardcoded Knowledge Base — a fuzzy match (e.g. the

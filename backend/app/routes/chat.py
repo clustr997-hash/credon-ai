@@ -662,7 +662,8 @@ def _image_response_metadata() -> dict[str, Any]:
 
 def _clean_answer(text: str) -> str:
     """Remove internal planner/debug text before an answer is shown or saved."""
-    out = re.sub(r"(?is)<plan\b[^>]*>.*?</plan>", "", text)
+    out = re.sub(r"\[Response style instructions:[^\]]*\]", "", text, flags=re.DOTALL)
+    out = re.sub(r"(?is)<plan\b[^>]*>.*?</plan>", "", out)
     out = re.sub(r"(?is)</?plan\b[^>]*>", "", out)
     out = re.sub(r"(?im)^\s*(Intent verified|Missing Information|Did I answer the user's actual question|Did I ignore important context|Am I repeating myself|Can this answer be shorter|Is a table better|Should I ask a follow-up question)\s*:?[^\n]*\n?", "", out)
     out = re.sub(r"\[(\d+)\]", "", out)
@@ -952,11 +953,18 @@ def _shape_query_for_user_intent(
     if not hints:
         return query_for_model, {"detail_preference": detail_pref}
 
-    shaped = query_for_model + "\n\n[Response style instructions: " + " ".join(hints) + "]"
-    meta: dict[str, object] = {"detail_preference": detail_pref}
+    # The hints are returned in meta for the caller to pass into the
+    # SYSTEM message of the model call. They are deliberately NOT
+    # appended to the query: fallback answers echo the query back as a
+    # heading, so a "[Response style instructions: ...]" block in the
+    # query leaked verbatim into user-visible answers.
+    meta: dict[str, object] = {
+        "detail_preference": detail_pref,
+        "style_hints": " ".join(hints),
+    }
     if news_top_n > 0:
         meta["news_top_n"] = news_top_n
-    return shaped, meta
+    return query_for_model, meta
 
 
 def _is_pdf_reference_query(query: str) -> bool:
@@ -1121,6 +1129,9 @@ def chat(payload: ChatRequest) -> ChatResponse:
     working_query = _contextual_query(cleaned_query, transcript)
     working_query, code_mode_active = _code_enhanced_query(working_query, payload.code_mode)
     working_query, intent_meta = _shape_query_for_user_intent(working_query, cleaned_query, transcript)
+    # Style hints (concise/detailed/news/math/…) go into the model call's
+    # SYSTEM message only — never into the user-visible query text.
+    style_hints = str(intent_meta.get("style_hints", "") or "")
     working_query = _with_user_profile(working_query, payload.metadata)
     cache_key = _response_cache_key(
         user_id=payload.user_id,
@@ -1383,6 +1394,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
             thinking="",
             product_mode=product_mode,
             answer_style=answer_style,
+            style_hints=style_hints or None,
         )
         answer = _clean_answer(fast_answer)
         suggestions = extract_suggestions(answer)
@@ -1474,6 +1486,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
         working_query, results, target_language,
         model=chosen_model, thinking=thinking,
         product_mode=product_mode, answer_style=answer_style,
+        style_hints=style_hints or None,
     )
     model_answer = _clean_answer(raw_model_answer)
 
@@ -1574,6 +1587,9 @@ def chat_stream(payload: ChatRequest):
     working_query = _contextual_query(cleaned_query, transcript)
     working_query, code_mode_active = _code_enhanced_query(working_query, payload.code_mode)
     working_query, intent_meta = _shape_query_for_user_intent(working_query, cleaned_query, transcript)
+    # Style hints (concise/detailed/news/math/…) go into the model call's
+    # SYSTEM message only — never into the user-visible query text.
+    style_hints = str(intent_meta.get("style_hints", "") or "")
     working_query = _with_user_profile(working_query, payload.metadata)
     cache_key = _response_cache_key(
         user_id=payload.user_id,
@@ -1820,6 +1836,7 @@ def chat_stream(payload: ChatRequest):
             thinking="",
             product_mode=product_mode,
             answer_style=answer_style,
+            style_hints=style_hints or None,
         )
         answer_text = _clean_answer(fast_answer)
         suggestions = extract_suggestions(answer_text)
@@ -1966,7 +1983,8 @@ def chat_stream(payload: ChatRequest):
             target_language=target_language,
             transcript=transcript,
             model=chosen_model,
-            context=reply_context
+            context=reply_context,
+            style_hints=style_hints or None,
         ):
             full_answer.append(token)
             yield f"data: {_json.dumps({'type': 'token', 'content': token})}\n\n"
