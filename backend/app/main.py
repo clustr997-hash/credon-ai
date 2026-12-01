@@ -133,8 +133,131 @@ def _provider_check_openai_compatible(
         return {"configured": True, "ok": False, "error": str(exc)}
 
 
+def _scrub_secret(text: str, api_key: str) -> str:
+    """Remove anything that could leak a credential from an error string."""
+    cleaned = text
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[redacted]")
+    # DeepSeek masks keys as ****test in its messages, but redact any
+    # sk-... token shape anyway so no part of a key can ever surface.
+    cleaned = re.sub(r"sk-[A-Za-z0-9_\-]{4,}", "[redacted]", cleaned)
+    return cleaned
+
+
 def _provider_check_deepseek() -> dict[str, object]:
-    return _provider_check_openai_compatible("deepseek", "DEEPSEEK_API_KEY", "https://api.deepseek.com")
+    """DeepSeek readiness probe that tests REAL generation, not just the key.
+
+    The old check only did GET /models, which stays green (200) even when
+    chat completions fail — e.g. an exhausted balance returns 402 only on
+    /chat/completions. So: first the /models probe (key validity), then a
+    tiny real completion with the fast deepseek-chat model. ok is True only
+    when the model actually generates non-empty text.
+    """
+    models_probe = _provider_check_openai_compatible(
+        "deepseek", "DEEPSEEK_API_KEY", "https://api.deepseek.com"
+    )
+    if not models_probe.get("configured"):
+        return models_probe
+    if not models_probe.get("ok"):
+        return {
+            "configured": True,
+            "ok": False,
+            "http_status": models_probe.get("http_status"),
+            "models_http_status": models_probe.get("http_status"),
+            "error": "key valid check failed: "
+            + str(models_probe.get("error") or "provider_unreachable_or_auth_failed"),
+        }
+
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    try:
+        resp = requests.post(
+            f"{base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "deepseek-chat",
+                "messages": [
+                    {"role": "user", "content": "Reply with the single word OK."}
+                ],
+                "max_tokens": 5,
+                "temperature": 0,
+            },
+            timeout=15,
+        )
+    except requests.Timeout:
+        return {
+            "configured": True,
+            "ok": False,
+            "models_http_status": models_probe.get("http_status"),
+            "error": "key valid but generation failed: timeout (no response in 15s)",
+        }
+    except Exception as exc:
+        return {
+            "configured": True,
+            "ok": False,
+            "models_http_status": models_probe.get("http_status"),
+            "error": "key valid but generation failed: connection failed: "
+            + _scrub_secret(str(exc), api_key)[:200],
+        }
+
+    if not resp.ok:
+        status = resp.status_code
+        label = {
+            400: "bad request",
+            401: "auth failed",
+            402: "insufficient balance",
+            403: "forbidden",
+            404: "model not found",
+            429: "rate limited",
+            500: "provider error",
+            502: "provider error",
+            503: "provider error",
+        }.get(status, f"http {status}")
+        detail = ""
+        try:
+            detail = str(resp.json().get("error", {}).get("message", "") or "")
+        except Exception:
+            detail = ""
+        detail = _scrub_secret(detail, api_key)[:200]
+        return {
+            "configured": True,
+            "ok": False,
+            "http_status": status,
+            "models_http_status": models_probe.get("http_status"),
+            "error": f"key valid but generation failed: {status} {label}"
+            + (f": {detail}" if detail else ""),
+        }
+
+    generated = ""
+    try:
+        generated = (
+            resp.json()
+            .get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+            or ""
+        ).strip()
+    except Exception:
+        generated = ""
+    if not generated:
+        return {
+            "configured": True,
+            "ok": False,
+            "http_status": resp.status_code,
+            "models_http_status": models_probe.get("http_status"),
+            "error": "key valid but generation failed: empty completion (no text generated)",
+        }
+    return {
+        "configured": True,
+        "ok": True,
+        "http_status": resp.status_code,
+        "models_http_status": models_probe.get("http_status"),
+        "generated_text": generated[:20],
+        "error": "",
+    }
 
 
 def _provider_check_groq() -> dict[str, object]:
