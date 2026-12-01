@@ -63,7 +63,7 @@ export type Message = {
   streaming?: boolean;
   thinkingStreaming?: boolean;
   replyTo?: string;
-  attachments?: { type: "image" | "pdf"; name: string; url?: string; text?: string }[];
+  attachments?: { type: "image" | "pdf"; name: string; url?: string; text?: string; size?: number }[];
   agent?: AgentState;
   metadata?: Record<string, unknown>;
   error?: boolean;
@@ -246,4 +246,73 @@ export function domainOf(url: string): string {
 
 export function faviconFor(url: string): string {
   return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domainOf(url))}&sz=64`;
+}
+
+/* ── provider generation status ────────────────────────────────
+ * GET /health/providers runs a REAL generation probe per model
+ * provider (a tiny completion), so ok:false means the model genuinely
+ * cannot generate — not just a stale key check. Each call costs one
+ * tiny DeepSeek completion, so the result is cached in memory for
+ * 5 minutes and at most one request is ever in flight. Callers must
+ * only call this when the user actually opens the Activity panel —
+ * never on a timer, never on every render. */
+export type ProviderStatusEntry = {
+  name: string;
+  ok: boolean;
+  error: string;
+};
+
+export type ProviderStatus = {
+  /** True when at least one model provider can actually generate. */
+  canGenerate: boolean;
+  /** Model providers only (deepseek/groq/gemini/openrouter/cerebras). */
+  providers: ProviderStatusEntry[];
+  /** False when the backend itself could not be reached at all. */
+  reachable: boolean;
+  checkedAt: number;
+};
+
+const MODEL_PROVIDERS = ["deepseek", "groq", "gemini", "openrouter", "cerebras"] as const;
+const PROVIDER_STATUS_TTL_MS = 5 * 60 * 1000;
+
+let providerStatusCache: ProviderStatus | null = null;
+let providerStatusCacheAt = 0;
+let providerStatusInFlight: Promise<ProviderStatus> | null = null;
+
+export function getProviderStatus(): Promise<ProviderStatus> {
+  const now = Date.now();
+  if (providerStatusCache && now - providerStatusCacheAt < PROVIDER_STATUS_TTL_MS) {
+    return Promise.resolve(providerStatusCache);
+  }
+  if (providerStatusInFlight) return providerStatusInFlight;
+  providerStatusInFlight = (async () => {
+    try {
+      const base = await getLiveApiBase();
+      const res = await fetch(`${base}/health/providers`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`health check failed (${res.status})`);
+      const data = await res.json();
+      const checks = (data?.checks ?? {}) as Record<string, { ok?: boolean; error?: string }>;
+      const providers: ProviderStatusEntry[] = MODEL_PROVIDERS.map((name) => ({
+        name,
+        ok: Boolean(checks[name]?.ok),
+        error: String(checks[name]?.error ?? ""),
+      }));
+      const result: ProviderStatus = {
+        canGenerate: providers.some((p) => p.ok),
+        providers,
+        reachable: true,
+        checkedAt: Date.now(),
+      };
+      providerStatusCache = result;
+      providerStatusCacheAt = Date.now();
+      return result;
+    } catch {
+      // Backend unreachable — never cache this, so reopening the panel
+      // re-probes instead of showing a stale failure.
+      return { canGenerate: false, providers: [], reachable: false, checkedAt: Date.now() };
+    } finally {
+      providerStatusInFlight = null;
+    }
+  })();
+  return providerStatusInFlight;
 }

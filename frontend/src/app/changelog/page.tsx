@@ -3,37 +3,60 @@ import { MetaPage } from "@/components/meta-page";
 
 export const metadata: Metadata = { title: "Changelog" };
 
+/* Every entry below is a real commit in this repo (git log) — dates are
+ * commit dates, wording is the commit subject. Nothing invented. */
+
 const RELEASES = [
   {
-    version: "2.0",
-    date: "August 2026",
-    tag: "The workspace release",
+    date: "1 December 2026",
+    tag: "Credon learns to be its own model",
     items: [
-      "Credon Alpha model family — automatic routing with failover, always answers",
-      "Agent mode: plans, researches, browses pages, writes files, runs sandboxed Python, and iterates on follow-ups",
-      "Agent workspace panel: live Plan · Terminal · Files · Report",
-      "Canvas workspace for long answers with Export PDF & Export PPTX (client-side)",
-      "Reads PDFs and images — even without the backend engine",
-      "Voice conversation: talk to Credon, it talks back",
-      "Split Answer: compare two Credon models side-by-side",
-      "Exam prep: /studyplan, /flashcards, /quiz commands",
-      "Scheduled jobs with push notifications",
-      "Memory page — see, edit and forget what Credon learned",
-      "Prompt library + slash commands",
-      "arXiv paper search and YouTube transcript research",
-      "Free image generation in chat",
-      "Share snapshots, offline-friendly PWA, new aperture logo",
-      "New landing page — ask Credon directly from the hero",
+      "Distillation batch 2: training data grows 50 → 100 examples, eval set 20 → 50 questions, zero train/eval overlap",
+      "Colab QLoRA pilot notebook: Qwen3-8B fine-tune on a free T4 GPU, 3 epochs, adapter saved to Drive",
+      "Distillation pilot batch 1: first 50 teacher-written examples (concepts, study plans, cited research, Hinglish) + 20-question blind eval set",
+      "Upload fix: attachments get real previews, text-less files get an honest “can’t read this” note instead of a guess",
+      "Message actions always visible on touch devices — Copy · Share · Read aloud · Regenerate · 👍 · 👎",
+      "Official Credon logo mark replaces the smiley-face avatar everywhere",
+      "Free-tier model fallback chain: DeepSeek → Groq (gpt-oss-20b) → Gemini (2.5-flash), failing fast on 401/402",
+      "Self-questions answered properly (“What do you do” no longer goes to web search) and source titles are real everywhere",
+      "Health check now tests real model generation, not just key validity — a dead balance shows as down",
+      "PDF and chat typography: Inter font, real hierarchy, clickable citations, no garbled glyphs",
     ],
   },
   {
-    version: "1.0",
-    date: "Earlier 2026",
-    tag: "First public build",
+    date: "30 November 2026",
+    tag: "One model, correct answers",
     items: [
-      "Streaming chat with web research, thinking traces and sources",
-      "PDF/image ingestion with OCR and knowledge retrieval",
-      "Firebase auth, sessions and feedback learning loop",
+      "One real model: the model list is now exactly one “credon” instead of a renamed-provider menu",
+      "Exam-prep PDF fix: agent uses a fast model with a longer timeout and honest failure instead of echoing its work log",
+      "“Can’t reach any model” on cold start fixed",
+      "Agent mode fixed for exam prep (cheat-sheet PDF + quiz)",
+      "Credon avatar like Muse: working scene, live status line, tap for activity, changeable look",
+      "Answer quality: coherent sources, real citations, honest follow-ups instead of repeating the previous answer",
+    ],
+  },
+  {
+    date: "September 2026",
+    tag: "Persistent Cognitive Loop",
+    items: [
+      "Persistent Cognitive Loop v0.1 with live observability",
+    ],
+  },
+  {
+    date: "August 2026",
+    tag: "The workspace release",
+    items: [
+      "Credon product shell redesign",
+      "Capability-gated agent architecture and tools",
+      "Sources tagged by type — knowledge vs web",
+      "Public Credon model family exposed in chat",
+    ],
+  },
+  {
+    date: "July 2026",
+    tag: "Seeing uploads",
+    items: [
+      "Image vision context for uploads",
     ],
   },
 ];
@@ -41,12 +64,13 @@ const RELEASES = [
 export default function ChangelogPage() {
   return (
     <MetaPage title="Changelog">
+      <p className="!mt-0 text-[15px] leading-relaxed text-stone-600">
+        What actually shipped, in the order it shipped. No version numbers — this is a
+        personal project, and dates are the honest record.
+      </p>
       {RELEASES.map((release) => (
-        <section key={release.version} className="rounded-2xl border border-stone-900/[0.07] bg-white p-6 shadow-sm">
+        <section key={release.date} className="rounded-2xl border border-stone-900/[0.07] bg-white p-6 shadow-sm">
           <div className="flex flex-wrap items-baseline gap-3">
-            <span className="rounded-lg bg-[#c9653c]/10 px-2.5 py-1 font-mono text-[13px] font-bold text-[#b4552e]">
-              v{release.version}
-            </span>
             <h2 className="!mt-0 text-xl font-semibold">{release.tag}</h2>
             <span className="text-[13px] text-stone-400">{release.date}</span>
           </div>

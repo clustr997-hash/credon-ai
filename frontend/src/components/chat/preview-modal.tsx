@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { IconX } from "./icons";
+import { renderPdfPages } from "@/lib/pdf";
 
 export type PreviewTarget = {
   kind: "image" | "pdf";
@@ -9,6 +10,78 @@ export type PreviewTarget = {
   url?: string; // object URL for images
   text?: string; // extracted PDF text
 };
+
+function PdfPages({ url, name }: { url: string; name: string }) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [state, setState] = useState<"loading" | "done" | "failed">("loading");
+  const [progress, setProgress] = useState("");
+  const [total, setTotal] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setState("loading");
+    setProgress("");
+    setTotal(0);
+    if (hostRef.current) hostRef.current.innerHTML = "";
+    renderPdfPages(
+      { url },
+      (canvas, pageNumber, numPages) => {
+        if (cancelled) return;
+        setTotal(numPages);
+        setProgress(`Page ${pageNumber} of ${numPages}…`);
+        hostRef.current?.appendChild(canvas);
+      },
+      20
+    )
+      .then(({ numPages }) => {
+        if (cancelled) return;
+        setTotal(numPages);
+        setProgress("");
+        setState("done");
+      })
+      .catch(() => {
+        if (!cancelled) setState("failed");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+
+  if (state === "failed") {
+    return (
+      <div className="flex flex-col items-center justify-center gap-4 p-8 text-center">
+        <div className="text-4xl" aria-hidden>
+          📄
+        </div>
+        <p className="text-sm" style={{ color: "var(--text-dim)" }}>
+          This PDF could not be rendered here. Download it to open it in your PDF app.
+        </p>
+        <a
+          href={url}
+          download={name}
+          className="rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white"
+        >
+          Download {name}
+        </a>
+      </div>
+    );
+  }
+  return (
+    <div className="min-h-[320px] p-4">
+      {state === "loading" && (
+        <p className="pb-3 text-center text-xs" style={{ color: "var(--text-faint)" }}>
+          Rendering PDF{progress ? ` — ${progress}` : "…"}
+        </p>
+      )}
+      {total > 20 && state === "done" && (
+        <p className="pb-3 text-center text-xs" style={{ color: "var(--text-faint)" }}>
+          Showing the first 20 of {total} pages — download for the rest.
+        </p>
+      )}
+      <div ref={hostRef} />
+    </div>
+  );
+}
 
 export function PreviewModal({
   target,
@@ -59,8 +132,11 @@ export function PreviewModal({
             target.kind === "image" && target.url ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={target.url} alt={target.name} className="mx-auto max-h-full max-w-full object-contain" />
-            ) : target.url ? (
-              <iframe src={target.url} title={target.name} className="h-full min-h-[400px] w-full" />
+            ) : target.kind === "pdf" && target.url ? (
+              // pdf.js renders the real pages. The old <iframe> with the
+              // blob URL never renders on Android Chrome — it shows a
+              // download/open placeholder with the blob's UUID instead.
+              <PdfPages url={target.url} name={target.name} />
             ) : (
               <p className="p-8 text-center text-[13px]" style={{ color: "var(--text-faint)" }}>
                 Preview unavailable — the extracted text is what Credon reads.

@@ -406,7 +406,7 @@ export function Composer({
           ) : (
             <button
               onClick={onSend}
-              disabled={!value.trim() || uploading}
+              disabled={(!value.trim() && attachments.length === 0) || uploading}
               aria-label="Send message"
               className="ml-0.5 flex h-9 w-9 items-center justify-center rounded-xl transition-all hover:scale-105 disabled:opacity-30"
               style={{ background: "var(--accent)", color: "#fff" }}

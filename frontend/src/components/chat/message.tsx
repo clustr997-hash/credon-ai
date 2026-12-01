@@ -5,6 +5,7 @@ import type { Message, Source } from "@/lib/api";
 import { domainOf, faviconFor } from "@/lib/api";
 import { Markdown } from "./markdown";
 import { AgentPanel } from "./agent-panel";
+import { RequestError } from "./request-error";
 import {
   IconBrain,
   IconCheck,
@@ -22,7 +23,6 @@ import {
   IconVolume,
   IconX,
 } from "./icons";
-import { CredonAvatar } from "@/components/credon-avatar";
 
 const FEEDBACK_REASONS = [
   { id: "incorrect", label: "Incorrect" },
@@ -200,9 +200,7 @@ function AttachmentThumb({
   onPreview?: (attachment: { type: "image" | "pdf"; name: string; url?: string; text?: string }) => void;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
-  // Size is not part of the Message attachment type yet (workspace.tsx does
-  // not pass it through) — shown when present, name-only until then.
-  const size = formatFileSize((file as { size?: number }).size);
+  const size = formatFileSize(file.size);
 
   if (file.type === "pdf") {
     return (
@@ -401,26 +399,11 @@ export function ChatMessage({
 
   return (
     <div className="message-bubble group pr-10">
-      <div className="mb-2 flex items-center gap-2">
-        <CredonAvatar size={26} thinking={message.streaming} />
-        <span className="text-[13px] font-semibold tracking-tight">Credon</span>
-        {message.confidence && !message.streaming && (
-          <span
-            className="rounded-full px-2 py-0.5 text-[10.5px] font-medium uppercase tracking-wider"
-            style={{
-              background: "var(--surface-2)",
-              color:
-                message.confidence === "high"
-                  ? "rgba(74,222,128,0.9)"
-                  : message.confidence === "low"
-                    ? "rgba(251,191,36,0.9)"
-                    : "var(--text-faint)",
-            }}
-          >
-            {message.confidence} confidence
-          </span>
-        )}
-      </div>
+      {/* One Credon only: the top-middle avatar is the presence. The
+        per-message avatar + "Credon" heading were a second Credon, so
+        they are gone. The confidence chip is gone too — it showed HIGH
+        on wrong answers (the "Answers" reply about answers.com) and on
+        fallback synthesis, so it was a fake signal, not information. */}
 
       {message.agent && <AgentPanel agent={message.agent} streaming={Boolean(message.streaming)} />}
 
@@ -431,9 +414,11 @@ export function ChatMessage({
       />
 
       {message.error ? (
-        <p className="rounded-xl border px-4 py-3 text-[13.5px]" style={{ borderColor: "rgba(248,113,113,0.25)", background: "rgba(248,113,113,0.06)", color: "#f87171" }}>
-          {message.text}
-        </p>
+        <RequestError
+          kind={typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "engine"}
+          detail={message.text}
+          onRetry={onRegenerate}
+        />
       ) : message.text ? (
         <Markdown content={message.text} />
       ) : null}
@@ -614,9 +599,11 @@ function IconImageFallback() {
 }
 
 export function TypingIndicator({ stage }: { stage: string }) {
+  // No avatar here: the top-middle avatar already shows this stage with
+  // its working scene. A second avatar + "Searching sources…" was the
+  // duplicate Credon from Swapnil's screenshot.
   return (
     <div className="message-bubble flex items-center gap-2.5 py-1">
-      <CredonAvatar size={24} thinking />
       <span className="shimmer-text text-[13.5px]">{stage}</span>
       <span className="flex gap-1">
         <span className="pulse-dot h-1 w-1 rounded-full bg-[var(--accent)]" />
@@ -656,7 +643,8 @@ export function EmptyStateHero({
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 pb-24">
-      <CredonAvatar size={68} />
+      {/* No big avatar here: the top-middle avatar is already the
+        presence on this screen. A second large avatar was a duplicate. */}
       <p className="anim-fade-up mt-5 text-center text-[14px]" style={{ color: "var(--text-dim)" }}>
         Hi, I&apos;m Credon — ask me anything, or give me a job.
       </p>

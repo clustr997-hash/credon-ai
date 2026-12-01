@@ -834,6 +834,440 @@ def credon_answer(
     return None
 
 
+# ── Fallback hygiene: clean shaped queries, detect creative work ──
+# The model-call path shapes the user query before sending it
+# ("Question: ...", a "Reply in natural Hinglish..." language hint, an
+# "--- Internal Analysis ---" block, "--- Sources ---"). When the model
+# is down those shaped messages reach the fallbacks, which used to echo
+# the shaping back as the answer's heading — the style-hint leak in the
+# 1 Dec review (the Hinglish answer's header contained "Reply in
+# natural Hinglish (Hindi+English in Latin script)."). These helpers
+# strip every known piece of shaping, so a fallback can never echo it.
+
+_STYLE_INSTRUCTIONS_RE = re.compile(r"\[Response style instructions:[^\]]*\]", re.DOTALL)
+_LANG_HINT_RES = (
+    re.compile(r"Reply in natural Hinglish \(Hindi\+English in Latin script\)\.?"),
+    re.compile(r"Reply only in English\.?"),
+)
+_SHAPED_MESSAGE_CUTS = (
+    "--- Sources ---",
+    "--- Internal Analysis ---",
+    "Previous answer context:",
+    "Context from previous chat:",
+)
+
+
+def clean_fallback_query(text: str) -> str:
+    """Strip model-call shaping from a query before a fallback echoes
+    or searches with it. Removes style-instruction blocks, the Hinglish
+    / English language hints, 'Question:' / 'User follow-up:' prefixes,
+    and everything after a Sources / Internal Analysis / previous-chat
+    context section."""
+    q = text or ""
+    q = _STYLE_INSTRUCTIONS_RE.sub("", q)
+    for rx in _LANG_HINT_RES:
+        q = rx.sub("", q)
+    for marker in _SHAPED_MESSAGE_CUTS:
+        if marker in q:
+            q = q.split(marker)[0]
+    q = re.sub(r"^Question:\s*", "", q.strip())
+    q = re.sub(r"^User follow-up:\s*", "", q.strip())
+    return re.sub(r"\s+", " ", q).strip()
+
+
+_HINGLISH_MARKERS = {
+    "kya", "hai", "hota", "hoti", "hain", "samjhao", "batao", "matlab",
+    "kaise", "karo", "karna", "chahiye", "liye", "aur", "kab", "kahan",
+    "kaun", "kitna", "kyun", "aap", "tum", "hum", "mera", "meri", "mere",
+    "mujhe", "yeh", "ye", "woh", "bhi", "nahi", "bahut", "acha", "theek",
+    "tha", "thi", "hoga", "hogi", "raha", "rahi", "rahe", "wala", "wali",
+    "wale", "par", "tak", "saath", "bina", "ho", "me", "mein", "main", "se", "ke",
+    "ka", "ki", "ko",
+}
+
+
+def detect_hinglish(text: str) -> bool:
+    """True when the user wrote in Hinglish (or Hindi): Devanagari
+    script, or at least two Hinglish marker words. One marker alone
+    ('tell me...') is not enough — plain English must stay English."""
+    if not text:
+        return False
+    if re.search(r"[\u0900-\u097F]", text):
+        return True
+    words = set(re.findall(r"[a-z]+", text.lower()))
+    return len(words & _HINGLISH_MARKERS) >= 2
+
+
+_CREATIVE_FORMS = (
+    "haiku", "poem", "poetry", "sonnet", "limerick", "ghazal", "shayari",
+    "story", "short story", "song", "lyrics", "rap", "ballad", "tanka",
+    "joke", "dialogue", "screenplay", "novel", "slogan", "tagline",
+    "play", "drama", "script",
+)
+_CREATIVE_VERBS = (
+    "write", "compose", "create", "draft", "generate", "make", "pen",
+    "craft", "tell", "give",
+)
+_CODE_MARKERS = (
+    "python", "javascript", "java", "function", "code", "program",
+    "programming", "sql", "html", "css", "c++", "debug", "compile",
+    "shell", "bash",
+)
+
+
+def is_creative_request(query: str) -> bool:
+    """True when the user asks Credon to GENERATE creative writing
+    (a haiku, poem, story, song...). That needs a model: with none
+    available the fallback must say so honestly instead of pasting a
+    found poem as if it were the answer. Coding requests ('write a
+    Python function') are not creative writing."""
+    q = (query or "").strip().lower()
+    if not q:
+        return False
+    if any(m in q for m in _CODE_MARKERS):
+        return False
+    forms = "|".join(re.escape(f) for f in _CREATIVE_FORMS)
+    verbs = "|".join(_CREATIVE_VERBS)
+    if re.search(rf"\b(?:{verbs})\b[^.?!]{{0,60}}\b(?:{forms})\b", q):
+        return True
+    if re.search(rf"^(?:a |an |the |short |write a |write me a |one )?({forms})\b", q):
+        return True
+    return False
+
+
+def creative_unavailable_message(target_language: str) -> str:
+    """Honest answer for a creative-writing request with no model.
+    Never paste someone else's poem as Credon's own."""
+    if target_language == "hinglish":
+        return (
+            "Main yeh abhi nahi likh sakta — the model wasn't available to generate it. "
+            "Ek working model key add karo aur main likh dunga."
+        )
+    return (
+        "I can't write that right now — the model wasn't available to generate it. "
+        "Add a working model key and I will."
+    )
+
+
+_GENERIC_QUERY_WORDS = {
+    "explain", "tell", "describe", "define", "meaning", "difference",
+    "works", "work", "word", "words", "simple", "detail", "details",
+    "example", "examples", "question", "answer", "exam", "test", "please",
+    "give", "show", "list", "steps", "step", "process", "system", "method",
+    "way", "ways", "thing", "things", "learn", "study", "notes", "chapter",
+    "topic", "concept", "about", "more", "many", "much", "does", "did",
+    "can", "could", "would", "should", "use", "used", "using", "get",
+    "got", "make", "made", "won", "win", "wins",
+    "kya", "hota", "hai", "hoti", "hain", "samjhao", "batao", "matlab",
+    "liye", "aur", "kaise", "karo", "karna", "mujhe", "mera", "meri",
+    "mere", "yeh", "ye", "woh", "ka", "ki", "ke", "ko", "se", "mein",
+    "me", "main", "hoga", "hogi", "kab", "kahan", "kaun", "kitna", "kyun",
+    "aap", "tum", "hum", "bhi", "nahi", "bahut", "acha", "theek", "tha",
+    "thi", "raha", "rahi", "rahe", "wala", "wali", "wale", "par", "tak",
+    "saath", "bina", "ho", "chahiye",
+}
+
+
+def _subject_term(query: str) -> str | None:
+    """The query's most specific word: the longest key term that is not
+    a generic instruction/filler word. 'ID3' for an ID3 question,
+    'learning' for 'machine learning...', 'transformers' for a
+    transformers question. None when the query has no specific term."""
+    terms = [t for t in _key_terms(query) if t not in _GENERIC_QUERY_WORDS]
+    if not terms:
+        return None
+    return max(terms, key=len)
+
+
+def _specific_terms(query: str) -> set[str]:
+    """All non-generic key terms of the query, for the subject gate."""
+    return {t for t in _key_terms(query) if t not in _GENERIC_QUERY_WORDS}
+
+
+def _sources_cover_subject(sources: list[dict[str, Any]], terms: set[str]) -> bool:
+    """True when at least one source contains at least one of the
+    query's specific terms. Thesaurus pages for 'explain' contain
+    neither 'id3' nor 'algorithm', so an ID3 question fails this gate
+    and is refused honestly instead of being 'answered' with synonyms
+    of 'explain'."""
+    if not terms:
+        return True
+    stems = {_stem(t) for t in terms}
+    for s in sources:
+        text = f"{s.get('title', '')} {s.get('snippet', '')}".lower()
+        text_stems = {_stem(w) for w in re.findall(r"[a-z0-9]+", text)}
+        if stems & text_stems:
+            return True
+    return False
+
+
+_SEARCH_DROP_WORDS = _GENERIC_QUERY_WORDS | {
+    "what", "is", "are", "was", "were", "the", "a", "an", "in", "on",
+    "for", "to", "of", "and", "or", "how", "why", "when", "where",
+    "who", "which", "with", "by", "do", "does", "did", "i", "you", "it",
+    "this", "that", "from", "at", "as", "be", "been", "am", "my", "about",
+    "short", "long",
+}
+
+
+def subject_search_query(query: str) -> str:
+    """Shape a user question into a search query retrieval can actually
+    match: drop instruction verbs and filler ('explain ... in simple
+    words for my exam' -> 'ID3 algorithm ML'), keep the subject words
+    in order. Retrieval passes the raw question to the engines
+    otherwise, and latches onto the wrong word ('explain' -> thesaurus
+    pages for 'explain', nothing about ID3)."""
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-']*", query or "")
+    kept = [w for w in words if w.lower() not in _SEARCH_DROP_WORDS]
+    shaped = " ".join(kept).strip()
+    return shaped or (query or "").strip()
+
+
+# ── Meaning disambiguation ───────────────────────────────────────
+# Words with two common meanings ("transformer", "machine", "capital",
+# "python", ...). The fallback must pick the meaning BEFORE synthesising,
+# from the query's own words (and session context when available), and
+# never blend facts from both meanings into one answer. Each meaning has
+# strong cues (weight 2 — the meaning word itself) and weak cues (weight
+# 1 — learning/app context), plus the words that mark a SOURCE as being
+# about that meaning.
+
+_MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
+    "transformer": {
+        "ai": {
+            "label": "transformers in AI (the attention-based model behind chatbots like ChatGPT)",
+            "strong_cues": {"neural", "attention", "llm", "bert", "gpt", "chatgpt", "language model", "deep learning", "machine learning", "ai"},
+            "weak_cues": {"simple", "exam", "study", "learn", "model", "computer", "data", "training", "algorithm", "token"},
+            "source_markers": {"attention", "neural", "language model", "bert", "gpt", "deep learning", "self-attention", "encoder", "decoder", "token", "transformer model", "llm", "machine learning", "artificial intelligence"},
+        },
+        "electrical": {
+            "label": "electrical transformers (the device that changes voltage)",
+            "strong_cues": {"electrical", "electric", "voltage", "coil", "substation", "winding", "alternating"},
+            "weak_cues": {"power", "grid", "current", "motor", "lamp", "street", "wiring", "step"},
+            "source_markers": {"voltage", "coil", "step-up", "step-down", "power grid", "electrical", "alternating current", "winding", "substation", "electromagnetic induction", "step up", "step down"},
+        },
+    },
+    "machine": {
+        "ml": {
+            "label": "machine learning (computers learning from data)",
+            "strong_cues": {"learning", "ml", "ai", "neural", "algorithm", "data"},
+            "weak_cues": {"model", "training", "computer", "predict", "dataset", "examples"},
+            "source_markers": {"machine learning", "learns from data", "training data", "supervised", "neural network", "algorithm", "learn from examples"},
+        },
+        "mechanical": {
+            "label": "mechanical machines (devices that apply force)",
+            "strong_cues": {"mechanical", "thermodynamic", "lever", "pulley", "gear", "engine"},
+            "weak_cues": {"force", "power", "motor", "device"},
+            "source_markers": {"thermodynamic", "mechanical", "lever", "pulley", "applies force", "simple machine", "uses power"},
+        },
+    },
+    "capital": {
+        "city": {
+            "label": "a capital city",
+            "strong_cues": {"city", "country", "capital city"},
+            "weak_cues": {"france", "paris", "located", "world"},
+            "source_markers": {"capital of", "city of", "most populous", "located in", "capital city"},
+        },
+        "finance": {
+            "label": "capital in finance (money for investment)",
+            "strong_cues": {"money", "finance", "financial", "investment", "economics"},
+            "weak_cues": {"fund", "funding", "assets", "market"},
+            "source_markers": {"capital gains", "capital market", "working capital", "venture capital", "capital investment", "capital goods", "capital finance"},
+        },
+    },
+    "python": {
+        "language": {
+            "label": "Python the programming language",
+            "strong_cues": {"programming", "language", "code", "library"},
+            "weak_cues": {"learn", "tutorial", "function", "developer", "software"},
+            "source_markers": {"programming language", "python code", "library", "framework", "syntax"},
+        },
+        "snake": {
+            "label": "pythons the snakes",
+            "strong_cues": {"snake", "reptile", "animal", "species", "venom"},
+            "weak_cues": {"zoo", "wild", "pet"},
+            "source_markers": {"snake", "reptile", "species", "venom", "constrictor"},
+        },
+    },
+    "apple": {
+        "company": {
+            "label": "Apple the company",
+            "strong_cues": {"iphone", "company", "stock", "mac", "ios"},
+            "weak_cues": {"phone", "tech", "product"},
+            "source_markers": {"iphone", "mac", "ios", "tim cook", "apple inc"},
+        },
+        "fruit": {
+            "label": "apples the fruit",
+            "strong_cues": {"fruit", "eat", "nutrition", "tree", "orchard"},
+            "weak_cues": {"food", "vitamin", "healthy"},
+            "source_markers": {"fruit", "nutrition", "orchard", "vitamin", "edible"},
+        },
+    },
+    "java": {
+        "language": {
+            "label": "Java the programming language",
+            "strong_cues": {"programming", "language", "code", "spring", "jvm"},
+            "weak_cues": {"learn", "developer", "software"},
+            "source_markers": {"programming language", "jvm", "spring", "java code"},
+        },
+        "island": {
+            "label": "Java the island (or its coffee)",
+            "strong_cues": {"island", "indonesia", "coffee"},
+            "weak_cues": {"travel", "bean"},
+            "source_markers": {"island", "indonesia", "coffee"},
+        },
+    },
+    "bank": {
+        "finance": {
+            "label": "a bank (money)",
+            "strong_cues": {"money", "account", "loan", "finance", "interest"},
+            "weak_cues": {"deposit", "atm", "credit"},
+            "source_markers": {"bank account", "interest rate", "loan", "deposit", "financial"},
+        },
+        "river": {
+            "label": "a river bank",
+            "strong_cues": {"river", "water", "erosion", "shore"},
+            "weak_cues": {"flood", "stream"},
+            "source_markers": {"river", "erosion", "riverbank", "waterway"},
+        },
+    },
+}
+
+
+def _classify_source_meaning(source: dict[str, Any], term: str) -> str | None:
+    """Which meaning of `term` this source is about, or None when it
+    matches none (or more than one — then it is unclassified, kept)."""
+    text = f"{source.get('title', '')} {source.get('snippet', '')}".lower()
+    hits = [
+        name
+        for name, spec in _MEANING_TABLE[term].items()
+        if any(marker in text for marker in spec["source_markers"])
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _cue_score(hay_lower: str, tokens: set[str], cues: set[str], weight: int) -> int:
+    score = 0
+    for cue in cues:
+        if " " in cue:
+            if cue in hay_lower:
+                score += weight
+        elif cue in tokens:
+            score += weight
+    return score
+
+
+def _disambiguate_sources(
+    query: str,
+    sources: list[dict[str, Any]],
+    context_text: str = "",
+) -> tuple[list[dict[str, Any]], str | None, str | None]:
+    """Pick ONE meaning for an ambiguous term before synthesising.
+
+    Returns (filtered_sources, ambiguity_note, clarifying_question).
+    - filtered_sources drops sources classified as a different meaning
+      than the one the query/context points to — including the case
+      where EVERY source is about the other meaning (then the list is
+      empty and the caller must refuse / re-search, not synthesise the
+      wrong meaning).
+    - ambiguity_note names the meaning the answer covers and the one
+      set aside, so the note always matches the answer.
+    - clarifying_question is a one-line question when the meaning is
+      genuinely unclear (no cue wins) AND sources cover more than one
+      meaning; the caller returns it instead of guessing.
+    """
+    q = (query or "").lower()
+    hay = f"{q} {(context_text or '').lower()}"
+    tokens = set(re.findall(r"[a-z]+", hay))
+    q_stems = {_stem(w) for w in _key_terms(query)}
+    for term, meanings in _MEANING_TABLE.items():
+        if _stem(term) not in q_stems and term not in tokens:
+            continue
+        scores = {
+            name: (
+                _cue_score(hay, tokens, set(spec["strong_cues"]), 2)
+                + _cue_score(hay, tokens, set(spec["weak_cues"]), 1)
+            )
+            for name, spec in meanings.items()
+        }
+        covered: dict[str, list[dict[str, Any]]] = {name: [] for name in meanings}
+        unclassified: list[dict[str, Any]] = []
+        for src in sources:
+            m = _classify_source_meaning(src, term)
+            if m:
+                covered[m].append(src)
+            else:
+                unclassified.append(src)
+        present = [name for name, lst in covered.items() if lst]
+        if not present:
+            continue
+        if len(present) >= 2:
+            # Only meanings the sources actually cover can win.
+            present_scores = {n: scores[n] for n in present}
+            best = max(present_scores, key=lambda n: present_scores[n])
+            present_ranked = sorted(present_scores.values(), reverse=True)
+            if present_ranked[0] > (present_ranked[1] if len(present_ranked) > 1 else 0):
+                other = [n for n in present if n != best]
+                note = (
+                    f"Note: this answer covers {meanings[best]['label']}. "
+                    f"If you meant {meanings[other[0]]['label']}, ask about that specifically."
+                )
+                return covered[best] + unclassified, note, None
+            labels = " or ".join(meanings[n]["label"] for n in present)
+            return sources, None, f"Quick check before I answer — did you mean {labels}?"
+        # Sources cover only one meaning: keep them unless the query
+        # clearly points at the OTHER meaning (e.g. every source is
+        # about mechanical machines while the user asked about machine
+        # learning) — then drop them all instead of answering wrong.
+        best = max(scores, key=lambda n: scores[n])
+        only = present[0]
+        if scores[best] > 0 and best != only:
+            return [], None, None
+        return sources, None, None
+    return sources, None, None
+
+
+# ── Event matching ───────────────────────────────────────────────
+# A semi-final is not the final: when the user asks about a specific
+# event, sources about a different event must not supply the answer.
+
+def _event_terms_in(text: str) -> set[str]:
+    t = (text or "").lower()
+    found: set[str] = set()
+    if re.search(r"semi[\- ]?final", t):
+        found.add("semi-final")
+    if re.search(r"quarter[\- ]?final", t):
+        found.add("quarter-final")
+    if "group stage" in t:
+        found.add("group stage")
+    if re.search(r"play[\- ]?off", t):
+        found.add("play-off")
+    if "qualifier" in t:
+        found.add("qualifier")
+    bare = re.sub(r"(semi|quarter)[\- ]?final", " ", t)
+    if re.search(r"\bfinal\b", bare):
+        found.add("final")
+    return found
+
+
+def _filter_conflicting_event_sources(
+    query: str, sources: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop sources about a DIFFERENT event than the one asked for (a
+    semi-final article is not the final). Only the title is checked —
+    titles are precise, while a final report may mention the semi in
+    passing. Never drops everything."""
+    q_events = _event_terms_in(query)
+    if not q_events:
+        return sources
+    kept = [
+        s
+        for s in sources
+        if not (_event_terms_in(str(s.get("title") or "")) - q_events)
+    ]
+    return kept or sources
+
+
 # ── Coherent source synthesis ────────────────────────────────────
 # The old synthesis pasted the first sentence of every retrieved
 # snippet into one answer. With mixed search results that blended two
@@ -914,12 +1348,34 @@ def _source_relevance(query: str, source: dict[str, Any]) -> float:
     return len(q_stems & text_stems) / len(q_stems)
 
 
-def _coherent_points(query: str, sources: list[dict[str, Any]]) -> dict[str, Any] | None:
+_LIVE_STAT_RE = re.compile(
+    r"\d[\d,]*(?:\.\d+)?\s*(?:%|percent|million|billion|followers|subscribers|goals|population|users|crore|lakh|dollars?|views|downloads|points|runs)\b",
+    re.IGNORECASE,
+)
+
+
+def _coherent_points(
+    query: str,
+    sources: list[dict[str, Any]],
+    ambiguity_note: str | None = None,
+    prefer_hinglish: bool = False,
+) -> dict[str, Any] | None:
     """Pick ONE coherent topic from mixed sources.
 
     Returns {"main", "supporting", "used", "ambiguity_note", "has_stats"}
     or None when no usable complete sentence exists — callers must then
     answer honestly instead of pasting fragments.
+
+    The main point is the complete sentence across ALL kept sources
+    that best matches the question (stemmed query-term overlap, with a
+    bonus for the question's subject term) — not the first sentence of
+    the first source. That is what used to pick the semi-final sentence
+    ("Australia are through to the final...") when the user asked about
+    the final, even though the final sentence was in the sources.
+    Sources about a different event than the one asked for are dropped
+    first. The ambiguity note is only ever the one the disambiguation
+    step computed — it always names the meaning this answer covers —
+    never a guess from leftover sources.
     """
     scored: list[tuple[float, dict[str, Any]]] = []
     for s in sources:
@@ -937,25 +1393,45 @@ def _coherent_points(query: str, sources: list[dict[str, Any]]) -> dict[str, Any
         return None
     # Keep sources at least half as relevant as the best one.
     kept = [(sc, s) for sc, s in scored if sc >= max(0.15, best_score * 0.5)]
-    dropped = [s for sc, s in scored if sc < max(0.15, best_score * 0.5)]
-
-    # Main point: first complete sentence of the best source that has one.
-    main = ""
-    main_source: dict[str, Any] | None = None
-    for _, s in kept:
-        sentences = _complete_sentences(str(s.get("snippet") or ""))
-        if sentences:
-            main = sentences[0]
-            main_source = s
-            break
-    if not main or main_source is None:
+    # Event filter: a semi-final source must not answer a final question.
+    kept_titles = _filter_conflicting_event_sources(query, [s for _, s in kept])
+    kept = [(sc, s) for sc, s in kept if s in kept_titles]
+    if not kept:
         return None
 
+    query_stems = {_stem(w) for w in _key_terms(query)}
+    subject = _subject_term(query)
+    subject_stem = _stem(subject) if subject else None
+
+    # Main point: the complete sentence, anywhere in the kept sources,
+    # that best matches the question.
+    candidates: list[tuple[float, float, int, str, dict[str, Any]]] = []
+    order = 0
+    for sc, s in kept:
+        for sentence in _complete_sentences(str(s.get("snippet") or "")):
+            s_stems = {
+                _stem(w) for w in re.findall(r"[a-z0-9]{3,}", sentence.lower())
+            }
+            overlap = len(query_stems & s_stems)
+            if overlap == 0:
+                continue
+            bonus = 0.5 if subject_stem and subject_stem in s_stems else 0.0
+            # Hinglish question: prefer a Hinglish sentence when the
+            # sources have one — the answer should come back in the
+            # user's language, not in English by default.
+            if prefer_hinglish and detect_hinglish(sentence):
+                bonus += 1.0
+            candidates.append((overlap + bonus, sc, -order, sentence, s))
+            order += 1
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+    _, _, _, main, main_source = candidates[0]
+
     main_terms = {
-        _stem(w) for w in re.findall(r"[a-zA-Z]{4,}", main.lower())
+        _stem(w) for w in re.findall(r"[a-z0-9]{4,}", main.lower())
         if w not in _STOPWORDS
     }
-    query_stems = {_stem(w) for w in _key_terms(query)}
 
     # Supporting points: complete sentences from other kept sources that
     # share a content word with the main point (not just the query word).
@@ -968,7 +1444,7 @@ def _coherent_points(query: str, sources: list[dict[str, Any]]) -> dict[str, Any
             continue
         for sentence in _complete_sentences(str(s.get("snippet") or "")):
             s_terms = {
-                _stem(w) for w in re.findall(r"[a-zA-Z]{4,}", sentence.lower())
+                _stem(w) for w in re.findall(r"[a-z0-9]{4,}", sentence.lower())
                 if w not in _STOPWORDS
             }
             shared = (s_terms & main_terms) - query_stems
@@ -980,31 +1456,13 @@ def _coherent_points(query: str, sources: list[dict[str, Any]]) -> dict[str, Any
             used.append(s)
             break
 
-    # Ambiguity: a source that is still relevant to the query but shares
-    # nothing with the chosen topic is probably the OTHER meaning of the
-    # same word (e.g. electrical transformers vs AI transformers). That
-    # includes relevant sources that were kept but contributed no sentence.
-    ambiguity_note: str | None = None
-    unused = [s for _, s in kept if s not in used] + dropped
-    for s in unused:
-        if _source_relevance(query, s) < best_score * 0.5:
-            continue
-        dropped_title = _source_display_title(s)
-        dropped_terms = {
-            _stem(w)
-            for w in _key_terms(f"{s.get('title', '')} {s.get('snippet', '')}")
-        }
-        if (dropped_terms & main_terms) - query_stems:
-            continue
-        term = max(_key_terms(query), key=len) if _key_terms(query) else "this"
-        ambiguity_note = (
-            f"Note: '{term}' has more than one meaning — this answer covers "
-            f"the one in the sources above. If you meant something else "
-            f"(for example: {dropped_title[:90]}), ask about that specifically."
-        )
-        break
-
-    has_stats = bool(re.search(r"\d", main + " " + " ".join(supporting)))
+    # Freshness: only when the answer contains a figure that can
+    # actually go out of date (a live stat: %, goals, followers...).
+    # A year, a date, or a historical margin ("by 6 wickets") is not
+    # a live figure — no note for those.
+    has_stats = bool(
+        _LIVE_STAT_RE.search(main + " " + " ".join(supporting))
+    )
     return {
         "main": main,
         "supporting": supporting,
@@ -1018,30 +1476,65 @@ def _answer_from_sources_improved(
     query: str,
     sources: list[dict[str, Any]],
     target_language: str,
+    context_text: str = "",
 ) -> str:
     """Coherence-checked source synthesis.
 
     Returns "" when the sources cannot support a coherent answer (mixed
-    meanings, fragments only, junk only) — callers must then fall through
-    to the honest 'couldn't verify' answer instead of pasting fragments.
+    meanings, fragments only, junk only, or no source covers the
+    question's subject at all) — callers must then fall through to the
+    honest 'couldn't verify' answer instead of pasting fragments.
+
+    The answer NEVER starts by echoing the user's question back: the
+    old `**{query}**` heading is gone — when synthesis has no answer
+    sentence, this returns "" and the caller says so plainly. When the
+    synthesis is thin (one source, or a meaning had to be set aside),
+    the answer says so in its own text: search-snippet stitching is
+    never presented as a confident answer.
     """
-    # Safety net: this function echoes the query back as the answer
-    # heading, so a leaked '[Response style instructions: ...]' block in
-    # the query would appear verbatim in user-visible text. Style hints
-    # belong in the system message only — strip any that slip through.
-    query = re.sub(r"\[Response style instructions:[^\]]*\]", "", query, flags=re.DOTALL)
+    # Safety net: strip any shaping that slipped into the query
+    # (style-instruction blocks, 'Reply in natural Hinglish...' hints)
+    # before it can be echoed or searched with.
+    query = clean_fallback_query(query)
+    if not query:
+        return ""
+    # Creative writing needs a model — never paste a found poem as the
+    # answer to a haiku/poem/story request.
+    if is_creative_request(query):
+        return creative_unavailable_message(target_language)
     if not sources:
         if target_language == "hinglish":
             return (
-                f"'{query}' ke baare mein mujhe sources nahi mile. "
-                "Web search enable karo ya question ko specific banao."
+                "Main is baare mein sources nahi dhoondh paaya. "
+                "Question ko aur specific banao ya dobara try karo."
             )
         return (
-            f"I couldn't find sources for **\"{query}\"**. "
-            "Try enabling web search or making your question more specific."
+            "I couldn't find sources for this. "
+            "Try making the question more specific, or try again."
         )
 
-    points = _coherent_points(query, sources)
+    # Subject gate: if NO retrieved source contains any of the
+    # question's specific terms, the sources are about the wrong thing
+    # (thesaurus pages for 'explain' when the user asked about ID3).
+    # Refuse — do not synthesise from them.
+    if not _sources_cover_subject(sources, _specific_terms(query)):
+        return ""
+
+    # Meaning disambiguation BEFORE synthesis: pick one meaning of an
+    # ambiguous word from the query/session context, drop the other
+    # meaning's sources, or ask which one when genuinely unclear.
+    filtered, ambiguity_note, clarifying = _disambiguate_sources(
+        query, sources, context_text
+    )
+    if clarifying:
+        return clarifying
+
+    points = _coherent_points(
+        query,
+        filtered,
+        ambiguity_note=ambiguity_note,
+        prefer_hinglish=(target_language == "hinglish"),
+    )
     if not points:
         return ""
 
@@ -1063,15 +1556,25 @@ def _answer_from_sources_improved(
     ambiguity_block = (
         f"\n\n{points['ambiguity_note']}" if points["ambiguity_note"] else ""
     )
+    # Thin synthesis (one source, or a meaning had to be set aside) is
+    # low-confidence by construction: say so in the answer text, not
+    # just in a metadata field.
+    disclaimer = ""
+    if len(used) < 2 or points["ambiguity_note"]:
+        disclaimer = (
+            "\n\n_Note: this is put together from web sources only — no model is available right now — so please check the source links before relying on it._"
+            if target_language != "hinglish"
+            else "\n\n_Note: yeh jawab sirf web sources se banaya gaya hai — abhi koi model available nahi hai — isliye source links ko check kar lena._"
+        )
 
     if target_language == "hinglish":
         return (
-            f"**{query}** ke baare mein:\n\n"
             f"{main_point}\n\n"
             + (f"**Main points:**\n{support_text}\n\n" if support_text else "")
             + f"**Sources:**\n{sources_block}"
             + freshness_note
             + ambiguity_block
+            + disclaimer
             + "\n\n**Aap yeh bhi pooch sakte ho:**\n"
             "- Isko aur detail mein samjhao?\n"
             "- Koi example do?\n"
@@ -1079,12 +1582,12 @@ def _answer_from_sources_improved(
         )
 
     return (
-        f"**{query}**\n\n"
         f"{main_point}\n\n"
         + (f"**Key points:**\n{support_text}\n\n" if support_text else "")
         + f"**Sources:**\n{sources_block}"
         + freshness_note
         + ambiguity_block
+        + disclaimer
         + "\n\n**You might also want to know:**\n"
         "- Can you explain this in more detail?\n"
         "- Can you give an example?\n"

@@ -45,7 +45,9 @@ import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
 import { CredonAvatar, credonStatusText, loadCredonLook, saveCredonLook, type CredonLook } from "@/components/credon-avatar";
-import { AvatarPanel, type AvatarActivityItem } from "./avatar-panel";
+import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
+import { SkillsPanel, type SkillId, type SkillRunRequest, type SkillRunResult } from "./skills-panel";
+import { OfflineBanner } from "./request-error";
 import { DownloadsModal } from "@/components/modals/downloads-modal";
 import { ProfileModal, type MemoryProfile } from "@/components/modals/profile-modal";
 import { KnowledgeModal } from "@/components/modals/knowledge-modal";
@@ -60,7 +62,33 @@ const STAGE_LABELS: Record<string, string> = {
   composing: "Polishing response…",
 };
 
+/** Plain labels for the Activity panel's live run timeline. */
+const TIMELINE_LABELS: Record<string, string> = {
+  planning: "Planning",
+  searching: "Searching the web",
+  evaluating: "Checking sources",
+  thinking: "Thinking",
+  generating: "Writing your answer",
+  composing: "Polishing your answer",
+};
+
 type Attachment = { file: File; kind: "image" | "pdf"; text?: string; objectUrl?: string; unreadable?: boolean };
+
+/** The obvious job for a file sent with no instruction. A question paper
+ * gets answered question by question; notes get summarised; an image (or
+ * an unreadable file) gets the honest "can't see it yet" path on the
+ * backend — never a web search for the filename, never silence. */
+function defaultInstructionFor(atts: Attachment[]): string {
+  const readable = atts.filter((a) => a.text);
+  const hasQuestions = readable.some((a) =>
+    /Q\s*\d+\s*\(|PYQ|previous year|marks|question paper/i.test(a.text || "")
+  );
+  if (hasQuestions)
+    return "Answer the questions in the attached document one by one, with clear explanations.";
+  if (readable.length > 0)
+    return "Summarise the attached document and list its key points.";
+  return "What is in the attached file? Describe it.";
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -87,10 +115,60 @@ export function Workspace() {
   const [query, setQuery] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [stage, setStage] = useState<string | null>(null);
+  /* Live run timeline for the Activity panel: one entry per stage the
+   * run actually went through, with the time it started. Completed
+   * steps stay visible for the rest of the chat; a new run starts a
+   * fresh timeline. Never invented — only real stage changes land here. */
+  const [runTimeline, setRunTimeline] = useState<ActivityStep[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+
+  /* Record stage changes into the run timeline. A stage arriving after
+   * the previous run finished starts a fresh timeline; stage -> null
+   * (run ended, or answer tokens streaming) closes the active step. */
+  useEffect(() => {
+    if (stage) {
+      const label = TIMELINE_LABELS[stage] ?? "Working";
+      setRunTimeline((prev) => {
+        const active = prev.find((s) => s.state === "active");
+        if (active && active.id === stage) return prev;
+        const now = Date.now();
+        let next = prev;
+        if (active) {
+          next = prev.map((s) => (s.state === "active" ? { ...s, state: "done" as const, endedAt: now } : s));
+        } else if (prev.length > 0) {
+          next = [];
+        }
+        return [...next, { id: stage, label, state: "active" as const, startedAt: now }];
+      });
+    } else {
+      setRunTimeline((prev) => {
+        if (!prev.some((s) => s.state === "active")) return prev;
+        const now = Date.now();
+        return prev.map((s) => (s.state === "active" ? { ...s, state: "done" as const, endedAt: now } : s));
+      });
+    }
+  }, [stage]);
 
   /* ── composer ── */
   const [mode, setMode] = useState<ChatMode>("chat");
+  /* ── skills: which named skill is running, and its last outcome ── */
+  const [skillRunning, setSkillRunning] = useState<SkillId | null>(null);
+  const [skillResult, setSkillResult] = useState<SkillRunResult | null>(null);
+  /* ── connectivity: the deleted chat page used to show the offline
+   * notice; the live app needs one here instead. ── */
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine
+  );
+  useEffect(() => {
+    const on = () => setIsOnline(true);
+    const off = () => setIsOnline(false);
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    return () => {
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+    };
+  }, []);
   const [web, setWeb] = useState(true);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -246,6 +324,8 @@ export function Workspace() {
   function startNewChat() {
     abortRef.current?.abort();
     setStreaming(false);
+    setStage(null);
+    setRunTimeline([]);
     setMessages([]);
     setAgentFiles([]);
     setCurrentSession(newSessionId());
@@ -404,9 +484,43 @@ export function Workspace() {
   }
 
   /* ── send ── */
-  async function send(rawText?: string, opts: { feedbackNote?: string } = {}) {
-    const text = (rawText ?? query).trim();
-    if (!text || streaming || !authReady) return;
+  /* ── skills: a named skill runs through the existing Agent mode.
+   * Refinery is excluded — the panel runs it inline against its own
+   * endpoint. The goal carries the skill's input; the context (notes)
+   * rides along so the agent sees it. The outcome lives in the chat
+   * above; the panel only mirrors a one-line pointer to it. */
+  async function handleRunSkill(req: SkillRunRequest) {
+    if (req.skill === "refinery") return;
+    if (streaming || skillRunning) return;
+    setSkillRunning(req.skill);
+    setSkillResult(null);
+    setMode("agent");
+    const fullGoal = req.context.trim()
+      ? `${req.goal}\n\nContext:\n${req.context.trim()}`
+      : req.goal;
+    try {
+      await send(fullGoal, { forceMode: "agent" });
+      setSkillResult({ skill: req.skill, ok: true, message: "Finished — the result is in the chat above." });
+    } catch {
+      setSkillResult({ skill: req.skill, ok: false, message: "The skill run failed. The chat above says what happened — tap Regenerate to try again." });
+    } finally {
+      setSkillRunning(null);
+    }
+  }
+
+  async function send(rawText?: string, opts: { feedbackNote?: string; forceMode?: ChatMode } = {}) {
+    let text = (rawText ?? query).trim();
+    const attached = [...attachments];
+    // Attachment-only send: a file alone is a message. With no typed
+    // instruction, Credon does the obvious job for the file — a question
+    // paper gets answered, notes get summarised, an image gets the honest
+    // can't-see-it reply. Never demand typed text. (The `uploading` gate
+    // stays in the composer: extraction must finish first, so the text
+    // below is complete when the message is sent.)
+    if ((!text && attached.length === 0) || streaming || !authReady) return;
+    if (!text) text = defaultInstructionFor(attached);
+    // Skills run through Agent mode even when the composer is in chat mode.
+    const runMode = opts.forceMode ?? mode;
     stopSpeaking();
 
     /* avatar look command — "wear sunglasses" etc. changes the look, no model call */
@@ -418,7 +532,7 @@ export function Workspace() {
     /* link awareness: pasted URL → Credon reads the page first */
     const urlMatch = text.match(/https?:\/\/[^\s)]+/);
     let linkContext = "";
-    if (urlMatch && backendReachable() && mode !== "agent") {
+    if (urlMatch && backendReachable() && runMode !== "agent") {
       try {
         const base = await getLiveApiBase();
         setUploadStatus(`Reading ${new URL(urlMatch[0]).hostname}…`);
@@ -450,7 +564,6 @@ export function Workspace() {
      * can retrieve the document). Fire-and-forget: a slow or dead ingest
      * must never delay the chat — the browser-extracted text below is
      * what the current answer actually uses. */
-    const attached = [...attachments];
     if (attached.length > 0 && backendReachable()) {
       void getLiveApiBase().then((base) => {
         for (const att of attached) {
@@ -473,14 +586,14 @@ export function Workspace() {
       role: "user",
       text,
       timestamp: Date.now(),
-      attachments: attached.map((a) => ({ type: a.kind, name: a.file.name, url: a.objectUrl, text: a.text })),
+      attachments: attached.map((a) => ({ type: a.kind, name: a.file.name, url: a.objectUrl, text: a.text, size: a.file.size })),
     };
     const assistantMessage: Message = { role: "assistant", text: "", timestamp: Date.now() + 1, streaming: true };
     setMessages((prev) => [...prev, userMessage, assistantMessage]);
     setQuery("");
     setStreaming(true);
     setAvatarAckKey((k) => k + 1); // avatar nods when a message is sent
-    setStage(mode === "agent" ? "planning" : "searching");
+    setStage(runMode === "agent" ? "planning" : "searching");
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -496,7 +609,7 @@ export function Workspace() {
     const pdfContext = [
       attached
         .filter((a) => a.text)
-        .map((a) => `Document: ${a.file.name}\n${a.text!.slice(0, 9000)}`)
+        .map((a) => `Document: ${a.file.name}\n${a.text!.slice(0, 14000)}`)
         .join("\n\n"),
       // Unreadable attachments: tell the model plainly so it says so
       // instead of guessing what's inside the file.
@@ -513,7 +626,7 @@ export function Workspace() {
       .join("\n\n");
 
     try {
-      if (mode === "agent") {
+      if (runMode === "agent") {
         await runAgent(text, pdfContext, controller.signal, patchAssistant);
       } else {
         await runChat(text, pdfContext, attached, controller.signal, patchAssistant, opts.feedbackNote);
@@ -620,10 +733,14 @@ export function Workspace() {
         use_web: web,
         deep_think: mode === "think",
         code_mode: false,
+        // The attached file's text, sent top-level AND in metadata: the
+        // backend now reads it as a first-class source, and a bare
+        // instruction like "Answers" is answered FROM the file.
+        document_context: pdfContext.slice(0, 12000) || undefined,
         metadata: {
           master_mode: mode === "think",
           user_profile: memory,
-          document_context: pdfContext.slice(0, 4000) || undefined,
+          document_context: pdfContext.slice(0, 12000) || undefined,
         },
       },
       (event) => {
@@ -761,7 +878,7 @@ export function Workspace() {
 
   /* ── agent pipeline ── */
   async function runAgent(goal: string, pdfContext: string, signal: AbortSignal, patch: (p: Partial<Message>) => void) {
-    const contextBits = [memory.notes, memory.subjects && `subjects: ${memory.subjects}`, pdfContext && `documents: ${pdfContext.slice(0, 1500)}`]
+    const contextBits = [memory.notes, memory.subjects && `subjects: ${memory.subjects}`, pdfContext && `documents: ${pdfContext.slice(0, 6000)}`]
       .filter(Boolean)
       .join(" | ");
 
@@ -1218,11 +1335,17 @@ export function Workspace() {
 
   const lastMessage = messages[messages.length - 1];
 
-  /* ── avatar panel: only real activity from this session ── */
+  /* ── avatar panel: only real activity from this session ──
+   * The live run itself is shown by the panel's timeline (from the
+   * real stage changes), so this list keeps only finished facts. */
   const answeredCount = messages.filter((m) => m.role === "assistant" && m.text).length;
+  const askedCount = messages.filter((m) => m.role === "user").length;
   const avatarActivity: AvatarActivityItem[] = [
-    ...(streaming && stage
-      ? [{ label: credonStatusText(stage, true), detail: "In progress" }]
+    // The user's own questions first: the panel must show something real
+    // the moment anything has been sent — even before the first answer
+    // lands. "Nothing yet" only appears in a brand-new empty chat.
+    ...(askedCount
+      ? [{ label: `You asked ${askedCount} question${askedCount > 1 ? "s" : ""}`, detail: "This chat" }]
       : []),
     ...(agentFiles.length
       ? [
@@ -1295,57 +1418,66 @@ export function Workspace() {
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
-        {/* top bar */}
-        <header className="glass sticky top-0 z-30 flex items-center gap-2 border-b px-3 py-2.5" style={{ borderColor: "var(--border)" }}>
-          <button
-            onClick={() => setMobileOpen(true)}
-            aria-label="Open menu"
-            className="flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.05] lg:hidden"
-            style={{ color: "var(--text-dim)" }}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-              <path d="M4 6h16M4 12h16M4 18h16" />
-            </svg>
-          </button>
-          <button
-            onClick={() => setAvatarPanelOpen(true)}
-            aria-label="Credon — view activity and change look"
-            title="Credon — activity & look"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-white/[0.05]"
-          >
-            <CredonAvatar size={30} thinking={streaming} look={avatarLook} ackKey={avatarAckKey} />
-          </button>
-          <div className="flex min-w-0 flex-col leading-tight">
-            <span className="truncate text-[13.5px] font-semibold" style={{ color: "var(--text)" }}>
-              Credon
-            </span>
-            <span
-              className="truncate text-[11.5px]"
-              style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
+        {/* top bar — ONE Credon. The avatar sits top-middle (like Muse's),
+          with the live status line under it: it IS the searching /
+          composing / writing state. There is no second avatar in the
+          message flow — the per-message avatar and the typing-indicator
+          avatar were removed. Tap it for the Activity panel. */}
+        <header className="glass sticky top-0 z-30 border-b px-3 py-2" style={{ borderColor: "var(--border)" }}>
+          <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
+            <div className="flex items-center justify-start pt-2">
+              <button
+                onClick={() => setMobileOpen(true)}
+                aria-label="Open menu"
+                className="flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.05] lg:hidden"
+                style={{ color: "var(--text-dim)" }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+                  <path d="M4 6h16M4 12h16M4 18h16" />
+                </svg>
+              </button>
+            </div>
+            <button
+              onClick={() => setAvatarPanelOpen(true)}
+              aria-label="Credon — tap to see activity and change look"
+              title="Credon — activity & look"
+              className="flex min-w-0 flex-col items-center gap-0.5 rounded-xl px-3 pb-0.5 pt-1 transition-colors hover:bg-white/[0.05]"
             >
-              {credonStatusText(stage, streaming)}
-            </span>
-          </div>
-          <span className="hidden truncate text-[13.5px] font-medium sm:block" style={{ color: "var(--text-dim)" }}>
-            {sessions.find((s) => s.session_id === currentSession)?.preview?.slice(0, 48) || (messages.length ? "Current chat" : "New chat")}
-          </span>
-          {!backendReachable() && directAvailable() && (
-            <span className="hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "var(--surface-2)", color: "var(--text-faint)" }} title="Credon engine offline — answering via the model network">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-              on-device routing
-            </span>
-          )}
-          <div className="ml-auto flex items-center gap-1.5">
-            <HeaderBtn label="Knowledge library" onClick={() => setKnowledgeOpen(true)}><IconBookSvg /></HeaderBtn>
-            <HeaderBtn label="Export center" onClick={() => setDownloadsOpen(true)}><IconDownloadSvg /></HeaderBtn>
-            <HeaderBtn label="Settings" onClick={() => setSettingsOpen(true)}><IconGearSvg /></HeaderBtn>
+              <CredonAvatar size={44} thinking={streaming} look={avatarLook} ackKey={avatarAckKey} />
+              <span
+                className="max-w-[62vw] truncate text-center text-[11.5px]"
+                style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
+              >
+                {credonStatusText(stage, streaming)}
+              </span>
+            </button>
+            <div className="flex items-center justify-end gap-1.5 pt-2">
+              {!backendReachable() && directAvailable() && (
+                <span className="hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "var(--surface-2)", color: "var(--text-faint)" }} title="Credon engine offline — answering via the model network">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  on-device routing
+                </span>
+              )}
+              <HeaderBtn label="Knowledge library" onClick={() => setKnowledgeOpen(true)}><IconBookSvg /></HeaderBtn>
+              <HeaderBtn label="Export center" onClick={() => setDownloadsOpen(true)}><IconDownloadSvg /></HeaderBtn>
+              <HeaderBtn label="Settings" onClick={() => setSettingsOpen(true)}><IconGearSvg /></HeaderBtn>
+            </div>
           </div>
         </header>
 
         {/* messages */}
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
           {messages.length === 0 ? (
-            <EmptyStateHero name={displayName} onPick={(q) => (mode === "agent" ? setQuery(q) : void send(q))} mode={mode} />
+            <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-6">
+              <EmptyStateHero name={displayName} onPick={(q) => (mode === "agent" ? setQuery(q) : void send(q))} mode={mode} />
+              <SkillsPanel
+                onRunSkill={(req) => void handleRunSkill(req)}
+                runningSkill={skillRunning}
+                lastResult={skillResult}
+                userId={userId}
+                disabled={streaming}
+              />
+            </div>
           ) : (
             <div className="mx-auto max-w-3xl space-y-7 px-4 pb-10 pt-6">
               {messages.map((message, index) => (
@@ -1365,7 +1497,7 @@ export function Workspace() {
                     onSaveTasks={saveMessageTasks}
                   />
                   {message.streaming && !message.text && !message.agent && stage && (
-                    <div className="mt-2 pl-9">
+                    <div className="mt-2">
                       <TypingIndicator stage={STAGE_LABELS[stage] || STAGE_LABELS.thinking} />
                     </div>
                   )}
@@ -1374,6 +1506,12 @@ export function Workspace() {
             </div>
           )}
         </div>
+
+        {!isOnline && (
+          <div className="px-4 pb-2">
+            <OfflineBanner />
+          </div>
+        )}
 
         <Composer
           value={query}
@@ -1477,7 +1615,7 @@ export function Workspace() {
         status={credonStatusText(stage, streaming)}
         working={streaming}
         activity={avatarActivity}
-        engineOnline={backendReachable()}
+        timeline={runTimeline}
         onOpenTasks={() => {
           setAvatarPanelOpen(false);
           setTasksOpen(true);

@@ -1,4 +1,4 @@
-"""Platform routes: memory transparency, scheduled jobs, share snapshots.
+"""Platform routes: memory transparency and scheduled jobs.
 
 All storage is local-file based (backend/data/*.json) so the whole platform
 runs free with zero infrastructure.
@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 try:
@@ -28,7 +27,6 @@ router = APIRouter()
 _DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 _LEARNED_FILE = _DATA_DIR / "credon_learned.json"
 _JOBS_FILE = _DATA_DIR / "scheduled_jobs.json"
-_SHARES_FILE = _DATA_DIR / "shares.json"
 
 _lock = threading.Lock()
 
@@ -189,35 +187,7 @@ def job_results(user_id: str) -> dict[str, Any]:
     ]
     return {"jobs": jobs[-10:]}
 
-
-# ── Share snapshots ──────────────────────────────────────────────
-
-class ShareCreate(BaseModel):
-    user_id: str
-    title: str = ""
-    messages: list[dict[str, Any]]
-
-
-@router.post("/share")
-def create_share(payload: ShareCreate) -> dict[str, Any]:
-    share_id = uuid.uuid4().hex[:10]
-    with _lock:
-        shares = _read_json(_SHARES_FILE, {})
-        shares[share_id] = {
-            "id": share_id,
-            "title": payload.title[:90] or "Credon conversation",
-            "user_id": payload.user_id,
-            "messages": payload.messages[:60],
-            "created_at": _now_iso(),
-        }
-        _write_json(_SHARES_FILE, shares)
-    return {"id": share_id, "url": f"/share/{share_id}"}
-
-
-@router.get("/share/{share_id}")
-def get_share(share_id: str):
-    shares = _read_json(_SHARES_FILE, {})
-    share = shares.get(share_id)
-    if not share:
-        raise HTTPException(status_code=404, detail="Share not found")
-    return JSONResponse(share)
+# NOTE (1 Dec 2026 dead-code audit): the share-snapshot endpoints
+# (POST /share, GET /share/{share_id}, shares.json) were removed. The
+# frontend Share button uses the native share sheet / clipboard since
+# Phase 3 and nothing calls these endpoints; no test covers them.

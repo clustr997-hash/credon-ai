@@ -306,17 +306,33 @@ def _ddg_image_search(query: str, max_results: int) -> list[dict[str, Any]]:
 
 def retrieve_sources(query: str, max_results: int = 6) -> list[dict[str, Any]]:
     """Search with multi-engine aggregation and quality-preserving dedupe.
-    
+
     Runs DDG, LangSearch, and Serper in parallel for speed.
     """
+    # Shape the question into its subject terms first: the raw question
+    # latches onto the wrong word ("explain the ID3 algorithm" -> thesaurus
+    # pages for "explain", nothing about ID3; "machine learning kya hota
+    # hai" -> mechanical machines). The shaped query keeps the subject
+    # words in order. If it returns too little, the raw query is retried
+    # below and merged in.
+    effective_query = query
+    try:
+        from app.services.credon_brain import subject_search_query
+
+        shaped = subject_search_query(query)
+        if shaped and shaped.strip().lower() != (query or "").strip().lower():
+            effective_query = shaped
+    except Exception:
+        effective_query = query
+
     raw_results: list[dict[str, Any]] = []
-    raw_results.extend(_direct_fetch_sources(query))
+    raw_results.extend(_direct_fetch_sources(effective_query))
 
     # Parallel search across all engines (DDG + LangSearch + Serper)
     search_fns = [
-        ("ddg", lambda: _ddg_search(query, max_results)),
-        ("langsearch", lambda: _langsearch_search(query, max_results)),
-        ("serper", lambda: _serper_search(query, max_results)),
+        ("ddg", lambda: _ddg_search(effective_query, max_results)),
+        ("langsearch", lambda: _langsearch_search(effective_query, max_results)),
+        ("serper", lambda: _serper_search(effective_query, max_results)),
     ]
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -334,12 +350,21 @@ def retrieve_sources(query: str, max_results: int = 6) -> list[dict[str, Any]]:
     except Exception as e:
         print(f"[Credon] Parallel search error: {e}")
         # Sequential fallback
-        raw_results.extend(_ddg_search(query, max_results))
+        raw_results.extend(_ddg_search(effective_query, max_results))
+
+    if len(raw_results) < 2 and effective_query != query:
+        # Shaped query returned too little — retry the raw question and
+        # merge (dedupe below keeps the best of both).
+        try:
+            raw_results.extend(_direct_fetch_sources(query))
+            raw_results.extend(_ddg_search(query, max_results))
+        except Exception:
+            pass
 
     if not raw_results:
-        raw_results = _google_scrape_search(query, max_results)
+        raw_results = _google_scrape_search(effective_query, max_results)
     if not raw_results:
-        return _wikipedia_fallback(query)
+        return _wikipedia_fallback(effective_query)
 
     merged_raw = _dedupe_raw_results(raw_results, cap=max(max_results * 3, 12))
 

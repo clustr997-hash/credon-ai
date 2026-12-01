@@ -53,9 +53,10 @@ function buildLanes(): Lane[] {
       id: "groq", label: "Groq", key: groq, rpm: 30, tpm: 12000,
       url: "https://api.groq.com/openai/v1/chat/completions",
       models: [
-        { id: "llama-3.3-70b-versatile", speed: 0.98, capability: 0.86 },
-        { id: "openai/gpt-oss-120b", speed: 0.95, capability: 0.9 },
+        // llama-3.3-70b-versatile left the Groq free tier in Aug 2026 —
+        // the free lanes are the gpt-oss models now.
         { id: "openai/gpt-oss-20b", speed: 0.99, capability: 0.78 },
+        { id: "openai/gpt-oss-120b", speed: 0.95, capability: 0.9 },
       ],
     });
   const gemini = envKey("NEXT_PUBLIC_GEMINI_API_KEY");
@@ -249,10 +250,6 @@ export function cacheStore(question: string, answer: string): void {
 
 export function directAvailable(): boolean {
   return buildLanes().length > 0;
-}
-
-export function meshLaneCount(): number {
-  return buildLanes().length;
 }
 
 export const CREDON_SYSTEM_PROMPT = `You are Credon, the one AI of Credon AI — a focused, honest, and sharp assistant.

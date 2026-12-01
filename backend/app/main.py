@@ -14,6 +14,7 @@ from app.routes.chat import router as chat_router
 from app.routes.ingest import router as ingest_router
 from app.routes.generate import router as generate_router
 from app.routes.agent import router as agent_router
+from app.routes.refinery import router as refinery_router
 from app.routes.platform import router as platform_router, run_due_jobs
 from app.routes.selfevolve import router as selfevolve_router
 from app.cognitive.router import router as cognitive_router
@@ -68,6 +69,7 @@ app.include_router(chat_router, prefix="/api/v1", tags=["Chat"])
 app.include_router(ingest_router, prefix="/api/v1", tags=["Ingest"])
 app.include_router(generate_router, prefix="/api/v1", tags=["Generate"])
 app.include_router(agent_router, prefix="/api/v1", tags=["Agent"])
+app.include_router(refinery_router, prefix="/api/v1", tags=["Refinery"])
 app.include_router(platform_router, prefix="/api/v1", tags=["Platform"])
 app.include_router(selfevolve_router, prefix="/api/v1", tags=["Self-evolution"])
 app.include_router(cognitive_router, prefix="/api/v1", tags=["Cognitive"])  # PCL v0.1

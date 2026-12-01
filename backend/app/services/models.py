@@ -343,11 +343,19 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     a greeting / simple maths deterministically, (b) summarise real web
     sources with their URLs, or (c) say honestly that we could not verify
     an answer. We NEVER return a fuzzy-matched canned knowledge-base
-    answer for a factual question.
+    answer for a factual question, NEVER echo the user's question back as
+    the answer, and NEVER paste raw search snippets: if the synthesis
+    cannot build a coherent answer, the honest fallback below runs
+    instead.
     """
     from .credon_brain import (
         answer_self_question,
+        clean_fallback_query,
+        creative_unavailable_message,
         credon_answer,
+        detect_hinglish,
+        is_creative_request,
+        subject_search_query,
         _answer_from_sources_improved,
         _source_display_title,
     )
@@ -357,15 +365,22 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         if m.get("role") == "user":
             user_msg = m.get("content", "")
 
-    # Extract the actual question (before sources)
-    question = user_msg.split("--- Sources ---")[0].strip()
-    question = re.sub(r"^Question:\s*", "", question).strip()
-    question = question.split("--- Internal Analysis ---")[0].strip()
-    # Safety net: the question is echoed back as the fallback answer's
-    # heading (capped at 200 chars), so a leaked '[Response style
-    # instructions: ...]' block in it would appear verbatim in
-    # user-visible text. Style hints belong in the system message only.
-    question = re.sub(r"\[Response style instructions:[^\]]*\]", "", question, flags=re.DOTALL).strip()
+    # Split the shaped model-call message into the question and the
+    # sources block first, then strip every piece of shaping (the
+    # 'Reply in natural Hinglish...' language hint, style-instruction
+    # blocks, analysis sections) from the question — a fallback must
+    # never echo that shaping back as the answer's heading.
+    sources_text = ""
+    if "--- Sources ---" in user_msg:
+        question_part, sources_text = user_msg.split("--- Sources ---", 1)
+    else:
+        question_part = user_msg
+    question = clean_fallback_query(question_part)
+    # The shaped message carries no language tag, so detect the user's
+    # language from the question itself: the synthesis used to be called
+    # with hardcoded "en", which is why a Hinglish question got an
+    # English answer about mechanical machines.
+    lang = "hinglish" if detect_hinglish(question) else "en"
 
     # Self-referential questions ("What do you do", "Who are you") are
     # answered deterministically here — never web-searched, where they
@@ -384,10 +399,20 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         or "Work log:" in user_msg
         or "Synthesize" in user_msg
     )
-    # Never echo a long prompt back as the answer's heading: the honest
-    # fallback used to return "**{whole 9000-char work log}**", which the
-    # agent then delivered as its final answer. Cap the echo at 200 chars.
-    short_question = question[:200]
+
+    # Creative writing needs a model: say so honestly instead of
+    # pasting a found poem as if it were the answer.
+    if not is_agent_synthesis and is_creative_request(question):
+        return creative_unavailable_message(lang)
+
+    # Session context (earlier user turns) helps disambiguate words
+    # with two meanings; the current turn's shaped message is excluded.
+    context_text = ""
+    user_turns = [m.get("content", "") for m in messages if m.get("role") == "user"]
+    if len(user_turns) > 1:
+        context_text = " ".join(
+            clean_fallback_query(t) for t in user_turns[:-1]
+        )[:500]
 
     # 1. Deterministic short answers only (greeting / simple maths).
     if not is_agent_synthesis and _is_deterministic_short(question):
@@ -396,10 +421,6 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
             return brain_answer
 
     # 2. Extract source content and synthesize from the sources only.
-    sources_text = ""
-    if "--- Sources ---" in user_msg:
-        sources_text = user_msg.split("--- Sources ---")[1].strip()
-
     if sources_text:
         source_lines: list[str] = []
         current_source: list[str] = []
@@ -438,56 +459,55 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
                 parsed_sources.append(entry)
 
         if not is_agent_synthesis and parsed_sources:
-            synthesised = _answer_from_sources_improved(question, parsed_sources, "en")
+            synthesised = _answer_from_sources_improved(
+                question, parsed_sources, lang, context_text=context_text
+            )
             if synthesised:
                 return synthesised
 
-    # 3. DuckDuckGo web fallback when local/cloud generation and Credon Brain do not have enough context.
+    # 3. Web fallback with a SUBJECT-shaped query: the raw question
+    # latches retrieval onto the wrong word ('explain' -> thesaurus
+    # pages, nothing about ID3). Shape it to the subject first.
     # Never for agent synthesis: the "question" is a multi-thousand-char
     # work log, not a search query — querying with it wastes a slow web
-    # call and can only return off-topic snippets. Fall through to the
-    # honest fallback below instead.
+    # call and can only return off-topic snippets. If the synthesis
+    # still cannot build a coherent answer (no source covers the
+    # subject, fragments only, junk only), fall through to the honest
+    # fallback — the old code pasted raw snippets here, which is how
+    # cut-off fragments and Facebook welcome pages reached users.
     if not is_agent_synthesis:
         try:
             from .retrieval_v2 import retrieve_sources
 
-            web_sources = retrieve_sources(question, max_results=4)
+            web_sources = retrieve_sources(subject_search_query(question), max_results=4)
         except Exception:
             web_sources = []
         if web_sources:
-            synthesised = _answer_from_sources_improved(question, web_sources, "en")
+            synthesised = _answer_from_sources_improved(
+                question, web_sources, lang, context_text=context_text
+            )
             if synthesised:
                 return synthesised
-            source_points = "\n".join(
-                f"- **{_source_display_title(src)}**: {(src.get('snippet') or '').strip()[:220]}"
-                for src in web_sources[:3]
-                if (src.get('snippet') or '').strip() and src.get('url')
-            )
-            if source_points:
-                source_links = "\n".join(
-                    f"- [{_source_display_title(src)}]({src.get('url')})"
-                    for src in web_sources[:3]
-                    if src.get('url')
-                )
-                return (
-                    f"**{short_question}**\n\n"
-                    "I found relevant web context and summarized the strongest points below:\n\n"
-                    f"{source_points}\n\n"
-                    f"**Sources:**\n{source_links}"
-                )
 
-    # 4. Honest fallback — NEVER says "building understanding" / "try enabling web search" / "continuously learning"
+    # 4. Honest fallback — NEVER says "building understanding" / "try enabling web search" / "continuously learning",
+    # and NEVER echoes the question back as a heading. One short
+    # sentence plus what would help.
+    # (Keep the "wasn't able to find a strong answer" wording: the
+    # free-model-fallback tests assert on it.)
+    if lang == "hinglish":
+        return (
+            "Main iska verified answer abhi nahi de sakta — the model wasn't available "
+            "aur reliable sources nahi mile.\n\n"
+            "Kya madad karega:\n"
+            "- Ek working model key (DeepSeek top-up, ya free Groq/Gemini key)\n"
+            "- Question ko exact topic ke saath dobara likhna"
+        )
     return (
-        f"**{short_question}**\n\n"
-        f"I wasn't able to find a strong answer for this right now. "
-        f"Here's what might help:\n\n"
-        f"- Rephrase your question with more specific details\n"
-        f"- Break it into smaller, focused sub-questions\n"
-        f"- Provide additional context about what you need\n\n"
-        f"**You might also want to know:**\n"
-        f"- What specific aspect are you most interested in?\n"
-        f"- Can you give an example of what you're looking for?\n"
-        f"- Would a related topic be helpful?"
+        "I wasn't able to find a strong answer for this right now — no model is available "
+        "and the sources I found don't cover it.\n\n"
+        "What would help:\n"
+        "- A working model key (a DeepSeek top-up, or a free Groq/Gemini key)\n"
+        "- Rephrasing with the exact topic — the full name, or the specific event"
     )
 
 

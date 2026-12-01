@@ -16,6 +16,9 @@ class ChatRequest(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # Extracted text of a file the user attached with this message.
+    # Older clients send it inside metadata instead — both are read.
+    document_context: str = ""
 
 
 class Source(BaseModel):

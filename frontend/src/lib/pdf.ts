@@ -8,7 +8,7 @@
 let pdfjs: typeof import("pdfjs-dist") | null = null;
 let workerReady = false;
 
-async function ensurePdfjs() {
+export async function ensurePdfjs() {
   if (!pdfjs) {
     pdfjs = await import("pdfjs-dist");
   }
@@ -24,6 +24,42 @@ async function ensurePdfjs() {
     workerReady = true;
   }
   return pdfjs;
+}
+
+/**
+ * Render a PDF's pages to canvases (for the preview modal). The old modal
+ * used an <iframe> with the blob URL — on Android Chrome that never
+ * renders: the browser shows a download/open placeholder with the blob
+ * UUID instead of pages. pdf.js rendering shows the real pages.
+ * Renders progressively (first pages first), up to maxPages.
+ */
+export async function renderPdfPages(
+  source: { url: string } | { data: ArrayBuffer },
+  onPage: (canvas: HTMLCanvasElement, pageNumber: number, numPages: number) => void,
+  maxPages = 20,
+): Promise<{ numPages: number; rendered: number }> {
+  const lib = await ensurePdfjs();
+  const doc = await lib.getDocument(source).promise;
+  const total = doc.numPages;
+  const count = Math.min(total, maxPages);
+  for (let i = 1; i <= count; i++) {
+    const page = await doc.getPage(i);
+    const viewport = page.getViewport({ scale: 1.6 });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+    canvas.style.width = "100%";
+    canvas.style.height = "auto";
+    canvas.style.display = "block";
+    canvas.style.background = "#fff";
+    canvas.style.borderRadius = "6px";
+    canvas.style.marginBottom = "12px";
+    const ctx = canvas.getContext("2d");
+    if (!ctx) continue;
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    onPage(canvas, i, total);
+  }
+  return { numPages: total, rendered: count };
 }
 
 export async function extractPdfText(file: File, maxChars = 14000): Promise<{ text: string; pages: number }> {

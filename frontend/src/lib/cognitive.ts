@@ -18,53 +18,7 @@ function resolveApiBase(): string {
   return configured || "http://localhost:8000";
 }
 
-export type CognitivePlanStep = {
-  id: number;
-  title: string;
-  tool: string;
-  detail?: string;
-  status?: "pending" | "running" | "done";
-};
-
-export type StreamEvent = { type: string; [k: string]: unknown };
-
 /** Consume a `data:` SSE stream (same wire format as the chat streamer). */
-export async function streamCognitive(
-  path: string,
-  body: unknown,
-  onEvent: (e: StreamEvent) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  const res = await fetch(`${resolveApiBase()}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!res.ok || !res.body) throw new Error(`Cognitive request failed (${res.status})`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() ?? "";
-    for (const part of parts) {
-      for (const line of part.split("\n")) {
-        const t = line.trim();
-        if (!t.startsWith("data:")) continue;
-        try {
-          onEvent(JSON.parse(t.slice(5).trim()) as StreamEvent);
-        } catch {
-          /* ignore malformed frames */
-        }
-      }
-    }
-  }
-}
-
 export async function cognitiveThink(
   userId: string,
   sessionId: string,

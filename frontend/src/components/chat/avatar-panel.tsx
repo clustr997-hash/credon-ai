@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { CREDON_LOOKS, CredonAvatar, type CredonLook } from "@/components/credon-avatar";
 import { ModalShell, SectionLabel } from "@/components/modals/shell";
+import { getProviderStatus, type ProviderStatusEntry } from "@/lib/api";
 
 export type AvatarActivityItem = {
   label: string;
@@ -9,12 +11,72 @@ export type AvatarActivityItem = {
 };
 
 /**
+ * One real step of a run, recorded by the workspace when the run's
+ * `stage` actually changed. Only stages that really happened are ever
+ * in this list — nothing is invented, and no future step is pre-listed.
+ */
+export type ActivityStep = {
+  /** Stage id, e.g. "searching" — also the React key base. */
+  id: string;
+  label: string;
+  state: "done" | "active" | "waiting";
+  /** When this step started (Date.now()). */
+  startedAt: number;
+  /** When this step finished, if it has. */
+  endedAt?: number;
+};
+
+const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
+  deepseek: "DeepSeek",
+  groq: "Groq",
+  gemini: "Gemini",
+  openrouter: "OpenRouter",
+  cerebras: "Cerebras",
+};
+
+/**
+ * One plain-language line built from the real provider errors, e.g.
+ * "DeepSeek is out of balance and the Groq key isn't working".
+ * Providers with no key are skipped here — if every provider is
+ * unconfigured, the line says so instead.
+ */
+function providerFailureLine(providers: ProviderStatusEntry[]): string {
+  const bits: string[] = [];
+  for (const p of providers) {
+    if (p.ok) continue;
+    const name = PROVIDER_DISPLAY_NAMES[p.name] ?? p.name;
+    if (/insufficient balance/i.test(p.error)) bits.push(`${name} is out of balance`);
+    else if (/401|unauthorized|auth/i.test(p.error)) bits.push(`the ${name} key isn't working`);
+    else if (p.error === "missing_api_key") continue;
+    else if (p.error) bits.push(`${name} can't generate right now`);
+  }
+  if (bits.length) return bits.join(" and ");
+  return "No model key is set up yet";
+}
+
+type EngineState =
+  | { kind: "loading" }
+  | { kind: "ok" }
+  | { kind: "down"; reason: string }
+  | { kind: "unreachable" };
+
+function formatStepTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+}
+
+/**
  * AvatarPanel — what opens when you tap Credon's avatar (Muse-style).
  *
  * - Who Credon is + live status line, with the avatar in its current look
  *   (working scene when Credon is busy).
- * - "Right now": the real current stage, and whether the Credon engine
- *   is reachable — only real state, never invented activity.
+ * - "Right now": a live timeline of the current run's real stages
+ *   (planning → searching → checking sources → thinking → writing →
+ *   polishing), each with the time it started; completed steps stay
+ *   visible with their times, and when idle the last run's steps stay
+ *   under "Idle — ready when you are". Plus an honest engine status:
+ *   green "Engine online" ONLY when a model provider can actually
+ *   generate (checked live when the panel opens); otherwise the real
+ *   reason and what fixes it. Never a stale green dot.
  * - "This session": what Credon actually did in this chat (answers given,
  *   files made by Agent mode).
  * - "Change Credon's look": 4 built-in looks, tap to apply — saved, and
@@ -31,7 +93,7 @@ export function AvatarPanel({
   status,
   working,
   activity,
-  engineOnline,
+  timeline,
   onOpenTasks,
 }: {
   open: boolean;
@@ -41,9 +103,42 @@ export function AvatarPanel({
   status: string;
   working: boolean;
   activity: AvatarActivityItem[];
-  engineOnline: boolean;
+  timeline: ActivityStep[];
   onOpenTasks: () => void;
 }) {
+  /* Honest engine status: one live /health/providers check each time
+   * the panel opens (the helper caches for 5 min and never polls).
+   * Starts at "loading" on every open — never a stale green dot from
+   * a previous session. */
+  const [engine, setEngine] = useState<EngineState>({ kind: "loading" });
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setEngine({ kind: "loading" });
+    void getProviderStatus().then((result) => {
+      if (cancelled) return;
+      if (!result.reachable) setEngine({ kind: "unreachable" });
+      else if (result.canGenerate) setEngine({ kind: "ok" });
+      else setEngine({ kind: "down", reason: providerFailureLine(result.providers) });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open ]);
+
+  const activeStep = timeline.find((s) => s.state === "active");
+  const engineLabel =
+    engine.kind === "loading"
+      ? "Checking engine…"
+      : engine.kind === "ok"
+        ? "Engine online"
+        : engine.kind === "unreachable"
+          ? "Engine status unknown"
+          : "Engine can't generate";
+  const engineDot = engine.kind === "ok" ? "#4ade80" : engine.kind === "loading" ? "#9ca3af" : "#fbbf24";
+  const engineTextColor =
+    engine.kind === "ok" ? "rgba(74,222,128,0.9)" : engine.kind === "loading" ? "var(--text-dim)" : "rgba(251,191,36,0.9)";
+
   return (
     <ModalShell open={open} onClose={onClose} title="Credon" subtitle="One model — real answers, checked against live sources">
       <div className="flex items-center gap-3.5">
@@ -69,16 +164,57 @@ export function AvatarPanel({
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
             <span className="text-[13px]" style={{ color: "var(--text)" }}>
-              {working ? status : "Idle — ready when you are"}
+              {working && activeStep ? activeStep.label : working ? status : "Idle — ready when you are"}
             </span>
             <span
               className="flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-              style={{ background: "var(--surface-2)", color: engineOnline ? "rgba(74,222,128,0.9)" : "rgba(251,191,36,0.9)" }}
+              style={{ background: "var(--surface-2)", color: engineTextColor }}
             >
-              <span className="h-1.5 w-1.5 rounded-full" style={{ background: engineOnline ? "#4ade80" : "#fbbf24" }} />
-              {engineOnline ? "Engine online" : "Engine waking up"}
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${engine.kind === "loading" ? "animate-pulse" : ""}`}
+                style={{ background: engineDot }}
+              />
+              {engineLabel}
             </span>
           </div>
+
+          {timeline.length > 0 && (
+            <ul className="rounded-xl border px-3.5 py-1" style={{ borderColor: "var(--border)" }}>
+              {timeline.map((step) => (
+                <li
+                  key={`${step.id}-${step.startedAt}`}
+                  className="flex items-center justify-between gap-3 border-b py-2 last:border-b-0"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <span className="flex min-w-0 items-center gap-2 text-[13px]" style={{ color: step.state === "active" ? "var(--text)" : "var(--text-dim)" }}>
+                    {step.state === "done" ? (
+                      <span className="shrink-0 text-[12px]" style={{ color: "rgba(74,222,128,0.9)" }}>✓</span>
+                    ) : (
+                      <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
+                    )}
+                    <span className="truncate">{step.label}</span>
+                  </span>
+                  <span className="shrink-0 text-[11.5px] tabular-nums" style={{ color: "var(--text-faint)" }}>
+                    {formatStepTime(step.startedAt)}
+                    {step.state === "active" ? " — now" : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {engine.kind === "down" && (
+            <p className="rounded-xl border px-3.5 py-2.5 text-[12.5px] leading-relaxed" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+              {engine.reason} — answers use web search only until a key is added. Add a free Groq key or top up DeepSeek to
+              bring full answers back; either is only a temporary engine for Credon.
+            </p>
+          )}
+          {engine.kind === "unreachable" && (
+            <p className="rounded-xl border px-3.5 py-2.5 text-[12.5px] leading-relaxed" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+              Couldn&rsquo;t reach the Credon backend, so the engine status is unknown right now. Answers may use web search
+              only until it&rsquo;s back.
+            </p>
+          )}
         </div>
       </div>
 

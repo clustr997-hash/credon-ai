@@ -371,6 +371,7 @@ export default function LandingPage() {
           <div>
             <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-stone-400">Company & legal</p>
             <ul className="space-y-2 text-[13.5px] text-stone-600">
+              <li><Link href="/about" className="transition-colors hover:text-stone-900">About Credon</Link></li>
               <li><Link href="/help" className="transition-colors hover:text-stone-900">Help & FAQ</Link></li>
               <li><Link href="/privacy" className="transition-colors hover:text-stone-900">Privacy policy</Link></li>
               <li><Link href="/terms" className="transition-colors hover:text-stone-900">Terms of use</Link></li>

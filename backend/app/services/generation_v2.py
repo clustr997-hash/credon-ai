@@ -225,11 +225,6 @@ def _build_messages(
     answer_style: str | None = None,
     style_hints: str | None = None,
 ) -> list[dict[str, str]]:
-    lang_hint = (
-        "\nReply in natural Hinglish (Hindi+English in Latin script)."
-        if target_language == "hinglish"
-        else ""
-    )
     analysis = f"\n\n--- Internal Analysis ---\n{thinking}" if thinking else ""
 
     if sources:
@@ -237,10 +232,10 @@ def _build_messages(
             f"Source {i+1}: {s['title']}\nURL: {s['url']}\nContent: {s['snippet'][:600]}"
             for i, s in enumerate(sources[:6])
         )
-        user_msg = f"Question: {query}{lang_hint}{analysis}\n\n--- Sources ---\n{source_block}"
+        user_msg = f"Question: {query}{analysis}\n\n--- Sources ---\n{source_block}"
     else:
         # No sources — math, coding, general knowledge, or casual chat
-        user_msg = f"Question: {query}{lang_hint}{analysis}"
+        user_msg = f"Question: {query}{analysis}"
 
     # Response-style hints (concise/detailed/news/math/…) live in the
     # SYSTEM message only. They must never be appended to the user query:
@@ -249,6 +244,14 @@ def _build_messages(
     system_content = _system_prompt(product_mode, answer_style)
     if style_hints and style_hints.strip():
         system_content += "\n\nResponse style for this request:\n" + style_hints.strip()
+
+    # The language hint lives in the SYSTEM message too. It used to be
+    # appended to the user query, and when the model was down the
+    # fallback echoed the shaped query back — the "Reply in natural
+    # Hinglish (Hindi+English in Latin script)." leak in the 1 Dec
+    # review, on the non-stream chat path.
+    if target_language == "hinglish":
+        system_content += "\nReply in natural Hinglish (Hindi+English in Latin script)."
 
     return [
         {"role": "system", "content": system_content},
@@ -273,14 +276,22 @@ def _build_thinking_messages(
 # ── Fallback (no model) ─────────────────────────────────────────
 
 _STYLE_INSTRUCTIONS_RE = re.compile(r"\[Response style instructions:[^\]]*\]", re.DOTALL)
+_LANG_HINT_RES = (
+    re.compile(r"Reply in natural Hinglish \(Hindi\+English in Latin script\)\.?"),
+    re.compile(r"Reply only in English\.?"),
+)
 
 
 def _strip_style_instructions(text: str) -> str:
     """Safety net: remove any leaked '[Response style instructions: ...]'
-    block from user-visible text. Internal style hints must live in the
-    system message only; if another path ever shapes a query with them,
-    they still can never appear in an answer."""
-    return _STYLE_INSTRUCTIONS_RE.sub("", text)
+    block or language hint ('Reply in natural Hinglish...', 'Reply only
+    in English.') from user-visible text. Internal style hints must live
+    in the system message only; if another path ever shapes a query with
+    them, they still can never appear in an answer."""
+    out = _STYLE_INSTRUCTIONS_RE.sub("", text)
+    for rx in _LANG_HINT_RES:
+        out = rx.sub("", out)
+    return out
 
 
 def _fallback_answer(
@@ -291,17 +302,47 @@ def _fallback_answer(
     Never returns a fuzzy-matched canned Brain answer for a factual
     question. Synthesises from real sources (with URLs) when they
     exist, otherwise says honestly that the answer could not be verified.
+    Never echoes the user's question back as the answer, and never
+    pastes raw search snippets.
     """
-    query = _strip_style_instructions(query)
+    from .credon_brain import (
+        answer_self_question,
+        clean_fallback_query,
+        creative_unavailable_message,
+        is_creative_request,
+        subject_search_query,
+        _answer_from_sources_improved,
+    )
+
+    # Strip every piece of model-call shaping before the query is used:
+    # the language hint used to survive into the echoed header here.
+    query = clean_fallback_query(_strip_style_instructions(query))
+    if not query:
+        return (
+            "I couldn't verify an answer for this right now — the model wasn't available "
+            "and I found no reliable sources."
+        )
     # Self-referential questions never go to web search: the model is
     # dead, so fallback synthesis would answer "What do you do" with a
     # Jess Glynne song. Answer deterministically instead.
-    from .credon_brain import answer_self_question
-
     self_answer = answer_self_question(query)
     if self_answer:
         return self_answer
-    from .credon_brain import _answer_from_sources_improved
+    # Creative writing needs a model: say so honestly instead of
+    # pasting a found poem as if it were the answer.
+    if is_creative_request(query):
+        return creative_unavailable_message(target_language)
+
+    # Deterministic short answers (greetings / simple maths) — the
+    # same path models.py uses, so "Hi" gets a greeting here too
+    # instead of an "I couldn't verify" refusal.
+    from .credon_brain import credon_answer
+    from .models import _is_deterministic_short
+
+    if _is_deterministic_short(query):
+        greeting = credon_answer(query)
+        if greeting:
+            return greeting
 
     # PRIORITY 1: synthesise from the sources we actually have.
     # The synthesis is coherence-checked: if it cannot build a coherent
@@ -312,11 +353,13 @@ def _fallback_answer(
         if synthesised:
             return synthesised
 
-    # PRIORITY 2: search the web and synthesise from what comes back.
+    # PRIORITY 2: search the web with a SUBJECT-shaped query (the raw
+    # question latches retrieval onto the wrong word) and synthesise
+    # from what comes back.
     try:
         from .retrieval_v2 import retrieve_sources
 
-        web_sources = retrieve_sources(query, max_results=4)
+        web_sources = retrieve_sources(subject_search_query(query), max_results=4)
     except Exception:
         web_sources = []
     if web_sources:
@@ -324,18 +367,20 @@ def _fallback_answer(
         if synthesised:
             return synthesised
 
-    # PRIORITY 3: honest fallback — never invent an answer.
+    # PRIORITY 3: honest fallback — never invent an answer, never echo
+    # the question back as a heading. One short sentence plus what
+    # would help.
     if target_language == "hinglish":
         return (
-            f"**'{query}'** ke baare mein:\n\n"
-            "Main iska verified answer abhi nahi de sakta — model available nahi tha aur reliable sources nahi mile.\n\n"
-            "Thodi der baad phir try karo, ya question ko aur specific banao."
+            "Main iska verified answer abhi nahi de sakta — the model wasn't available "
+            "aur reliable sources nahi mile.\n\n"
+            "Kya madad karega: ek working model key, ya question ko exact topic ke saath dobara likhna."
         )
 
     return (
-        f"**About '{query}':**\n\n"
-        "I couldn't verify an answer for this right now — the model wasn't available and I found no reliable sources. "
-        "Please try again in a moment, or make the question more specific."
+        "I couldn't verify an answer for this right now — the model wasn't available "
+        "and I found no reliable sources.\n\n"
+        "What would help: a working model key, or rephrasing with the exact topic."
     )
 
 
@@ -497,6 +542,100 @@ def _is_near_repeat(result: str, context: str) -> bool:
     return len(result_sents & context_sents) / len(result_sents) >= 0.6
 
 
+def _topic_terms_from_context(context: str) -> list[str]:
+    """Subject words of the previous answer, in order of appearance
+    (first two sentences), for a depth re-search."""
+    from .credon_brain import _STOPWORDS
+
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", context or "")
+    text = re.sub(r"[#*>`_]", " ", text)
+    first = " ".join(re.split(r"(?<=[.!?])\s+", text.strip())[:2])
+    terms: list[str] = []
+    for w in re.findall(r"[A-Za-z]{3,}", first.lower()):
+        if w in _STOPWORDS or w in terms:
+            continue
+        terms.append(w)
+        if len(terms) >= 6:
+            break
+    return terms
+
+
+_HONEST_FALLBACK_MARKERS = (
+    "couldn't verify",
+    "wasn't able to find",
+    "couldn't find sources",
+    "the model wasn't available",
+)
+
+
+def _followup_depth_answer(context: str, target_language: str) -> str:
+    """Add real depth to a follow-up from fresh web sources.
+
+    Searches the previous answer's topic, keeps only complete sentences
+    that are NOT already in the previous answer, and returns up to two
+    of them with sources. Returns "" when nothing new can be supported
+    — the caller then answers honestly instead of repeating. Never
+    quotes fragments or social-profile pages.
+    """
+    if any(m in (context or "").lower() for m in _HONEST_FALLBACK_MARKERS):
+        return ""
+    from .credon_brain import (
+        _complete_sentences,
+        _is_junk_source,
+        _similarity,
+        _source_display_title,
+    )
+
+    terms = _topic_terms_from_context(context)
+    if not terms:
+        return ""
+    try:
+        from .retrieval_v2 import retrieve_sources
+
+        web_sources = retrieve_sources(" ".join(terms), max_results=4)
+    except Exception:
+        return ""
+    context_sents = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", context))
+        if len(s.strip()) > 25
+    ]
+    new: list[tuple[str, dict[str, Any]]] = []
+    used_sources: list[dict[str, Any]] = []
+    for src in web_sources:
+        if _is_junk_source(src) or not str(src.get("url") or "").strip():
+            continue
+        for sent in _complete_sentences(str(src.get("snippet") or "")):
+            if not any(t in sent.lower() for t in terms[:3]):
+                continue
+            if any(_similarity(sent, cs) > 0.7 for cs in context_sents):
+                continue
+            if any(_similarity(sent, prev) > 0.85 for prev, _ in new):
+                continue
+            new.append((sent, src))
+            if src not in used_sources:
+                used_sources.append(src)
+            if len(new) >= 2:
+                break
+        if len(new) >= 2:
+            break
+    if not new:
+        return ""
+    points = "\n".join(f"- {s}" for s, _ in new)
+    sources_block = "\n".join(
+        f"- [{_source_display_title(s)}]({s['url']})" for s in used_sources[:3]
+    )
+    if target_language == "hinglish":
+        return (
+            "Sources se is baare mein aur detail:\n\n"
+            f"{points}\n\n**Sources:**\n{sources_block}"
+        )
+    return (
+        "Here's more on this from the sources:\n\n"
+        f"{points}\n\n**Sources:**\n{sources_block}"
+    )
+
+
 def generate_followup_from_context(
     query: str,
     context: str,
@@ -504,18 +643,26 @@ def generate_followup_from_context(
     model: str | None = None,
 ) -> str:
     def _context_fallback() -> str:
-        # The old fallback re-chunked the previous answer ("In simple
-        # terms: <first sentence>. Key points: <next sentences>") — so
-        # "explain in more detail" returned the SAME answer verbatim.
-        # Never echo: say honestly that no deeper answer came back.
+        # First try to add REAL depth from fresh sources about the
+        # previous answer's topic (new sentences only, never a repeat).
+        # The old fallback dead-ended here with an honest refusal; the
+        # refusal was an improvement over the verbatim repeat, but a
+        # follow-up should deliver depth when the sources support it.
+        depth = _followup_depth_answer(context, target_language)
+        if depth:
+            return depth
+        # No deeper answer came back: say what is missing AND offer one
+        # specific next step instead of a dead end.
         if target_language == "hinglish":
             return (
                 "Main is baare mein aur detail abhi nahi de paaya — model se deeper explanation nahi mila. "
-                "Dobara try karo, ya ek specific part poochho (jaise: 'iska ek example do')."
+                "Ek specific part poochho (jaise: timeline, key numbers, ya yeh kaise kaam karta hai) — "
+                "ya ek working model key add karo, phir main poora detail de dunga."
             )
         return (
             "I couldn't expand on that answer right now — the model didn't return a deeper explanation. "
-            "Please try again, or ask about one specific part (for example: 'give me an example')."
+            "Try asking about one specific part (for example, the timeline, the key numbers, or how it works) — "
+            "or add a working model key and I'll expand it in full."
         )
 
     if not context.strip():
@@ -554,6 +701,13 @@ def generate_followup_from_context(
         "i don't have enough information yet",
         "still developing my knowledge",
         "currently building my understanding",
+        # An honest "couldn't verify" fallback is not a follow-up
+        # answer either: it must fall through to _context_fallback
+        # (depth attempt, then an honest refusal with a next step),
+        # not be delivered as the follow-up itself.
+        "wasn't able to find a strong answer",
+        "couldn't verify an answer",
+        "the model wasn't available",
     ]
 
     def _usable(result: str) -> bool:

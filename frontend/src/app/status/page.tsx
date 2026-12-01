@@ -1,76 +1,256 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { MetaPage } from "@/components/meta-page";
+import { resolveApiBase } from "@/lib/api";
 
-type Check = { label: string; ok: boolean | null; note?: string };
+/* Live status, read straight from the backend's own health endpoints.
+ * Nothing here is hardcoded green: a provider only shows Operational when
+ * /health/providers says ok:true for it. Configured-but-failing providers
+ * show their real error (401 key rejected, 402 balance exhausted, …). */
+
+type ProviderCheck = {
+  configured: boolean;
+  ok: boolean;
+  http_status?: number;
+  error?: string;
+};
+
+type ProvidersResponse = {
+  ready_providers?: number;
+  checks?: Record<string, ProviderCheck>;
+};
+
+type Row = {
+  label: string;
+  group: string;
+  state: "up" | "down" | "off" | "checking";
+  note: string;
+};
+
+const GROUPS: { key: string; title: string; blurb: string }[] = [
+  { key: "engine", title: "Credon engine", blurb: "The backend that answers, plans and runs agent jobs." },
+  { key: "models", title: "Model providers", blurb: "The free-tier models Credon falls back through, in order. When all of these are down, Credon cannot generate fresh answers." },
+  { key: "search", title: "Web search", blurb: "Live search used to check answers against real sources." },
+  { key: "storage", title: "Storage", blurb: "Where signed-in chats and saved files live." },
+];
+
+const MODEL_ORDER = ["deepseek", "groq", "openrouter", "gemini", "cerebras", "ollama"];
+const MODEL_LABELS: Record<string, string> = {
+  deepseek: "DeepSeek",
+  groq: "Groq",
+  openrouter: "OpenRouter",
+  gemini: "Gemini",
+  cerebras: "Cerebras",
+  ollama: "Ollama (local)",
+};
+
+function shortError(error?: string): string {
+  if (!error) return "Check failed";
+  const lower = error.toLowerCase();
+  if (lower.includes("402") || lower.includes("insufficient balance")) return "402 — balance exhausted";
+  if (lower.includes("401")) return "401 — key rejected";
+  if (lower.includes("missing_api_key")) return "No API key configured";
+  if (lower.includes("disabled_by_env")) return "Disabled";
+  if (lower.includes("client_init_failed")) return "Could not start";
+  return error.length > 90 ? `${error.slice(0, 90)}…` : error;
+}
 
 export default function StatusPage() {
-  const [checks, setChecks] = useState<Check[]>([
-    { label: "Credon engine (backend)", ok: null },
-    { label: "Model network (direct)", ok: null },
-    { label: "Web search", ok: null },
-  ]);
-  const [checkedAt, setCheckedAt] = useState<string>("");
+  const [rows, setRows] = useState<Row[]>([]);
+  const [readyProviders, setReadyProviders] = useState<number | null>(null);
+  const [checkedAt, setCheckedAt] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  const check = useCallback(async () => {
+    setLoading(true);
+    const base = resolveApiBase();
+    const next: Row[] = [];
+    let engineDown = false;
+
+    // Engine: /health
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(`${base}/health`, { signal: controller.signal, cache: "no-store" });
+      clearTimeout(timer);
+      next.push({
+        label: "Credon engine (backend)",
+        group: "engine",
+        state: res.ok ? "up" : "down",
+        note: res.ok ? base : `Returned HTTP ${res.status}`,
+      });
+      if (!res.ok) engineDown = true;
+    } catch {
+      next.push({
+        label: "Credon engine (backend)",
+        group: "engine",
+        state: "down",
+        note: "Unreachable — the engine may be waking up (free tier cold-start takes up to a minute) or down",
+      });
+      engineDown = true;
+    }
+
+    // Providers: /health/providers
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      const res = await fetch(`${base}/health/providers`, { signal: controller.signal, cache: "no-store" });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as ProvidersResponse;
+      const checks = data.checks ?? {};
+      setReadyProviders(typeof data.ready_providers === "number" ? data.ready_providers : null);
+
+      for (const key of MODEL_ORDER) {
+        const c = checks[key];
+        if (!c) continue;
+        next.push({
+          label: MODEL_LABELS[key] ?? key,
+          group: "models",
+          state: c.ok ? "up" : c.configured ? "down" : "off",
+          note: c.ok ? "Generating answers" : shortError(c.error),
+        });
+      }
+      for (const [key, label] of [["serper", "Serper"], ["langsearch", "LangSearch"]] as const) {
+        const c = checks[key];
+        if (!c) continue;
+        next.push({
+          label: `${label} (web search)`,
+          group: "search",
+          state: c.ok ? "up" : c.configured ? "down" : "off",
+          note: c.ok ? "Search is working" : shortError(c.error),
+        });
+      }
+      for (const [key, label] of [["firestore", "Firestore"], ["supabase", "Supabase"]] as const) {
+        const c = checks[key];
+        if (!c) continue;
+        next.push({
+          label,
+          group: "storage",
+          state: c.ok ? "up" : c.configured ? "down" : "off",
+          note: c.ok ? "Connected" : shortError(c.error),
+        });
+      }
+    } catch {
+      if (!engineDown) {
+        next.push({
+          label: "Provider checks",
+          group: "models",
+          state: "down",
+          note: "Could not load /health/providers from the engine",
+        });
+      }
+    }
+
+    setRows(next);
+    setCheckedAt(new Date().toLocaleTimeString());
+    setLoading(false);
+  }, []);
 
   useEffect(() => {
-    const base = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
-    const next: Check[] = [...checks];
-
-    (async () => {
-      // engine
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 2500);
-        const res = await fetch(`${base}/health`, { signal: controller.signal });
-        clearTimeout(timer);
-        next[0].ok = res.ok;
-        next[0].note = res.ok ? base : undefined;
-      } catch {
-        next[0].ok = false;
-        next[0].note = "not running — Credon answers via the model network instead";
-      }
-
-      // model network: any key configured client-side
-      const direct =
-        Boolean(process.env.NEXT_PUBLIC_GROQ_API_KEY) ||
-        Boolean(process.env.NEXT_PUBLIC_OPENROUTER_API_KEY) ||
-        Boolean(process.env.NEXT_PUBLIC_GEMINI_API_KEY);
-      next[1].ok = direct;
-      next[1].note = direct ? "browser fallback ready" : "no keys configured";
-
-      setChecks([...next]);
-      setCheckedAt(new Date().toLocaleTimeString());
-    })();
+    void check();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const upModels = rows.filter((r) => r.group === "models" && r.state === "up").length;
+  const modelRows = rows.filter((r) => r.group === "models");
+
   return (
     <MetaPage title="Status">
-      <div className="space-y-3">
-        {checks.map((check) => (
-          <div key={check.label} className="flex items-center gap-4 rounded-2xl border border-stone-900/[0.07] bg-white px-5 py-4 shadow-sm">
-            <span
-              className={`h-3 w-3 shrink-0 rounded-full ${
-                check.ok === null ? "animate-pulse bg-stone-300" : check.ok ? "bg-emerald-500" : "bg-amber-500"
-              }`}
-            />
-            <div className="min-w-0 flex-1">
-              <p className="text-[15px] font-semibold">{check.label}</p>
-              <p className="truncate text-[13px] text-stone-500">
-                {check.ok === null ? "checking…" : check.ok ? "Operational" : check.note || "Degraded — fallbacks active"}
-              </p>
-            </div>
-            <span className="shrink-0 text-[12px] font-medium uppercase tracking-wider" style={{ color: check.ok ? "#059669" : "#b45309" }}>
-              {check.ok === null ? "…" : check.ok ? "up" : "fallback"}
-            </span>
+      {loading && rows.length === 0 ? (
+        <p className="text-[15px] text-stone-500">Checking the live backend…</p>
+      ) : (
+        <>
+          <div
+            className="mb-8 rounded-2xl border px-5 py-4 text-[14.5px] leading-relaxed"
+            style={{
+              borderColor: upModels > 0 ? "rgba(5,150,105,0.25)" : "rgba(180,83,9,0.3)",
+              background: upModels > 0 ? "rgba(5,150,105,0.06)" : "rgba(180,83,9,0.06)",
+            }}
+          >
+            {upModels > 0 ? (
+              <>
+                <strong>Credon can answer right now.</strong> {upModels} of {modelRows.length}{" "}
+                model provider{modelRows.length === 1 ? "" : "s"} responding
+                {readyProviders !== null ? ` (${readyProviders} providers ready in total)` : ""}.
+              </>
+            ) : (
+              <>
+                <strong>No model provider is responding right now.</strong> The engine is up but
+                every model lane is down or unconfigured — usually a spent balance or a rejected
+                key. Answers will fail or fall back until a provider is fixed. This is the honest
+                state, not a glitch in this page.
+              </>
+            )}
           </div>
-        ))}
-      </div>
-      <p className="mt-6 text-[13px] text-stone-500">
-        Credon is designed so that even when a component is down, chat keeps working through
-        automatic failover. {checkedAt && `Checked at ${checkedAt}.`}
-      </p>
+
+          {GROUPS.map((group) => {
+            const groupRows = rows.filter((r) => r.group === group.key);
+            if (groupRows.length === 0) return null;
+            return (
+              <section key={group.key} className="mb-8">
+                <h2 className="!mt-0 text-xl font-semibold">{group.title}</h2>
+                <p className="-mt-2 mb-4 text-[13.5px] text-stone-500">{group.blurb}</p>
+                <div className="space-y-3">
+                  {groupRows.map((row) => (
+                    <div
+                      key={row.label}
+                      className="flex items-center gap-4 rounded-2xl border border-stone-900/[0.07] bg-white px-5 py-4 shadow-sm"
+                    >
+                      <span
+                        className={`h-3 w-3 shrink-0 rounded-full ${
+                          row.state === "checking"
+                            ? "animate-pulse bg-stone-300"
+                            : row.state === "up"
+                              ? "bg-emerald-500"
+                              : row.state === "down"
+                                ? "bg-red-500"
+                                : "bg-stone-300"
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[15px] font-semibold">{row.label}</p>
+                        <p className="truncate text-[13px] text-stone-500" title={row.note}>
+                          {row.note}
+                        </p>
+                      </div>
+                      <span
+                        className="shrink-0 text-[12px] font-medium uppercase tracking-wider"
+                        style={{
+                          color:
+                            row.state === "up" ? "#059669" : row.state === "down" ? "#dc2626" : "#78716c",
+                        }}
+                      >
+                        {row.state === "up" ? "up" : row.state === "down" ? "down" : "off"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
+
+          <div className="mt-2 flex flex-wrap items-center gap-4">
+            <button
+              onClick={() => void check()}
+              disabled={loading}
+              className="rounded-xl bg-stone-900 px-5 py-2.5 text-[14px] font-medium text-white transition-all hover:-translate-y-px disabled:opacity-40"
+            >
+              {loading ? "Checking…" : "Check again"}
+            </button>
+            {checkedAt && (
+              <p className="text-[13px] text-stone-500">Last checked at {checkedAt} (your device time).</p>
+            )}
+          </div>
+          <p className="mt-6 text-[13px] leading-relaxed text-stone-500">
+            These numbers come straight from the backend&apos;s own health endpoints — this page
+            never guesses. If a provider shows down, the fix is on the operator side (a key or a
+            top-up), not something you can change from here. See the{" "}
+            <a href="/changelog">changelog</a> for what shipped recently.
+          </p>
+        </>
+      )}
     </MetaPage>
   );
 }

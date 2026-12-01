@@ -173,9 +173,32 @@ def _public_model() -> list[dict[str, str | bool]]:
     return [dict(model) for model in PUBLIC_CREDON_MODELS]
 
 
+def _is_filler(query: str) -> bool:
+    """Bare filler words ("So", "Hmm", "Well") — an acknowledgement, never
+    a web search. Only the whole message counts: "so how do I…" is a real
+    question and must not match."""
+    q = query.strip().lower()
+    filler_patterns = [
+        r"^so+[.!?]*$",
+        r"^hmm+[.!?]*$",
+        r"^hm+[.!?]*$",
+        r"^well[.!?]*$",
+        r"^uh+[.!?]*$",
+        r"^um+[.!?]*$",
+        r"^acha[.!?]*$",
+        r"^accha[.!?]*$",
+        r"^achha[.!?]*$",
+        r"^arre[.!?]*$",
+        r"^oh+[.!?]*$",
+    ]
+    return any(re.search(p, q) for p in filler_patterns)
+
+
 def _is_greeting(query: str) -> bool:
     """Detect greetings/small-talk that should NEVER trigger web search."""
     q = query.strip().lower()
+    if _is_filler(q):
+        return True
     if any(k in q for k in ["about you", "who are you", "what can you do", "tell me about you", "founder"]):
         return False
     greeting_patterns = [
@@ -201,6 +224,9 @@ def _is_honest_fallback(answer: str) -> bool:
             "couldn't verify",
             "couldn't find sources",
             "the model wasn't available",
+            "no model is available",
+            "can't write that right now",
+            "put together from web sources only",
             "reliable context for this exact request is still limited",
         )
     )
@@ -238,6 +264,13 @@ def _is_founder_query(query: str) -> bool:
 
 
 def _greeting_response(query: str, language: Literal["en", "hinglish"]) -> str | None:
+    if _is_filler(query):
+        # Bare filler ("So", "Hmm") — a short acknowledgement, never a
+        # search and never a full greeting. The user is mid-thought.
+        if language == "hinglish":
+            return "Haan, sun raha hoon — aage batao."
+        return "Got it — go on, I'm listening."
+
     if _is_founder_query(query):
         if language == "hinglish":
             return "Credon AI ke founder **Swapnil Shinde** hain — 19-year-old CSE student."
@@ -983,6 +1016,177 @@ def _is_pdf_reference_query(query: str) -> bool:
     return any(re.search(pattern, q) for pattern in patterns)
 
 
+# ── attached-document handling ──────────────────────────────────
+# The frontend has sent the attached file's extracted text as
+# document_context for months — and the backend never read it, so an
+# attached PDF was silently ignored ("Answers" went to web search and
+# came back about answers.com). These helpers close that gap: the
+# document is a first-class source, and a bare instruction aimed at the
+# file ("Answers", "Solve them") is answered FROM the file, never by
+# searching the web for the instruction word.
+
+_DOCUMENT_TASK_PATTERNS = [
+    r"^answers?$",
+    r"^answer( them| all| the questions| all questions)?[.!?]*$",
+    r"^answer all( the)? questions?[.!?]*$",
+    r"^give( me)?( the)? answers?[.!?]*$",
+    r"^solve( them| all| all questions)?[.!?]*$",
+    r"^do it[.!?]*$",
+    r"^answer the questions in (this|the) (document|pdf|file)[.!?]*$",
+]
+
+
+def _is_document_task(query: str) -> bool:
+    """A bare instruction aimed at the attached file — the file IS the
+    question. Such queries must never go to web search for the
+    instruction word itself."""
+    q = query.strip().lower()
+    return any(re.search(p, q) for p in _DOCUMENT_TASK_PATTERNS)
+
+
+def _document_context_from_payload(payload: ChatRequest) -> str:
+    """The attached file's extracted text. The frontend sends it top-level
+    now; older clients send it inside metadata — read both."""
+    doc = (getattr(payload, "document_context", "") or "").strip()
+    if not doc:
+        doc = _meta_str(payload.metadata, "document_context") or ""
+    return doc.strip()
+
+
+def _document_source(doc: str) -> dict[str, Any]:
+    """The attached file as a first-class source, listed first so
+    synthesis grounds on it before web results."""
+    return {
+        "title": "Attached document",
+        "url": "",
+        "snippet": doc,
+        "source_type": "knowledge",
+    }
+
+
+def _document_unreadable_note(doc: str) -> dict[str, str] | None:
+    """When the document context is ONLY the 'no readable text' note the
+    frontend adds for scanned/image files, return its kind + filename so
+    the reply can say so plainly instead of searching the web."""
+    if "Document:" in doc:
+        return None
+    m = re.search(
+        r"The user attached (.+?) \((image|pdf)\), but no readable text could be extracted",
+        doc,
+    )
+    if not m:
+        return None
+    return {"name": m.group(1).strip(), "kind": m.group(2)}
+
+
+def _mentions_attached_file(query: str) -> bool:
+    q = query.strip().lower()
+    return bool(
+        re.search(
+            r"\b(attached|upload(ed)?|this|the)\b.{0,20}\b(file|pdf|document|image|picture|photo)\b"
+            r"|\b(describe|what is in|what's in)\b.{0,20}\b(file|image|picture|photo)\b",
+            q,
+        )
+    )
+
+
+def _unreadable_document_reply(note: dict[str, str], target_language: str) -> str:
+    name = note["name"]
+    if note["kind"] == "image":
+        if target_language == "hinglish":
+            return (
+                f"Main aapki image **{name}** yahan dekh sakta hoon, lekin main pictures padh nahi sakta — "
+                "mere paas abhi koi vision model nahi hai. Image ke baare mein kya jaanna hai, ye batao, ya text wali file upload karo."
+            )
+        return (
+            f"I can see your image **{name}** here, but I can't read pictures yet — "
+            "I don't have a vision model on this setup. Tell me what you want to know about it, or upload a text file instead."
+        )
+    if target_language == "hinglish":
+        return (
+            f"**{name}** attach hui hai, lekin usmein se koi readable text nahi mila — "
+            "yeh shayad scanned ya image-based PDF hai. Text-based PDF upload karo to main uske questions ke answers de sakta hoon."
+        )
+    return (
+        f"**{name}** is attached, but I couldn't read any text from it — "
+        "it's probably a scanned or image-based PDF. Upload a text-based PDF and I'll answer its questions right away."
+    )
+
+
+def _extract_document_questions(doc: str) -> list[dict[str, str]]:
+    """Pull the question list out of a question paper (PYQ). Matches
+    Q-labels like Q1(a)/Q2(b) up to the '(N marks)' marker, and falls back
+    to standalone 'What/Why/Explain…' questions. Returns at most 10."""
+    text = re.sub(r"\s+", " ", doc)
+    questions: list[dict[str, str]] = []
+    label_re = re.compile(r"Q\s*\d+\s*\([a-zA-Z]\)|Q\s*\d+\s*[-–:.]")
+    marks = list(label_re.finditer(text))
+    for idx, m in enumerate(marks[:10]):
+        start = m.start()
+        end = marks[idx + 1].start() if idx + 1 < len(marks) else len(text)
+        chunk = text[start:end].strip()
+        mark_m = re.search(r"\(\s*(\d+)\s*marks?\s*\)", chunk)
+        marks_text = f" ({mark_m.group(1)} marks)" if mark_m else ""
+        # Drop a trailing exam header ("Summer 2022 — DBMS (BTAIC402),")
+        # that belongs to the next question's line.
+        chunk = re.sub(r"\s*(Summer|Winter)\s+\d{4}\s*[—–-].*?,\s*$", "", chunk)
+        chunk = re.sub(r"\(\s*\d+\s*marks?\s*\)\s*$", "", chunk).strip()
+        label = m.group(0).strip()
+        body = chunk[len(label):].strip(" :–—-")
+        if len(body) < 8:
+            continue
+        questions.append({"label": label, "text": body, "marks": marks_text})
+    if questions:
+        return questions
+    # Fallback: standalone questions.
+    for sent in re.split(r"(?<=[.?])\s+", text):
+        s = sent.strip()
+        if len(s) < 15 or len(questions) >= 8:
+            continue
+        if re.match(r"(?i)(what|why|how|explain|illustrate|discuss|compare|define|describe|state|list|distinguish)\b", s):
+            questions.append({"label": f"Q{len(questions) + 1}", "text": s, "marks": ""})
+    return questions
+
+
+def _answer_document_task(doc: str, query: str, target_language: str) -> tuple[str, list[dict[str, Any]]]:
+    """Answer the questions inside the attached document. The document
+    supplies the QUESTIONS; one web retrieval on the document's own topic
+    supplies the answers (the model path does the full job when a model
+    key exists — this is the honest no-model version). Returns
+    (markdown answer, web sources used)."""
+    from app.services.credon_brain import _answer_from_sources_improved
+
+    questions = _extract_document_questions(doc)
+    if not questions:
+        return "", []
+    # One retrieval on the document's own topic — never on the instruction
+    # word ("Answers" would fetch answers.com).
+    topic = re.sub(r"\s+", " ", doc[:400]).strip()
+    web_results = _tag_sources(retrieve_sources(topic, max_results=8), "web")
+    answered: list[str] = []
+    unanswered: list[str] = []
+    for q in questions[:8]:
+        qtext = f"{q['label']} {q['text']}"
+        try:
+            ans = _answer_from_sources_improved(qtext, web_results, target_language, context_text=doc[:1500])
+        except Exception:
+            ans = ""
+        if not ans or _is_honest_fallback(ans):
+            unanswered.append(f"{q['label']} — {q['text'][:100]}")
+            continue
+        answered.append(f"**{q['label']} — {q['text']}{q['marks']}**\n{ans}")
+    if not answered and not unanswered:
+        return "", web_results
+    lines = ["Here are the answers to the questions in your document:\n"]
+    lines.extend(answered)
+    if unanswered:
+        lines.append(
+            "\nI couldn't verify an answer for these from the sources I found — ask me about one on its own and I'll dig deeper:\n"
+            + "\n".join(f"- {u}" for u in unanswered)
+        )
+    return "\n\n".join(lines), web_results
+
+
 def _latest_non_user_context(transcript: list[dict[str, Any]], current_query: str) -> str:
     """Get latest useful context from transcript excluding current user echo."""
     normalized_current = current_query.strip().lower()
@@ -1161,7 +1365,10 @@ def chat(payload: ChatRequest) -> ChatResponse:
     if followup_mode and not reply_context:
         reply_context = _latest_assistant_context(transcript)
 
-    if not followup_mode and not reply_context and not has_attachment_marker:
+    # Never serve a cached answer when a file is attached with this
+    # message: the cache is keyed on the query, so a cached "Answers"
+    # from before the file was attached would ignore the document.
+    if not followup_mode and not reply_context and not has_attachment_marker and not _document_context_from_payload(payload):
         cached = _response_cache_get(cache_key)
         if cached:
             cached_answer = str(cached.get("answer", "")).strip()
@@ -1224,6 +1431,49 @@ def chat(payload: ChatRequest) -> ChatResponse:
             latency_ms=elapsed,
             metadata={"routing": {"selected_route": "attachment_guard", "reason": "missing_attachment_bytes", "score": 1.0}},
         )
+
+    # ── attached document ──
+    # Placed BEFORE the follow-up branch: a question about the file just
+    # attached ("What is in the attached file?") looks like a contextual
+    # follow-up, and that path would answer from the previous turn instead
+    # of the file.
+    # The file's text was sent but never read until now. A bare instruction
+    # ("Answers") is answered FROM the file; an unreadable file gets the
+    # honest can't-read reply instead of a web search.
+    doc = _document_context_from_payload(payload)
+    if doc:
+        unreadable = _document_unreadable_note(doc)
+        if unreadable and (_is_document_task(cleaned_query) or _mentions_attached_file(cleaned_query)):
+            reply = _unreadable_document_reply(unreadable, target_language)
+            save_message(payload.user_id, payload.session_id, "assistant", reply)
+            elapsed = int((perf_counter() - start) * 1000)
+            return ChatResponse(
+                answer=reply,
+                language=target_language,
+                confidence="low",
+                sources=[Source(title="Attached document", url="")],
+                images=[],
+                suggestions=[],
+                thinking="",
+                latency_ms=elapsed,
+                metadata={"routing": {"selected_route": "document_unreadable", "reason": "attached_file_has_no_readable_text", "score": 1.0}},
+            )
+        if _is_document_task(cleaned_query):
+            doc_answer, doc_sources = _answer_document_task(doc, cleaned_query, target_language)
+            if doc_answer:
+                save_message(payload.user_id, payload.session_id, "assistant", doc_answer)
+                elapsed = int((perf_counter() - start) * 1000)
+                return ChatResponse(
+                    answer=doc_answer,
+                    language=target_language,
+                    confidence="low",
+                    sources=_source_models([_document_source(doc)] + doc_sources),
+                    images=[],
+                    suggestions=[],
+                    thinking="",
+                    latency_ms=elapsed,
+                    metadata={"routing": {"selected_route": "document_task", "reason": "answer_questions_in_attached_document", "score": 1.0}},
+                )
 
     if followup_mode and reply_context and not _is_pdf_reference_query(cleaned_query):
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
@@ -1492,6 +1742,11 @@ def chat(payload: ChatRequest) -> ChatResponse:
     merged_results = _merge_sources(knowledge_results, web_results)
     results, eval_diag = _evaluate_sources(cleaned_query, merged_results)
 
+    # Attached document grounds the answer first (see the document branch
+    # above): the file the user sent outranks web results.
+    if doc:
+        results = [_document_source(doc)] + results
+
     if len(results) >= 4:
         confidence = "high"
     elif len(results) >= 2:
@@ -1534,6 +1789,13 @@ def chat(payload: ChatRequest) -> ChatResponse:
         answer, confidence = _apply_cross_check(
             working_query, answer, results, thinking, chosen_model, confidence
         )
+
+    # Honest fallback answers must never report high confidence, no matter
+    # how many sources were retrieved — the count above is set before the
+    # answer exists. The 1 Dec review showed every failing fallback at
+    # "high"; a fallback that says it couldn't verify is a "low".
+    if _is_honest_fallback(answer):
+        confidence = "low"
 
     sources_payload = _source_payload(results)
     route_meta = {
@@ -1637,7 +1899,10 @@ def chat_stream(payload: ChatRequest):
     if followup_mode and not reply_context:
         reply_context = _latest_assistant_context(transcript)
 
-    if not followup_mode and not reply_context and not has_attachment_marker:
+    # Never serve a cached answer when a file is attached with this
+    # message: the cache is keyed on the query, so a cached "Answers"
+    # from before the file was attached would ignore the document.
+    if not followup_mode and not reply_context and not has_attachment_marker and not _document_context_from_payload(payload):
         cached = _response_cache_get(cache_key)
         if cached and str(cached.get("answer", "")).strip():
             cached_answer = str(cached.get("answer", "")).strip()
@@ -1710,6 +1975,42 @@ def chat_stream(payload: ChatRequest):
             yield f"data: {_json.dumps({'type': 'token', 'content': health_stop})}\n\n"
             yield f"data: {_json.dumps({'type': 'done', 'confidence': 'high', 'sources': [], 'images': [], 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'conversation_health_stop_stream', 'reason': 'three_turn_rule', 'score': 1.0}}})}\n\n"
         return StreamingResponse(_health_events(), media_type="text/event-stream")
+
+    # ── attached document (same branch as the non-stream handler) ──
+    # Placed BEFORE the follow-up branch: a question about the file just
+    # attached ("What is in the attached file?") looks like a contextual
+    # follow-up, and that path would answer from the previous turn instead
+    # of the file.
+    doc = _document_context_from_payload(payload)
+    if doc:
+        unreadable = _document_unreadable_note(doc)
+        if unreadable and (_is_document_task(cleaned_query) or _mentions_attached_file(cleaned_query)):
+            reply = _unreadable_document_reply(unreadable, target_language)
+            save_message(payload.user_id, payload.session_id, "assistant", reply)
+            elapsed = int((perf_counter() - start) * 1000)
+
+            def _doc_unreadable_events():
+                yield f"data: {_json.dumps({'type': 'token', 'content': reply})}\n\n"
+                yield f"data: {_json.dumps({'type': 'done', 'confidence': 'low', 'sources': [{'title': 'Attached document', 'url': '', 'source_type': 'knowledge'}], 'images': [], 'suggestions': [], 'thinking': '', 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'document_unreadable', 'reason': 'attached_file_has_no_readable_text', 'score': 1.0}}})}\n\n"
+
+            return StreamingResponse(_doc_unreadable_events(), media_type="text/event-stream")
+        if _is_document_task(cleaned_query) and _extract_document_questions(doc):
+            def _doc_task_events():
+                yield f"data: {_json.dumps({'type': 'status', 'stage': 'thinking', 'message': 'Reading your document...'})}\n\n"
+                doc_answer, doc_sources = _answer_document_task(doc, cleaned_query, target_language)
+                if not doc_answer:
+                    doc_answer = (
+                        "I found questions in your document but couldn't reach the sources to answer them — "
+                        "please try again in a moment."
+                    )
+                src_payload = _source_payload([_document_source(doc)] + doc_sources)
+                save_message(payload.user_id, payload.session_id, "assistant", doc_answer)
+                elapsed = int((perf_counter() - start) * 1000)
+                yield f"data: {_json.dumps({'type': 'sources', 'sources': src_payload, 'confidence': 'low', 'images': []})}\n\n"
+                yield f"data: {_json.dumps({'type': 'token', 'content': doc_answer})}\n\n"
+                yield f"data: {_json.dumps({'type': 'done', 'confidence': 'low', 'sources': src_payload, 'images': [], 'suggestions': [], 'thinking': '', 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'document_task', 'reason': 'answer_questions_in_attached_document', 'score': 1.0}}})}\n\n"
+
+            return StreamingResponse(_doc_task_events(), media_type="text/event-stream")
 
     if followup_mode and reply_context and not _is_pdf_reference_query(cleaned_query):
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
@@ -1972,6 +2273,11 @@ def chat_stream(payload: ChatRequest):
         else:
             results, eval_diag = _evaluate_sources(cleaned_query, knowledge_results)
 
+        # Attached document grounds the answer first (see the document
+        # branch above): the file the user sent outranks web results.
+        if doc:
+            results = [_document_source(doc)] + results
+
         sources_payload = _source_payload(results)
 
         if len(results) >= 4:
@@ -2046,6 +2352,11 @@ def chat_stream(payload: ChatRequest):
         _, adj_confidence = _apply_cross_check(
             working_query, answer_text, results, thinking, chosen_model, confidence
         )
+
+        # Same rule as the non-stream path: an honest fallback answer is
+        # never "high" confidence, however many sources were retrieved.
+        if _is_honest_fallback(answer_text):
+            adj_confidence = "low"
 
         save_message(
             payload.user_id, payload.session_id, "assistant", answer_text,

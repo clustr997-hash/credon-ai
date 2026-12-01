@@ -43,6 +43,8 @@ export function MetaPage({
             <Link href="/terms" className="hover:text-stone-700">Terms</Link>
             <Link href="/help" className="hover:text-stone-700">Help</Link>
             <Link href="/changelog" className="hover:text-stone-700">Changelog</Link>
+            <Link href="/about" className="hover:text-stone-700">About</Link>
+            <Link href="/status" className="hover:text-stone-700">Status</Link>
           </span>
         </div>
       </footer>
