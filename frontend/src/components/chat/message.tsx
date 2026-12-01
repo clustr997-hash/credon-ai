@@ -199,7 +199,7 @@ export function ChatMessage({
   onEdit?: (index: number, newText: string) => void;
   onShare?: (message: Message) => void;
   onOpenArtifact?: (message: Message) => void;
-  onPreviewAttachment?: (attachment: { type: "image" | "pdf"; name: string; url?: string }) => void;
+  onPreviewAttachment?: (attachment: { type: "image" | "pdf"; name: string; url?: string; text?: string }) => void;
   onSpeak?: (message: Message) => void;
   onSaveTasks?: (message: Message) => void;
 }) {

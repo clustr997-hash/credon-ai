@@ -39,12 +39,16 @@ def _image_facts(image_bytes: bytes) -> dict[str, Any]:
         return {"width": 0, "height": 0, "format": "image"}
 
 
-def describe_image_bytes(image_bytes: bytes, prompt: str = "") -> dict[str, Any]:
+def describe_image_bytes(image_bytes: bytes, prompt: str = "", allow_synthesis: bool = True) -> dict[str, Any]:
     """Return OCR + optional visual description for an uploaded image.
 
     The function never fails hard: if no vision model is configured locally, it
     still returns OCR and image dimensions so the chat layer can provide a useful
     answer and explain what additional setup enables full visual understanding.
+
+    With allow_synthesis=False the slow cloud/Brain synthesis fallback is
+    skipped (used by the upload path, where a guessed description must not be
+    stored as if it were the image's real content).
     """
     facts = _image_facts(image_bytes)
     ocr_text = ocr_image_bytes(image_bytes)
@@ -82,7 +86,7 @@ def describe_image_bytes(image_bytes: bytes, prompt: str = "") -> dict[str, Any]
     except Exception as exc:
         warning = f"Vision model unavailable. Configure OLLAMA_VISION_MODEL with a local vision model. Detail: {str(exc)[:120]}"
 
-    if not description:
+    if not description and allow_synthesis:
         clean_ocr = "" if _is_ocr_placeholder(ocr_text) else ocr_text
         fallback_prompt = (
             "Create a helpful image-reading response from the OCR text and image metadata below. "

@@ -58,29 +58,21 @@ async def ingest_pdf(
     normalized_source_type = source_type.strip().lower() or "pdf"
 
     if not parsed["text"]:
-        # Still store with filename context so the upload isn't lost
-        fallback_text = f"[PDF uploaded: {file.filename or 'document.pdf'} — text extraction returned no content]"
-        document_id = f"pdf-{uuid4().hex[:10]}"
-        stats = ingest_knowledge_text(
-            user_id=user_id,
-            document_id=document_id,
-            text=fallback_text,
-            source_type=normalized_source_type,
-            filename=file.filename or "uploaded.pdf",
-            subject=subject,
-            tags=parsed_tags,
-            board=board,
-            university=university,
-            semester=semester,
+        # Honest failure: do NOT store a placeholder sentence as knowledge.
+        # A scanned/image-based PDF has no extractable text here (no
+        # Tesseract OCR binary on the free tier), and pretending otherwise
+        # pollutes retrieval with fake content.
+        message = (
+            f"No readable text could be extracted from {file.filename or 'document.pdf'}. "
+            "It is probably a scanned or image-based file — try a text-based PDF."
         )
         return {
-            "ok": True,
-            "warning": "Limited text extracted from PDF. The file may be image-based. Install Tesseract OCR for better results.",
+            "ok": False,
+            "error": message,
+            "warning": message,
             "filename": file.filename,
-            "document_id": document_id,
             "extract_method": parsed["method"],
             "chars": parsed["chars"],
-            **stats,
         }
 
     document_id = f"pdf-{uuid4().hex[:10]}"
@@ -113,54 +105,70 @@ async def ingest_image(
     file: UploadFile = File(...),
 ) -> IngestResponse:
     raw = await file.read()
-    vision = describe_image_bytes(raw, prompt="Analyze this uploaded image for chat context.")
-    text = vision.get("ocr_text") or ocr_image_bytes(raw)
-    visual_context = vision.get("description", "")
-    index_text = "\n\n".join(part for part in [str(visual_context).strip(), str(text).strip()] if part)
-
-    if not index_text or index_text.startswith("[Image uploaded:"):
-        # Still store so the upload isn't lost
-        fallback_text = index_text or f"[Image uploaded: {file.filename or 'image'} — OCR returned no text]"
+    # OCR first: on the free tier there is no Tesseract binary and no vision
+    # model, so most images yield no text — say so honestly instead of
+    # storing a placeholder sentence or a Brain-guessed description.
+    ocr_text = ocr_image_bytes(raw)
+    if ocr_text.strip():
         document_id = f"img-{uuid4().hex[:10]}"
         stats = ingest_knowledge_text(
             user_id=user_id,
             document_id=document_id,
-            text=fallback_text,
+            text=ocr_text,
             source_type="image",
             filename=file.filename or "uploaded-image",
         )
         return {
             "ok": True,
-            "warning": "Limited text extracted from image. For better results, ensure Tesseract OCR is installed or use clearer images.",
             "filename": file.filename,
             "document_id": document_id,
-            "chars": len(fallback_text),
+            "chars": len(ocr_text),
+            "image_context": "",
+            "ocr_text": ocr_text,
+            "vision_method": "ocr_only",
+            "vision_warning": "",
+            **stats,
+        }
+
+    vision = describe_image_bytes(
+        raw, prompt="Analyze this uploaded image for chat context.", allow_synthesis=False
+    )
+    visual_context = vision.get("description", "")
+    if visual_context.strip():
+        document_id = f"img-{uuid4().hex[:10]}"
+        stats = ingest_knowledge_text(
+            user_id=user_id,
+            document_id=document_id,
+            text=visual_context,
+            source_type="image",
+            filename=file.filename or "uploaded-image",
+        )
+        return {
+            "ok": True,
+            "filename": file.filename,
+            "document_id": document_id,
+            "chars": len(visual_context),
             "image_context": visual_context,
-            "ocr_text": vision.get("ocr_text", ""),
+            "ocr_text": "",
             "vision_method": vision.get("method", "ocr_only"),
             "vision_warning": vision.get("warning", ""),
             **stats,
         }
 
-    document_id = f"img-{uuid4().hex[:10]}"
-    stats = ingest_knowledge_text(
-        user_id=user_id,
-        document_id=document_id,
-        text=index_text,
-        source_type="image",
-        filename=file.filename or "uploaded-image",
+    message = (
+        f"No readable text could be extracted from {file.filename or 'image'}. "
+        "Text extraction from images needs Tesseract OCR, which is not installed on this deployment."
     )
-
     return {
-        "ok": True,
+        "ok": False,
+        "error": message,
+        "warning": message,
         "filename": file.filename,
-        "document_id": document_id,
-        "chars": len(index_text),
-        "image_context": visual_context,
-        "ocr_text": vision.get("ocr_text", ""),
+        "chars": 0,
+        "image_context": "",
+        "ocr_text": "",
         "vision_method": vision.get("method", "ocr_only"),
         "vision_warning": vision.get("warning", ""),
-        **stats,
     }
 
 
@@ -253,9 +261,14 @@ async def ingest_pdf_academic(
     parsed = extract_text_from_pdf_bytes(raw)
 
     if not parsed["text"]:
+        message = (
+            f"No readable text could be extracted from {file.filename or 'document.pdf'}. "
+            "It is probably a scanned or image-based file — try a text-based PDF."
+        )
         return {
             "ok": False,
-            "error": "No text could be extracted.",
+            "error": message,
+            "warning": message,
             "filename": file.filename,
             "method": parsed["method"],
             "chars": parsed["chars"],

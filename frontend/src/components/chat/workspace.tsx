@@ -60,7 +60,7 @@ const STAGE_LABELS: Record<string, string> = {
   composing: "Polishing response…",
 };
 
-type Attachment = { file: File; kind: "image" | "pdf"; text?: string; objectUrl?: string };
+type Attachment = { file: File; kind: "image" | "pdf"; text?: string; objectUrl?: string; unreadable?: boolean };
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -298,20 +298,36 @@ export function Workspace() {
       .slice(0, 5);
     for (const file of valid) {
       const kind: "image" | "pdf" = file.type.startsWith("image/") ? "image" : "pdf";
-      const att: Attachment = { file, kind };
-      if (kind === "image") att.objectUrl = URL.createObjectURL(file);
+      // Every attachment gets an object URL so the preview modal can
+      // actually show it — previously PDFs had none, so clicking a PDF
+      // chip opened a preview with nothing in it.
+      const att: Attachment = { file, kind, objectUrl: URL.createObjectURL(file) };
       if (kind === "pdf") {
         setUploading(true);
         setUploadStatus(`Reading ${file.name}…`);
         try {
           const { text } = await extractPdfText(file);
-          att.text = text;
-          setUploadStatus(`${file.name} ready — ${text.length.toLocaleString()} characters read`);
+          if (text.trim()) {
+            att.text = text;
+            setUploadStatus(`${file.name} ready — ${text.length.toLocaleString()} characters read`);
+          } else {
+            // Scanned / image-only PDF: pdfjs finds no embedded text.
+            // Keep the file (preview still works) but say so honestly
+            // instead of a silent "No text extracted yet." later.
+            att.unreadable = true;
+            setUploadStatus(`No readable text in ${file.name} — it looks like a scanned or image file. You can still preview it.`);
+          }
         } catch {
-          setUploadStatus(`Couldn't read ${file.name} in-browser`);
+          att.unreadable = true;
+          setUploadStatus(`Couldn't read ${file.name} in this browser`);
         }
         setTimeout(() => setUploadStatus(null), 2600);
         setUploading(false);
+      } else {
+        // Images: no in-browser OCR on this deployment, and the backend
+        // has no Tesseract binary on the free tier — mark it so the chip
+        // and preview say so instead of pretending the text was read.
+        att.unreadable = true;
       }
       setAttachments((prev) => [...prev, att]);
     }
@@ -430,26 +446,26 @@ export function Workspace() {
       return;
     }
 
-    /* attachments: try backend ingest (persistence) — browser text already extracted */
+    /* attachments: backend ingest is persistence only (later questions
+     * can retrieve the document). Fire-and-forget: a slow or dead ingest
+     * must never delay the chat — the browser-extracted text below is
+     * what the current answer actually uses. */
     const attached = [...attachments];
     if (attached.length > 0 && backendReachable()) {
-      setUploading(true);
-      const base = await getLiveApiBase();
-      for (const att of attached) {
-        try {
+      void getLiveApiBase().then((base) => {
+        for (const att of attached) {
           const form = new FormData();
           form.append("user_id", userId);
           form.append("file", att.file);
           form.append("source_type", "pdf");
-          await fetch(`${base}${att.kind === "image" ? "/api/v1/ingest/image" : "/api/v1/ingest/pdf"}`, {
+          void fetch(`${base}${att.kind === "image" ? "/api/v1/ingest/image" : "/api/v1/ingest/pdf"}`, {
             method: "POST",
             body: form,
+          }).catch(() => {
+            /* persistence only — non-fatal */
           });
-        } catch {
-          /* non-fatal */
         }
-      }
-      setUploading(false);
+      });
     }
     setAttachments([]);
 
@@ -457,7 +473,7 @@ export function Workspace() {
       role: "user",
       text,
       timestamp: Date.now(),
-      attachments: attached.map((a) => ({ type: a.kind, name: a.file.name })),
+      attachments: attached.map((a) => ({ type: a.kind, name: a.file.name, url: a.objectUrl, text: a.text })),
     };
     const assistantMessage: Message = { role: "assistant", text: "", timestamp: Date.now() + 1, streaming: true };
     setMessages((prev) => [...prev, userMessage, assistantMessage]);
@@ -482,6 +498,15 @@ export function Workspace() {
         .filter((a) => a.text)
         .map((a) => `Document: ${a.file.name}\n${a.text!.slice(0, 9000)}`)
         .join("\n\n"),
+      // Unreadable attachments: tell the model plainly so it says so
+      // instead of guessing what's inside the file.
+      attached
+        .filter((a) => a.unreadable && !a.text)
+        .map(
+          (a) =>
+            `The user attached ${a.file.name} (${a.kind}), but no readable text could be extracted from it — it is probably a scanned or image-based file. Say so plainly if asked about it and do not guess its contents.`
+        )
+        .join("\n"),
       linkContext,
     ]
       .filter(Boolean)
@@ -1335,7 +1360,7 @@ export function Workspace() {
                     onEdit={editMessage}
                     onShare={shareMessage}
                     onOpenArtifact={openArtifact}
-                    onPreviewAttachment={(att) => setPreviewTarget({ kind: att.type, name: att.name })}
+                    onPreviewAttachment={(att) => setPreviewTarget({ kind: att.type, name: att.name, url: att.url, text: att.text })}
                     onSpeak={speakMessage}
                     onSaveTasks={saveMessageTasks}
                   />

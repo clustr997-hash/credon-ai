@@ -79,7 +79,7 @@ export function Composer({
   models: ModelInfo[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
-  attachments: { file: File; kind: "image" | "pdf"; text?: string }[];
+  attachments: { file: File; kind: "image" | "pdf"; text?: string; unreadable?: boolean }[];
   onAttachFiles: (files: FileList | null) => void;
   onRemoveAttachment: (index: number) => void;
   onPreviewAttachment: (index: number) => void;
@@ -173,7 +173,13 @@ export function Composer({
               >
                 {att.kind === "image" ? <IconImage size={13} /> : <IconFile size={13} />}
                 <span className="truncate">{att.file.name}</span>
-                {att.text && <span style={{ color: "var(--ok)", fontSize: 10 }}>read</span>}
+                {att.text ? (
+                  <span style={{ color: "var(--ok)", fontSize: 10 }}>read</span>
+                ) : att.unreadable ? (
+                  <span style={{ color: "var(--warn)", fontSize: 10 }} title="No readable text could be extracted from this file">
+                    no text
+                  </span>
+                ) : null}
                 <span
                   role="button"
                   tabIndex={0}

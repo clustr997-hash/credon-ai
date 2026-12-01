@@ -63,7 +63,7 @@ export type Message = {
   streaming?: boolean;
   thinkingStreaming?: boolean;
   replyTo?: string;
-  attachments?: { type: "image" | "pdf"; name: string; url?: string }[];
+  attachments?: { type: "image" | "pdf"; name: string; url?: string; text?: string }[];
   agent?: AgentState;
   metadata?: Record<string, unknown>;
   error?: boolean;

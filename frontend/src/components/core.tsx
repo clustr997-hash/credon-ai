@@ -119,7 +119,7 @@ export type Message = {
   streaming?: boolean;
   thinkingStreaming?: boolean;
   replyTo?: string; // WhatsApp-style reply context
-  attachments?: { type: "image" | "pdf"; url?: string; name: string }[];
+  attachments?: { type: "image" | "pdf"; url?: string; name: string; text?: string }[];
   evaluator?: {
     input_sources?: number;
     selected_sources?: number;

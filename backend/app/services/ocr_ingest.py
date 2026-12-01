@@ -91,9 +91,9 @@ def ocr_image_bytes(image_bytes: bytes) -> str:
         except Exception as e:
             print(f"[OCR] Tesseract failed on image: {e}")
 
-    # Fallback: store dimensions so the upload isn't rejected
-    w, h = image.size
-    return f"[Image uploaded: {w}x{h}px — stored for reference. Text extraction requires Tesseract OCR setup.]"
+    # Fallback: no OCR available — return empty so callers report honestly
+    # instead of storing a placeholder sentence as if it were file content.
+    return ""
 
 
 def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> dict[str, Any]:
