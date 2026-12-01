@@ -1150,33 +1150,54 @@ def _extract_document_questions(doc: str) -> list[dict[str, str]]:
 
 def _answer_document_task(doc: str, query: str, target_language: str) -> tuple[str, list[dict[str, Any]]]:
     """Answer the questions inside the attached document. The document
-    supplies the QUESTIONS; one web retrieval on the document's own topic
-    supplies the answers (the model path does the full job when a model
-    key exists — this is the honest no-model version). Returns
-    (markdown answer, web sources used)."""
+    supplies the QUESTIONS; web retrieval supplies the answers (the model
+    path does the full job when a model key exists — this is the honest
+    no-model version). Returns (markdown answer, web sources used).
+
+    Retrieval is two-phase: one shared pool from the FIRST question asked
+    naturally (a same-subject paper is covered by one pool), then a
+    per-question retrieval for anything the pool could not answer.
+    The raw document head is NEVER the search query — "Q1(a)... (6 marks)
+    Summer 2022" returns nothing useful from a search engine, and a bare
+    keyword dump ("DBMS") fails the same way. Natural questions retrieve.
+    """
     from app.services.credon_brain import _answer_from_sources_improved
 
     questions = _extract_document_questions(doc)
     if not questions:
         return "", []
-    # One retrieval on the document's own topic — never on the instruction
-    # word ("Answers" would fetch answers.com).
-    topic = re.sub(r"\s+", " ", doc[:400]).strip()
-    web_results = _tag_sources(retrieve_sources(topic, max_results=8), "web")
+    first = questions[0]
+    pool = _tag_sources(
+        retrieve_sources(f"{first['label']} {first['text']}", max_results=8), "web"
+    )
+    all_web: list[dict[str, Any]] = list(pool)
     answered: list[str] = []
     unanswered: list[str] = []
     for q in questions[:8]:
         qtext = f"{q['label']} {q['text']}"
         try:
-            ans = _answer_from_sources_improved(qtext, web_results, target_language, context_text=doc[:1500])
+            ans = _answer_from_sources_improved(qtext, pool, target_language, context_text=doc[:1500])
         except Exception:
             ans = ""
+        if not ans or _is_honest_fallback(ans):
+            # This question needs its own sources — retrieve on the
+            # question itself, asked naturally, and retry once.
+            try:
+                own = _tag_sources(retrieve_sources(qtext, max_results=6), "web")
+            except Exception:
+                own = []
+            if own:
+                all_web.extend(own)
+                try:
+                    ans = _answer_from_sources_improved(qtext, own, target_language, context_text=doc[:1500])
+                except Exception:
+                    ans = ""
         if not ans or _is_honest_fallback(ans):
             unanswered.append(f"{q['label']} — {q['text'][:100]}")
             continue
         answered.append(f"**{q['label']} — {q['text']}{q['marks']}**\n{ans}")
     if not answered and not unanswered:
-        return "", web_results
+        return "", all_web
     lines = ["Here are the answers to the questions in your document:\n"]
     lines.extend(answered)
     if unanswered:
@@ -1184,7 +1205,7 @@ def _answer_document_task(doc: str, query: str, target_language: str) -> tuple[s
             "\nI couldn't verify an answer for these from the sources I found — ask me about one on its own and I'll dig deeper:\n"
             + "\n".join(f"- {u}" for u in unanswered)
         )
-    return "\n\n".join(lines), web_results
+    return "\n\n".join(lines), all_web
 
 
 def _latest_non_user_context(transcript: list[dict[str, Any]], current_query: str) -> str:
