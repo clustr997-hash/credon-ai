@@ -36,10 +36,12 @@ from app.services.pipeline import generate_pipeline_stream
 from app.services.models import list_available_models
 from app.services.retrieval_v2 import retrieve_sources, search_images
 from app.services.credon_brain import (
+    answer_self_question,
     credon_answer,
     credon_think,
     learn_from_conversation,
     register_feedback,
+    _source_display_title,
 )
 from app.services.knowledge_store import retrieve_knowledge_context
 from app.services.answer_validator import (
@@ -684,15 +686,18 @@ def _source_type_for(item: dict[str, Any]) -> Literal["knowledge", "web"]:
 
 
 def _source_payload(sources: list[dict[str, Any]]) -> list[dict[str, str]]:
+    # Titles are normalised through _source_display_title: a source with
+    # a missing/bare ("Source") title renders its domain instead, never
+    # the literal word "Source" in the Sources panel.
     return [
-        {"title": str(item.get("title", "")), "url": str(item.get("url", "")), "source_type": _source_type_for(item)}
+        {"title": _source_display_title(item), "url": str(item.get("url", "")), "source_type": _source_type_for(item)}
         for item in sources
     ]
 
 
 def _source_models(sources: list[dict[str, Any]]) -> list[Source]:
     return [
-        Source(title=str(item.get("title", "")), url=str(item.get("url", "")), source_type=_source_type_for(item))
+        Source(title=_source_display_title(item), url=str(item.get("url", "")), source_type=_source_type_for(item))
         for item in sources
     ]
 
@@ -1298,6 +1303,24 @@ def chat(payload: ChatRequest) -> ChatResponse:
             metadata={"routing": {"selected_route": "personal_fallback", "reason": "profile_query", "score": 1.0}},
         )
 
+    # Self-referential questions ("What do you do", "Who are you") are
+    # answered deterministically and never trigger web search — search
+    # engines return a song/person/company of that name, never Credon.
+    self_answer = answer_self_question(cleaned_query)
+    if self_answer:
+        save_message(payload.user_id, payload.session_id, "assistant", self_answer)
+        elapsed = int((perf_counter() - start) * 1000)
+        return ChatResponse(
+            answer=self_answer,
+            language=target_language,
+            confidence="high",
+            sources=[],
+            images=[],
+            suggestions=["Do exam prep from my notes", "What can you do in Agent mode?", "Export this chat as PDF"],
+            latency_ms=elapsed,
+            metadata={"routing": {"selected_route": "self_question", "reason": "self_referential_query", "score": 1.0}},
+        )
+
     news = news_answer(cleaned_query, target_language, max_items=_safe_int(intent_meta.get("news_top_n", 6), 6) or 6)
     if news:
         news_reply, news_sources, news_meta = news
@@ -1740,6 +1763,20 @@ def chat_stream(payload: ChatRequest):
             yield f"data: {_json.dumps({'type': 'done', 'confidence': 'high', 'sources': [], 'images': [], 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'personal_fallback_stream', 'reason': 'profile_query', 'score': 1.0}}})}\n\n"
 
         return StreamingResponse(_personal_events(), media_type="text/event-stream")
+
+    # Self-referential questions ("What do you do", "Who are you") are
+    # answered deterministically and never trigger web search — search
+    # engines return a song/person/company of that name, never Credon.
+    self_answer = answer_self_question(cleaned_query)
+    if self_answer:
+        save_message(payload.user_id, payload.session_id, "assistant", self_answer)
+        elapsed = int((perf_counter() - start) * 1000)
+
+        def _self_events():
+            yield f"data: {_json.dumps({'type': 'token', 'content': self_answer})}\n\n"
+            yield f"data: {_json.dumps({'type': 'done', 'confidence': 'high', 'sources': [], 'images': [], 'suggestions': ['Do exam prep from my notes', 'What can you do in Agent mode?', 'Export this chat as PDF'], 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'self_question_stream', 'reason': 'self_referential_query', 'score': 1.0}}})}\n\n"
+
+        return StreamingResponse(_self_events(), media_type="text/event-stream")
 
     news = news_answer(cleaned_query, target_language, max_items=_safe_int(intent_meta.get("news_top_n", 6), 6) or 6)
     if news:

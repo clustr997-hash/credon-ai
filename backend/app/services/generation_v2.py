@@ -293,6 +293,14 @@ def _fallback_answer(
     exist, otherwise says honestly that the answer could not be verified.
     """
     query = _strip_style_instructions(query)
+    # Self-referential questions never go to web search: the model is
+    # dead, so fallback synthesis would answer "What do you do" with a
+    # Jess Glynne song. Answer deterministically instead.
+    from .credon_brain import answer_self_question
+
+    self_answer = answer_self_question(query)
+    if self_answer:
+        return self_answer
     from .credon_brain import _answer_from_sources_improved
 
     # PRIORITY 1: synthesise from the sources we actually have.

@@ -601,6 +601,82 @@ def _try_math(query: str) -> str | None:
     return None
 
 
+# ── Self-referential questions ───────────────────────────────────
+# "What do you do" must NEVER go to web search: search engines return
+# a Jess Glynne song of that name, a person, or a company — never what
+# Credon itself does. This is a deterministic pattern match on the
+# normalised question (the WHOLE question, not a substring), so it
+# fires in the Brain path, in both model fallbacks, and in the chat
+# route before any web search runs. It must NOT fire for genuinely
+# different questions that merely contain those words, e.g.
+# "What do you do when love is not enough?" — the full-question match
+# rejects that, while still allowing a trailing "for me" / "please".
+
+SELF_QUESTION_ANSWER = (
+    "I'm Credon — Swapnil's own AI.\n\n"
+    "Here's what I can do:\n"
+    "- Chat and answer questions, checking the web for sources when it helps.\n"
+    "- Take a job in Agent mode: give me a goal and I'll plan, research, and return finished files.\n"
+    "- Exam prep: turn your notes or previous-year questions into a cheat-sheet PDF and a 10-question quiz.\n"
+    "- Export any chat as a PDF.\n\n"
+    "If I can't verify something, I'll say so instead of guessing."
+)
+
+_SELF_QUESTION_PATTERNS = (
+    r"what do you do",
+    r"what do u do",
+    r"what can you do",
+    r"what can u do",
+    r"what can credon do",
+    r"what does credon do",
+    r"who are you",
+    r"what are you",
+    r"who is credon",
+    r"what is credon",
+    r"whats credon",
+    r"tell me about yourself",
+    r"tell me about credon",
+    r"about yourself",
+    r"about credon",
+    r"how do you work",
+    r"how do u work",
+    r"how does credon work",
+    r"introduce yourself",
+    r"what are your features",
+    r"what are your capabilities",
+)
+_SELF_QUESTION_RE = re.compile(
+    r"(?:%s)" % "|".join(_SELF_QUESTION_PATTERNS)
+)
+
+
+def _normalise_self_question(query: str) -> str:
+    """Lowercase, drop punctuation, collapse spaces, strip a leading
+    'please' / 'hey credon' and a trailing 'for me' / 'please' /
+    'exactly' — so 'What can you do for me?' still matches, while
+    'What do you do when love is not enough?' stays a different
+    question."""
+    q = query.strip().lower().replace("’", "'").replace("‘", "'")
+    q = re.sub(r"[^a-z0-9' ]+", " ", q)
+    q = q.replace("'s", "s").replace("'", "")
+    q = re.sub(r"\s+", " ", q).strip()
+    q = re.sub(r"^(please|hey credon|hi credon|hello credon)\s+", "", q)
+    q = re.sub(r"\s+(for me|please|exactly)$", "", q)
+    q = re.sub(r"\s+(for me|please|exactly)$", "", q)
+    return q
+
+
+def answer_self_question(query: str) -> str | None:
+    """The honest Credon capability description when the user asks about
+    Credon itself; None for every other question. Deterministic — no
+    model call, no web search."""
+    if not query or not query.strip():
+        return None
+    if _SELF_QUESTION_RE.fullmatch(_normalise_self_question(query)):
+        return SELF_QUESTION_ANSWER
+    return None
+
+
 # ── Main Brain Interface ─────────────────────────────────────────
 
 def credon_think(query: str, sources: list[dict[str, Any]] | None = None) -> str:
@@ -645,7 +721,7 @@ def credon_think(query: str, sources: list[dict[str, Any]] | None = None) -> str
             f"a clear, well-structured answer with proper formatting."
         )
     elif sources and len(sources) == 1:
-        title = sources[0].get("title", "Source")
+        title = _source_display_title(sources[0])
         return (
             f"The user asks: \"{query}\"\n\n"
             f"I have one source: \"{title}\". I'll extract the key information and "
@@ -680,6 +756,13 @@ def credon_answer(
     """Try to answer using Credon Brain's built-in intelligence.
     Returns None if no good answer found (should fallback to Ollama).
     Returns answer string if Brain can handle it."""
+    # 0. Self-referential questions ("What do you do", "Who are you")
+    # are answered here, deterministically, before any knowledge-base
+    # fuzzy match or web search can turn them into a song/person/company.
+    self_answer = answer_self_question(query)
+    if self_answer:
+        return self_answer
+
     q = query.strip().lower()
     q_norm = re.sub(r"\bai\b", "artificial intelligence", q)
 

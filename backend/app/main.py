@@ -144,18 +144,19 @@ def _scrub_secret(text: str, api_key: str) -> str:
     return cleaned
 
 
-def _provider_check_deepseek() -> dict[str, object]:
-    """DeepSeek readiness probe that tests REAL generation, not just the key.
+def _provider_check_generation(
+    name: str, key_env: str, default_base: str, api_model: str
+) -> dict[str, object]:
+    """Readiness probe that tests REAL generation, not just the key.
 
-    The old check only did GET /models, which stays green (200) even when
-    chat completions fail — e.g. an exhausted balance returns 402 only on
-    /chat/completions. So: first the /models probe (key validity), then a
-    tiny real completion with the fast deepseek-chat model. ok is True only
-    when the model actually generates non-empty text.
+    First the /models probe (key validity), then a tiny real completion
+    ("Reply with the single word OK.", max_tokens 5). ok is True only
+    when the model actually generates non-empty text — a /models 200
+    stays green even when completions fail (e.g. DeepSeek returns 402
+    insufficient balance only on /chat/completions). Keys are scrubbed
+    from every error string.
     """
-    models_probe = _provider_check_openai_compatible(
-        "deepseek", "DEEPSEEK_API_KEY", "https://api.deepseek.com"
-    )
+    models_probe = _provider_check_openai_compatible(name, key_env, default_base)
     if not models_probe.get("configured"):
         return models_probe
     if not models_probe.get("ok"):
@@ -168,8 +169,10 @@ def _provider_check_deepseek() -> dict[str, object]:
             + str(models_probe.get("error") or "provider_unreachable_or_auth_failed"),
         }
 
-    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    api_key = os.getenv(key_env, "").strip()
+    base_url = os.getenv(
+        f"{key_env.rsplit('_API_KEY', 1)[0]}_BASE_URL", default_base
+    ).rstrip("/")
     try:
         resp = requests.post(
             f"{base_url}/chat/completions",
@@ -178,7 +181,7 @@ def _provider_check_deepseek() -> dict[str, object]:
                 "Content-Type": "application/json",
             },
             json={
-                "model": "deepseek-chat",
+                "model": api_model,
                 "messages": [
                     {"role": "user", "content": "Reply with the single word OK."}
                 ],
@@ -260,8 +263,32 @@ def _provider_check_deepseek() -> dict[str, object]:
     }
 
 
+def _provider_check_deepseek() -> dict[str, object]:
+    """DeepSeek readiness probe that tests REAL generation, not just the key.
+
+    The old check only did GET /models, which stays green (200) even when
+    chat completions fail — e.g. an exhausted balance returns 402 only on
+    /chat/completions. So: first the /models probe (key validity), then a
+    tiny real completion with the fast deepseek-chat model. ok is True only
+    when the model actually generates non-empty text.
+    """
+    return _provider_check_generation(
+        "deepseek", "DEEPSEEK_API_KEY", "https://api.deepseek.com", "deepseek-chat"
+    )
+
+
 def _provider_check_groq() -> dict[str, object]:
-    return _provider_check_openai_compatible("groq", "GROQ_API_KEY", "https://api.groq.com/openai/v1")
+    # Same real-generation probe as DeepSeek, with the Groq free-tier
+    # default model — so /health/providers reports honestly whether the
+    # first fallback lane is alive.
+    from app.services.models import _cloud_api_model, _groq_default_model
+
+    return _provider_check_generation(
+        "groq",
+        "GROQ_API_KEY",
+        "https://api.groq.com/openai/v1",
+        _cloud_api_model(_groq_default_model()),
+    )
 
 
 def _provider_check_openrouter() -> dict[str, object]:
@@ -269,7 +296,17 @@ def _provider_check_openrouter() -> dict[str, object]:
 
 
 def _provider_check_gemini() -> dict[str, object]:
-    return _provider_check_openai_compatible("gemini", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai")
+    # Same real-generation probe as DeepSeek, with the Gemini free-tier
+    # default model — so /health/providers reports honestly whether the
+    # second fallback lane is alive.
+    from app.services.models import _cloud_api_model, _gemini_default_model
+
+    return _provider_check_generation(
+        "gemini",
+        "GEMINI_API_KEY",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        _cloud_api_model(_gemini_default_model()),
+    )
 
 
 def _provider_check_cerebras() -> dict[str, object]:

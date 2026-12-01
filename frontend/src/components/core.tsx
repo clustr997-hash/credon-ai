@@ -49,6 +49,15 @@ export function getDomain(url: string): string {
   try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; }
 }
 
+// Titles that carry no information — render the source's domain instead.
+const GENERIC_SOURCE_TITLES = new Set(["source", "untitled", "web source", "sources"]);
+
+export function displaySourceTitle(source: Source): string {
+  const rawTitle = (source.title || "").trim();
+  if (!rawTitle || GENERIC_SOURCE_TITLES.has(rawTitle.toLowerCase())) return getDomain(source.url);
+  return rawTitle;
+}
+
 export function faviconUrl(url: string): string {
   const domain = getDomain(url);
   return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`;
@@ -908,7 +917,7 @@ export function SourcesPanel({ sources }: { sources: Source[] }) {
               <div className="flex items-start gap-3">
                 <Image src={faviconUrl(source.url)} alt="" width={22} height={22} unoptimized className="mt-0.5 h-5.5 w-5.5 rounded" />
                 <div className="min-w-0 flex-1">
-                  <p className="line-clamp-2 text-sm font-medium text-stone-900 dark:text-zinc-100 group-hover:text-cyan-100">{source.title || getDomain(source.url)}</p>
+                  <p className="line-clamp-2 text-sm font-medium text-stone-900 dark:text-zinc-100 group-hover:text-cyan-100">{displaySourceTitle(source)}</p>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-stone-500 dark:text-zinc-500">
                     <span>{getDomain(source.url)}</span>
                     <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-emerald-300">{sourceConfidenceLabel(source)}</span>

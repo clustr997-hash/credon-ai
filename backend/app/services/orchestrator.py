@@ -1,13 +1,15 @@
 """Credon — Single-model Orchestration Engine.
 
 This is the core intelligence behind Credon AI's "Adaptive Routing Engine".
-Instead of using a single model, Credon queries multiple AI models in parallel,
-evaluates each response, and selects/merges the best answer.
+Credon tries its cloud providers in priority order — DeepSeek first, then
+Groq, then Gemini — and takes the first usable answer, so a healthy
+primary never burns the free-tier fallbacks' quota.
 
 Flow:
-1. Send query to all available cloud models in parallel
-2. Score each response for quality, relevance, and structure
-3. Select the best response (or merge best parts)
+1. Try each cloud candidate in order, one at a time, within a ~30s budget
+2. Accept the first answer that is non-empty and passes post-evaluation
+3. If no candidate yields a usable answer, fall back to single-model
+   generation (which itself handles Ollama/Brain/web fallback)
 4. Post-evaluate for coherence and factual consistency
 5. Return the final answer
 
@@ -16,7 +18,6 @@ The user never sees which provider is behind it — they just see "Credon".
 
 from __future__ import annotations
 
-import concurrent.futures
 import re
 import time
 from enum import Enum
@@ -168,10 +169,15 @@ def orchestrate_sync(
     sources: list[dict[str, Any]] | None = None,
     model_hint: str | None = None,
 ) -> str:
-    """Multi-model orchestration: query models in parallel, pick best.
+    """Sequential provider fallback: try candidates in priority order.
 
-    If only one model available, falls back to single-model generation.
-    Always returns a non-empty answer.
+    Candidates come from cloud_retry_candidates (DeepSeek first, then
+    Groq, then Gemini). The first candidate that returns a non-empty
+    answer (>20 chars) passing _post_evaluate wins — later providers are
+    never called, so a healthy primary costs nothing on the fallbacks.
+    Each attempt gets whatever is left of the ~30s overall budget.
+    If no candidate yields a usable answer, falls back to single-model
+    generation. Always returns a non-empty answer.
     """
     intent = _classify_intent(query)
     if intent == IntentType.GENERAL_CHAT:
@@ -186,60 +192,41 @@ def orchestrate_sync(
 
     # Limit to 3 models for speed
     models_to_try = candidates[:3]
-    results: dict[str, str] = {}
-
+    total_budget = 30  # seconds, shared across all attempts
     t0 = time.time()
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            futures = {
-                pool.submit(generate_cloud_sync, messages, m): m
-                for m in models_to_try
-            }
-            done, _ = concurrent.futures.wait(futures.keys(), timeout=30)
-            for future in done:
-                model_id = futures[future]
-                try:
-                    text = future.result(timeout=1)
-                    if text and len(text.strip()) > 20:
-                        results[model_id] = text
-                except Exception:
-                    continue
-    except Exception as exc:
-        print(f"[Credon] Parallel query error: {exc}")
+    tried = 0
+
+    for model_id in models_to_try:
+        remaining = total_budget - (time.time() - t0)
+        if remaining <= 0:
+            print(f"[Credon] Sequential fallback budget exhausted after {tried} candidate(s)")
+            break
+        tried += 1
+        try:
+            text = generate_cloud_sync(messages, model_id, timeout=max(1, int(remaining)))
+        except Exception as exc:
+            print(f"[Credon] Sequential fallback: {model_id} raised {exc}")
+            continue
+        if not text or len(text.strip()) <= 20:
+            print(f"[Credon] Sequential fallback: {model_id} returned no usable text")
+            continue
+        text, is_ok = _post_evaluate(query, text, sources)
+        if not is_ok:
+            print(f"[Credon] Sequential fallback: {model_id} failed post-evaluation")
+            continue
+        elapsed = round(time.time() - t0, 2)
+        print(
+            f"[Credon] Selected {model_id} "
+            f"(sequential, tried {tried} of {len(models_to_try)}) in {elapsed}s"
+        )
+        return text
 
     elapsed = round(time.time() - t0, 2)
-
-    if not results:
-        print(f"[Credon] No parallel results in {elapsed}s, falling back to sequential")
-        return _single_model_sync(messages, model=model_hint)
-
-    # Score all results
-    scored: list[tuple[float, str, str]] = []
-    for model_id, text in results.items():
-        score = _score_response(query, text, sources)
-        scored.append((score, model_id, text))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    best_score, best_model, best_text = scored[0]
-
-    # Post-evaluate best answer
-    best_text, is_ok = _post_evaluate(query, best_text, sources)
-
-    if not is_ok and len(scored) > 1:
-        # Try second best
-        _, second_model, second_text = scored[1]
-        second_text, second_ok = _post_evaluate(query, second_text, sources)
-        if second_ok:
-            best_text = second_text
-            best_model = second_model
-            best_score = scored[1][0]
-
     print(
-        f"[Credon] Selected {best_model} "
-        f"(score={best_score:.2f}) from {len(results)} models in {elapsed}s"
+        f"[Credon] No sequential candidate usable after {tried} tried in {elapsed}s, "
+        "falling back to single-model generation"
     )
-
-    return best_text
+    return _single_model_sync(messages, model=model_hint)
 
 
 def orchestrate_stream(

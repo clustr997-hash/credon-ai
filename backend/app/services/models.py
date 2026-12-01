@@ -172,10 +172,18 @@ def _deepseek_default_model() -> str:
 # for them: faster, and it answers instead of timing out.
 AGENT_MODEL = "deepseek-chat"
 AGENT_TIMEOUT_SEC = 90
+# Worst case across the whole agent fallback chain (DeepSeek → Groq →
+# Gemini). Per-attempt timeouts above are capped by this deadline.
+AGENT_TOTAL_TIMEOUT_SEC = 240
 
 
 def _groq_default_model() -> str:
-    model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    # Groq free tier (no card, console.groq.com): the Llama chat models
+    # left the free tier in Aug 2026, so the old default
+    # llama-3.3-70b-versatile fails on a free key. openai/gpt-oss-20b is
+    # the free-tier workhorse (30 RPM, 1,000 req/day). GROQ_MODEL still
+    # overrides this for paid keys.
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
     return model if model.startswith("groq:") else f"groq:{model}"
 
 
@@ -338,6 +346,7 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     answer for a factual question.
     """
     from .credon_brain import (
+        answer_self_question,
         credon_answer,
         _answer_from_sources_improved,
         _source_display_title,
@@ -357,6 +366,13 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     # instructions: ...]' block in it would appear verbatim in
     # user-visible text. Style hints belong in the system message only.
     question = re.sub(r"\[Response style instructions:[^\]]*\]", "", question, flags=re.DOTALL).strip()
+
+    # Self-referential questions ("What do you do", "Who are you") are
+    # answered deterministically here — never web-searched, where they
+    # come back as a song/person/company.
+    self_answer = answer_self_question(question)
+    if self_answer:
+        return self_answer
 
     # Agent synthesis prompts are long work logs, not questions. Never match
     # them against the hardcoded Knowledge Base — a fuzzy match (e.g. the
@@ -401,9 +417,12 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         # {snippet}" — the old regex looked for "Title:" which never
         # matches, so every source was labelled the literal word "Source"
         # (that is the bare "Source" list in exported chat PDFs).
+        # NOTE: the title pattern uses [ \t]* (not \s*) so an empty
+        # title cannot swallow the newline and capture the "URL: ..."
+        # line as the title.
         parsed_sources: list[dict[str, str]] = []
         for src in source_lines[:4]:
-            title_match = re.search(r"^Source \d+:\s*(.+)", src, re.MULTILINE)
+            title_match = re.search(r"^Source \d+:[ \t]*(.+)$", src, re.MULTILINE)
             url_match = re.search(r"URL:\s*(.+)", src)
             content_match = re.search(r"Content:\s*(.+)", src, re.DOTALL)
             entry = {
@@ -582,7 +601,13 @@ def generate_sync(
 
 
 def generate_agent_sync(messages: list[dict[str, str]]) -> str:
-    """Agent synthesis call: fast deepseek-chat, 90s timeout.
+    """Agent synthesis call: fast model, 90s timeout per attempt.
+
+    Walks the same fallback chain as chat (DeepSeek → Groq → Gemini):
+    each provider gets up to AGENT_TIMEOUT_SEC, but the whole chain is
+    capped at AGENT_TOTAL_TIMEOUT_SEC so one agent step can never hang
+    for 3 × 90s. Auth/balance failures (401/402) fail fast in seconds,
+    so in practice the chain resolves in a few seconds either way.
 
     Calls the cloud model directly — deliberately NOT via generate_sync,
     whose Brain/web fallbacks would otherwise return non-model text that
@@ -594,29 +619,61 @@ def generate_agent_sync(messages: list[dict[str, str]]) -> str:
     here: the caller retries with a shorter prompt, which is the retry
     that helps.
     """
+    deadline = time.time() + AGENT_TOTAL_TIMEOUT_SEC
     for candidate in _cloud_retry_candidates(AGENT_MODEL):
-        text = _generate_cloud_sync(messages, candidate, timeout=AGENT_TIMEOUT_SEC)
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        timeout = min(AGENT_TIMEOUT_SEC, max(5, int(remaining)))
+        text = _generate_cloud_sync(messages, candidate, timeout=timeout)
         if text.strip():
             return text.strip()
     print("[Credon] agent model call returned no usable text")
     return ""
 
 
-def _cloud_retry_candidates(chosen: str) -> list[str]:
-    """One model, one lane: Credon on DeepSeek.
+# ── Free-tier fallback chain ─────────────────────────────────────
+# DeepSeek's balance is exhausted (402, key still valid) and the Groq
+# key on Render is dead (401), so when the primary provider fails Credon
+# must try a free-tier provider before falling through to Ollama /
+# Brain / web synthesis. Order: primary → Groq (openai/gpt-oss-20b) →
+# Gemini (gemini-2.5-flash, small daily allowance, so last). Only
+# providers with a configured key are tried, each at most once per
+# call — a 401/402 fails fast to the next provider, never retries the
+# same one.
+def _fallback_chain(primary: str) -> list[str]:
+    chain: list[str] = []
+    seen_providers: set[str] = set()
+    for candidate in (primary, _groq_default_model(), _gemini_default_model()):
+        provider = _cloud_provider_for_model(candidate)
+        if not provider or provider in seen_providers:
+            continue
+        api_key, _ = _provider_credentials(provider)
+        if not api_key:
+            continue
+        seen_providers.add(provider)
+        chain.append(candidate)
+    return chain
 
-    DeepSeek is the only cloud provider with a working key on this
-    deployment (Groq returns 401, OpenRouter/Gemini have no keys).
-    There is deliberately no multi-model failover — a second, broken
-    model is worse than an honest "I couldn't answer that" fallback.
+
+def _cloud_retry_candidates(chosen: str) -> list[str]:
+    """Priority-ordered cloud lanes: primary → Groq → Gemini.
+
+    The primary lane is the caller's explicit model when it names one
+    (deepseek-chat for the agent, a groq:/gem: lane, or the "credon"
+    brand which resolves to the DeepSeek default); anything else also
+    resolves to the DeepSeek default. Groq and Gemini are appended as
+    free-tier fallbacks whenever their keys are configured. Returns []
+    when no cloud provider has a key at all.
     """
-    if not _deepseek_api_key():
-        return []
-    # An explicit DeepSeek model (e.g. the agent's fast deepseek-chat) is
-    # honoured as-is — do not silently swap it back to the reasoning model.
     if chosen.startswith("deepseek"):
-        return [chosen]
-    return [_deepseek_default_model()]
+        primary = chosen
+    elif chosen.startswith(("groq:", "gem:", "or:")):
+        primary = chosen
+    else:
+        # "credon" brand, a local model id, or anything else: DeepSeek.
+        primary = _deepseek_default_model()
+    return _fallback_chain(primary)
 
 
 def cloud_retry_candidates(chosen: str) -> list[str]:
@@ -660,6 +717,7 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: in
             .strip()
         )
         if text:
+            print(f"[Credon] model served by {provider}:{_cloud_api_model(model)}")
             mesh.record_usage(provider, tokens)
             mesh.report_success(provider, (time.time() - started) * 1000)
         return text
@@ -667,10 +725,10 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: in
         status = exc.response.status_code if exc.response is not None else 0
         if status in (429, 500, 502, 503):
             mesh.report_cooldown(provider, status)
-        print(f"[Credon] Cloud model error ({provider}:{model}): {exc}")
+        print(f"[Credon] Cloud model error ({provider}:{_cloud_api_model(model)}): {exc}")
         return ""
     except Exception as exc:
-        print(f"[Credon] Cloud model error ({provider}:{model}): {exc}")
+        print(f"[Credon] Cloud model error ({provider}:{_cloud_api_model(model)}): {exc}")
         return ""
 
 
@@ -729,6 +787,7 @@ def _generate_cloud_stream(
                 if token:
                     if not emitted:
                         first_token_at = time.time()
+                        print(f"[Credon] model served by {provider}:{_cloud_api_model(model)}")
                         mesh.report_success(provider, (first_token_at - started) * 1000)
                         mesh.record_usage(provider, tokens)
                     emitted = True
@@ -738,7 +797,7 @@ def _generate_cloud_stream(
         if not emitted:
             mesh.report_cooldown(provider, 0)
     except Exception as exc:
-        print(f"[Credon] Cloud stream error ({provider}:{model}): {exc}")
+        print(f"[Credon] Cloud stream error ({provider}:{_cloud_api_model(model)}): {exc}")
 
 
 def _fallback_embedding(text: str, dim: int = 256) -> list[float]:

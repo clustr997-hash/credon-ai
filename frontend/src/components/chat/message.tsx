@@ -93,6 +93,9 @@ function ThinkingBlock({
 }
 
 /* ── sources ── */
+// Titles that carry no information — render the source's domain instead.
+const GENERIC_SOURCE_TITLES = new Set(["source", "untitled", "web source", "sources"]);
+
 function SourcesPanel({ sources }: { sources: Source[] }) {
   const [open, setOpen] = useState(false);
   if (!sources.length) return null;
@@ -103,13 +106,17 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
 
   function renderSource(source: Source, i: number, type: "knowledge" | "web") {
     const domain = type === "knowledge" ? "Uploaded knowledge" : domainOf(source.url);
+    // A source with a missing or generic title ("Source", "Untitled")
+    // renders its domain instead — never the literal word "Source".
+    const rawTitle = (source.title || "").trim();
+    const displayTitle = GENERIC_SOURCE_TITLES.has(rawTitle.toLowerCase()) ? domain : rawTitle || domain;
     return (
       <a
         key={`${source.url}-${i}`}
         href={source.url}
         target="_blank"
         rel="noopener noreferrer"
-        title={source.title || domain}
+        title={displayTitle}
         className="flex items-start gap-3 rounded-lg px-2.5 py-2 transition-colors hover:bg-white/[0.03]"
       >
         <span className="mt-0.5 text-[var(--text-dim)]">
@@ -122,7 +129,7 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[13px]" style={{ color: "var(--text)" }}>
-            {source.title || domain}
+            {displayTitle}
           </span>
           <span className="block truncate text-[11.5px]" style={{ color: "var(--text-faint)" }}>
             {domain}
