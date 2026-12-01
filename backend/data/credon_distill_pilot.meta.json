@@ -2,10 +2,10 @@
   "file": "credon_distill_pilot.meta.json",
   "system_prompt": "You are Credon AI, an intelligent assistant that explains clearly and accurately.",
   "categories": {
-    "concept": 180,
-    "study_plan": 108,
-    "cited_research": 90,
-    "hinglish": 72
+    "concept": 200,
+    "study_plan": 120,
+    "cited_research": 100,
+    "hinglish": 80
   },
   "lines": [
     {
@@ -1806,6 +1806,206 @@
     },
     {
       "line": 450,
+      "category": "hinglish"
+    },
+    {
+      "line": 451,
+      "category": "concept"
+    },
+    {
+      "line": 452,
+      "category": "concept"
+    },
+    {
+      "line": 453,
+      "category": "concept"
+    },
+    {
+      "line": 454,
+      "category": "concept"
+    },
+    {
+      "line": 455,
+      "category": "concept"
+    },
+    {
+      "line": 456,
+      "category": "concept"
+    },
+    {
+      "line": 457,
+      "category": "concept"
+    },
+    {
+      "line": 458,
+      "category": "concept"
+    },
+    {
+      "line": 459,
+      "category": "concept"
+    },
+    {
+      "line": 460,
+      "category": "concept"
+    },
+    {
+      "line": 461,
+      "category": "concept"
+    },
+    {
+      "line": 462,
+      "category": "concept"
+    },
+    {
+      "line": 463,
+      "category": "concept"
+    },
+    {
+      "line": 464,
+      "category": "concept"
+    },
+    {
+      "line": 465,
+      "category": "concept"
+    },
+    {
+      "line": 466,
+      "category": "concept"
+    },
+    {
+      "line": 467,
+      "category": "concept"
+    },
+    {
+      "line": 468,
+      "category": "concept"
+    },
+    {
+      "line": 469,
+      "category": "concept"
+    },
+    {
+      "line": 470,
+      "category": "concept"
+    },
+    {
+      "line": 471,
+      "category": "study_plan"
+    },
+    {
+      "line": 472,
+      "category": "study_plan"
+    },
+    {
+      "line": 473,
+      "category": "study_plan"
+    },
+    {
+      "line": 474,
+      "category": "study_plan"
+    },
+    {
+      "line": 475,
+      "category": "study_plan"
+    },
+    {
+      "line": 476,
+      "category": "study_plan"
+    },
+    {
+      "line": 477,
+      "category": "study_plan"
+    },
+    {
+      "line": 478,
+      "category": "study_plan"
+    },
+    {
+      "line": 479,
+      "category": "study_plan"
+    },
+    {
+      "line": 480,
+      "category": "study_plan"
+    },
+    {
+      "line": 481,
+      "category": "study_plan"
+    },
+    {
+      "line": 482,
+      "category": "study_plan"
+    },
+    {
+      "line": 483,
+      "category": "cited_research"
+    },
+    {
+      "line": 484,
+      "category": "cited_research"
+    },
+    {
+      "line": 485,
+      "category": "cited_research"
+    },
+    {
+      "line": 486,
+      "category": "cited_research"
+    },
+    {
+      "line": 487,
+      "category": "cited_research"
+    },
+    {
+      "line": 488,
+      "category": "cited_research"
+    },
+    {
+      "line": 489,
+      "category": "cited_research"
+    },
+    {
+      "line": 490,
+      "category": "cited_research"
+    },
+    {
+      "line": 491,
+      "category": "cited_research"
+    },
+    {
+      "line": 492,
+      "category": "cited_research"
+    },
+    {
+      "line": 493,
+      "category": "hinglish"
+    },
+    {
+      "line": 494,
+      "category": "hinglish"
+    },
+    {
+      "line": 495,
+      "category": "hinglish"
+    },
+    {
+      "line": 496,
+      "category": "hinglish"
+    },
+    {
+      "line": 497,
+      "category": "hinglish"
+    },
+    {
+      "line": 498,
+      "category": "hinglish"
+    },
+    {
+      "line": 499,
+      "category": "hinglish"
+    },
+    {
+      "line": 500,
       "category": "hinglish"
     }
   ]
