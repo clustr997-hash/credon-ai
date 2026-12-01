@@ -1036,6 +1036,7 @@ export function Workspace() {
   function regenerate() {
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
     if (!lastUser) return;
+    notify("Regenerating…");
     const lastAssistantIdx = messages.map((m) => m.role).lastIndexOf("assistant");
     setMessages((prev) => (lastAssistantIdx >= 0 ? prev.slice(0, lastAssistantIdx) : prev));
     void send(lastUser.text);
@@ -1071,41 +1072,39 @@ export function Workspace() {
   }
 
   async function shareMessage(message: Message) {
-    const shareData = { title: "Credon AI", text: message.text.slice(0, 4000) };
+    const text = (message.text || "").trim();
+    if (!text) return;
+    // Credon has no public chat-link backend, so share is the single answer's
+    // text via the device share sheet (native on mobile), clipboard fallback.
+    const shareData = { title: "Credon AI", text: text.slice(0, 4000) };
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
         await navigator.share(shareData);
         return;
-      } catch {
-        /* cancelled — fall through */
-      }
-    }
-    let link = "";
-    if (backendReachable()) {
-      try {
-        const base = await getLiveApiBase();
-        const res = await fetch(`${base}/api/v1/share`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            user_id: userId,
-            title: messages.find((m) => m.role === "user")?.text.slice(0, 80) || "Credon answer",
-            messages: [{ role: "user", text: messages.find((m) => m.role === "user")?.text ?? "" }, { role: "assistant", text: message.text }],
-          }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          link = `${window.location.origin}/share/${data.id}`;
-        }
-      } catch {
-        /* ignore */
+      } catch (err) {
+        // User dismissed the sheet — AbortError is not a failure, do nothing.
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        // Any other share error falls through to the clipboard fallback.
       }
     }
     try {
-      await navigator.clipboard.writeText(link || message.text);
-      notify(link ? "Share link copied" : "Answer copied to clipboard");
+      await navigator.clipboard.writeText(text);
+      notify("Copied to share");
     } catch {
-      notify("Couldn't access the clipboard");
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        notify("Copied to share");
+      } catch {
+        notify("Couldn't access the clipboard");
+      }
     }
   }
 

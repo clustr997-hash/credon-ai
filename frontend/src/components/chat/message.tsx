@@ -218,12 +218,30 @@ export function ChatMessage({
   }, [editing, message.text]);
 
   async function copyText() {
+    // Clipboard API first; textarea + execCommand fallback for older browsers
+    // and non-secure contexts where navigator.clipboard is unavailable.
+    let ok = false;
     try {
       await navigator.clipboard.writeText(message.text);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = message.text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        /* clipboard unavailable */
+      }
+    }
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
-      /* noop */
     }
   }
 
@@ -292,10 +310,10 @@ export function ChatMessage({
             {message.text}
           </div>
           {!streaming && onEdit && (
-            <div className="mt-1 flex justify-end opacity-0 transition-opacity group-hover:opacity-100">
+            <div className="msg-action-row mt-1 flex justify-end">
               <button
                 onClick={() => setEditing(true)}
-                className="flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] hover:bg-white/5"
+                className="msg-action-btn flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] hover:bg-white/5"
                 style={{ color: "var(--text-faint)" }}
               >
                 <IconPencil size={12} />
@@ -393,10 +411,15 @@ export function ChatMessage({
 
       {!message.streaming && (
         <div className="mt-2 flex items-center gap-1">
-          <div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+          <div className="msg-action-row flex items-center gap-0.5">
             <ActionBtn label={copied ? "Copied" : "Copy"} onClick={copyText}>
               {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
             </ActionBtn>
+            {onShare && (
+              <ActionBtn label="Share" onClick={() => onShare(message)}>
+                <IconShare size={15} />
+              </ActionBtn>
+            )}
             {onSpeak && (
               <ActionBtn label="Read aloud" onClick={() => onSpeak(message)}>
                 <IconVolume size={15} />
@@ -405,11 +428,6 @@ export function ChatMessage({
             {index > 0 && onRegenerate && (
               <ActionBtn label="Regenerate" onClick={onRegenerate}>
                 <IconRefresh size={15} />
-              </ActionBtn>
-            )}
-            {onShare && (
-              <ActionBtn label="Share" onClick={() => onShare(message)}>
-                <IconShare size={15} />
               </ActionBtn>
             )}
             {onFeedback && (
@@ -494,7 +512,7 @@ function ActionBtn({
       onClick={onClick}
       title={label}
       aria-label={label}
-      className="flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/5"
+      className="msg-action-btn flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/5 active:bg-white/[0.08]"
       style={{ color: active ? "var(--accent-text)" : "var(--text-faint)" }}
     >
       {children}
