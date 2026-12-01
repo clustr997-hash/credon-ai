@@ -14,12 +14,16 @@ import { useEffect, useId, useState } from "react";
  * and warm blush cheeks. The logo mark itself (logo.tsx, header brand,
  * favicon) is untouched; this is the character, not the brand tile.
  *
- * ONE LOOK: the cap. Swapnil asked for one hairstyle, not four variants,
- * so the cap is the single canonical look everywhere — header, panel,
- * message chip, landing. There is no look picker and no look switching
- * any more; any stored look from before migrates to the cap. The cap is
- * drawn as an overlay on the character: a dark dome with a sheen and a
- * crisp edge, a centre button, and a warm brim.
+ * TWO LOOKS: the cap and stylish hair. Swapnil asked for one hairstyle
+ * first, then corrected it: keep the cap AND add one more look with
+ * stylish hair — two looks total, switched from the Activity panel or
+ * by chat ("wear the cap" / "wear stylish hair"). The picker shows ONE
+ * avatar at a time (one large preview + two labeled buttons) — never a
+ * row of avatar thumbnails; the 4-avatar row must never come back. The
+ * hair is drawn as an overlay on the character, in the same SVG style
+ * as the cap: a dark swept fringe with a flicked tuft, a sheen and a
+ * crisp edge, sitting on top of the orange pot silhouette without
+ * covering the eyes.
  *
  * Pure layered SVG + CSS, no image files, no new dependencies, so it
  * loads instantly on a phone and stays crisp at every size (26px message
@@ -60,27 +64,36 @@ import { useEffect, useId, useState } from "react";
  *   <CredonAvatar size={26} ackKey={ackKey} />              — reaction chip on a user message
  */
 
-/** The one look. There used to be four (classic / shades / headphones /
- * cap); Swapnil asked for ONE hairstyle, so the cap is canonical and the
- * other three are gone — including the 4-look picker, which was the only
- * place in the app that ever rendered four avatars at once. */
-export type CredonLook = "cap";
+/** Two looks: the cap and stylish hair. There used to be four
+ * (classic / shades / headphones / cap); Swapnil asked for one
+ * hairstyle, then corrected it to TWO — keep the cap and add stylish
+ * hair. The other three are gone, and the picker never renders a row
+ * of avatar thumbnails. */
+export type CredonLook = "cap" | "hair";
 
 export const CREDON_LOOKS: { id: CredonLook; label: string; hint: string }[] = [
   { id: "cap", label: "Cap", hint: "Credon's cap" },
+  { id: "hair", label: "Stylish hair", hint: "Credon's stylish hair" },
 ];
 
 const LOOK_KEY = "credon-avatar-look";
-const LOOK_CHANGED_EVENT = "credon-look-changed";
+export const LOOK_CHANGED_EVENT = "credon-look-changed";
 
 export function isCredonLook(v: unknown): v is CredonLook {
-  return v === "cap";
+  return v === "cap" || v === "hair";
 }
 
-/** Always the cap. Any look saved before the single-look change migrates
- * here, so every CredonAvatar on screen — header, panel, message chip,
- * landing — wears the same cap. */
+/** The saved look, or "cap" when nothing (or an old, retired look) is
+ * stored — old saves migrate to the cap, so every CredonAvatar on
+ * screen — header, panel, message chip, landing — wears the same
+ * current look. */
 export function loadCredonLook(): CredonLook {
+  try {
+    const saved = localStorage.getItem(LOOK_KEY);
+    if (isCredonLook(saved)) return saved;
+  } catch {
+    /* ignore */
+  }
   return "cap";
 }
 
@@ -322,7 +335,7 @@ export function CredonAvatar({
               <circle cx="16" cy="16" r="2" fill="#FFFFFF" />
             </g>
 
-            {/* cap — the one look. Dome on the head, brim over the eyes,
+            {/* cap — the first look. Dome on the head, brim over the eyes,
                 centre seam for a stitched look. Refined for small sizes:
                 a sheen across the dome and a crisp edge stroke, so the
                 cap still reads as a cap at 44px instead of a dark blob,
@@ -341,6 +354,39 @@ export function CredonAvatar({
                 <rect x="5" y="13.5" width="38" height="4.2" rx="2.1" fill="#E08158" />
                 <path d="M7 14.2 H41" stroke="#F5A97F" strokeWidth="0.8" strokeLinecap="round" fill="none" opacity="0.7" />
                 <circle cx="24" cy="3.5" r="1.6" fill="#F5A97F" />
+              </g>
+            )}
+
+            {/* stylish hair — the second look. A swept fringe hugging the
+                top of the head, sweeping down to the right with a flicked
+                tip, plus one tuft flicking up off the dome. Same stroke
+                language as the cap (dark fill, hairline edge, sheen,
+                strand lines). The fringe's lowest point stays above the
+                eyes (tops ~16), so it never covers them, and the C smile
+                below is untouched. At 44px it reads as a dark swept
+                fringe, not a blob or a helmet. */}
+            {resolvedLook === "hair" && (
+              <g>
+                <path
+                  d="M8.8 15.8 C8.8 6.8 15 3.2 24 3.2 C32.5 3.2 38.6 6.4 39.2 14.6 C37.8 12.6 36.2 13.4 34.6 12.4 C33.4 14.6 31 12.6 28.6 13.8 C26.4 12.4 23.4 14.4 20.8 13 C18.4 14.8 15.4 12.6 13.2 13.8 C11.4 14.8 10 14.4 8.8 15.8 Z"
+                  fill="#2E211A"
+                  stroke="#17110D"
+                  strokeWidth="0.6"
+                  strokeOpacity="0.5"
+                />
+                {/* flicked tuft rising off the dome to the right */}
+                <path
+                  d="M28.5 7.8 C31.5 3.2 35.8 1 41 2.2 C39.2 3.8 37.4 5.6 36 8.2 C33.5 7.6 30.8 7.4 28.5 7.8 Z"
+                  fill="#2E211A"
+                  stroke="#17110D"
+                  strokeWidth="0.6"
+                  strokeLinejoin="round"
+                  strokeOpacity="0.5"
+                />
+                <ellipse cx="17.5" cy="6.8" rx="6.5" ry="2.4" fill="#FFFFFF" opacity="0.12" transform="rotate(-14 17.5 6.8)" />
+                {/* two strand lines following the sweep */}
+                <path d="M13 6.5 Q20 4.5 28 6" stroke="#FFFFFF" strokeWidth="0.8" strokeLinecap="round" fill="none" opacity="0.14" />
+                <path d="M15 10 Q22 8.5 30 10.5" stroke="#FFFFFF" strokeWidth="0.7" strokeLinecap="round" fill="none" opacity="0.1" />
               </g>
             )}
           </g>
@@ -366,8 +412,8 @@ export function CredonAvatar({
           sparkle, keyed to ackKey so every send re-pops it — even a rapid
           double-send. It floats above the character while the bounce
           plays, then fades on its own; the working scene (laptop) takes
-          over underneath without fighting it, and the cap stays on the
-          character throughout. Pure
+          over underneath without fighting it, and the current look stays
+          on the character throughout. Pure
           SVG + CSS — no emoji character, no thumbs-up. Suppressed when
           `reaction` is false (collapsed header) so it can never float
           over message text while the user is reading. */}

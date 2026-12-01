@@ -230,6 +230,38 @@ _CLAIM_RE = re.compile(
     r"(.{3,60}?)\s+(?:is|was)\s+([A-Z][\w\-']*(?:\s+(?:[A-Z][\w\-']*|of|the|and)){0,2})"
 )
 
+# The same claim written subject-first: "Paris is the capital of France".
+# Here the value is the subject (a capitalised name) and the thing is the
+# phrase after "the". Only counts when the thing has >= 2 content words,
+# so "Paris is the best" (thing "best", 1 word) never counts.
+_CLAIM_SUBJECT_RE = re.compile(
+    r"^\s*([A-Z][\w\-']+)\s+(?:is|was)\s+the\s+(.{3,60}?)(?:[.,;:]|$)"
+)
+
+
+def _claim(sent: str) -> tuple[str, str] | None:
+    """Extract one fact claim from a sentence, in either shape.
+
+    Returns (thing_key, value) or None. Value-first: "the capital of
+    France is Paris" -> ("capital france", "Paris"). Subject-first:
+    "Paris is the capital of France" -> ("capital france", "Paris").
+    Both wordings of the same claim give the same pair, so they group
+    together in the contradiction check and the synthesis drop logic.
+    """
+    m = _CLAIM_RE.search(sent)
+    if m:
+        tk = _thing_key(m.group(1))
+        v = m.group(2).strip().rstrip(".,;:")
+        if len(tk.split()) >= 2 and v and len(v) >= 2:
+            return tk, v
+    m2 = _CLAIM_SUBJECT_RE.search(sent)
+    if m2:
+        tk = _thing_key(m2.group(2))
+        v = m2.group(1).strip()
+        if len(tk.split()) >= 2 and v and len(v) >= 2:
+            return tk, v
+    return None
+
 
 def _thing_key(thing: str) -> str:
     """Normalise a claim's subject to its sorted content words, so "the
@@ -319,6 +351,12 @@ def _find_contradictions(answers: list[dict[str, str]]) -> list[dict[str, Any]]:
             if before and before.group(1).lower() in _QUANTITY_PREFIX_DENY:
                 continue
             noun = m.group(3)
+            # "N types of <noun> <continuation>": the noun is one word —
+            # the regex's second-word capture would glue the next word
+            # ("2 types of joins used commonly" -> "joins used") into a
+            # different key, so the same thing's numbers split apart.
+            if m.group(2):
+                noun = noun.split()[0]
             first_word = noun.split()[0].lower() if noun.split() else ""
             if first_word in _QUANTITY_NOUN_DENY:
                 continue
@@ -368,13 +406,10 @@ def _find_contradictions(answers: list[dict[str, str]]) -> list[dict[str, Any]]:
     by_claim: dict[str, list[dict[str, str]]] = {}
     for ans in answers:
         for sent in _sentences(ans["text"]):
-            m = _CLAIM_RE.search(sent)
-            if not m:
+            claim = _claim(sent)
+            if not claim:
                 continue
-            thing_key = _thing_key(m.group(1))
-            value = m.group(2).strip().rstrip(".,;:")
-            if len(thing_key.split()) < 2 or not value or len(value) < 2:
-                continue
+            thing_key, value = claim
             by_claim.setdefault(thing_key, []).append(
                 {"source": ans["source"], "value": value, "context": sent[:120]}
             )
@@ -432,10 +467,10 @@ def _synthesize(
         support: dict[str, int] = {u: 0 for u in uniq}
         for ans in answers:
             for sent in _sentences(ans["text"]):
-                m = _CLAIM_RE.search(sent)
-                if not m or _thing_key(m.group(1)) != thing_key:
+                claim = _claim(sent)
+                if not claim or claim[0] != thing_key:
                     continue
-                v = m.group(2).strip().rstrip(".,;:").lower()
+                v = claim[1].lower()
                 if v in support:
                     support[v] += 1
         top = max(support.values()) if support else 0
@@ -461,10 +496,9 @@ def _synthesize(
                 continue
             # A claim sentence whose value lost the corroboration contest
             # for its thing — the answers disagree on it.
-            m = _CLAIM_RE.search(sent)
-            if m:
-                tk = _thing_key(m.group(1))
-                v = m.group(2).strip().rstrip(".,;:").lower()
+            claim = _claim(sent)
+            if claim:
+                tk, v = claim[0], claim[1].lower()
                 if (tk, v) in skip_claim:
                     continue
             hits = sum(1 for k in keywords if k in sent.lower())

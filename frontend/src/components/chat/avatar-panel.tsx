@@ -1,6 +1,8 @@
 "use client";
 
-import { CredonAvatar } from "@/components/credon-avatar";
+import { useEffect, useState } from "react";
+import { CREDON_LOOKS, CredonAvatar, LOOK_CHANGED_EVENT, loadCredonLook, saveCredonLook } from "@/components/credon-avatar";
+import type { CredonLook } from "@/components/credon-avatar";
 import { ModalShell, SectionLabel } from "@/components/modals/shell";
 
 export type AvatarActivityItem = {
@@ -31,10 +33,15 @@ function formatStepTime(ts: number): string {
 /**
  * AvatarPanel — what opens when you tap Credon's avatar (Muse-style).
  *
- * - Who Credon is + live status line, with the avatar in its one look
- *   (the cap; working scene when Credon is busy). The status line shows
- *   the same live stage as the header — the workspace passes one
- *   `status` string, there is no second copy.
+ * - Who Credon is + live status line, with the avatar in its current
+ *   look (cap or stylish hair; working scene when Credon is busy). The
+ *   status line shows the same live stage as the header — the workspace
+ *   passes one `status` string, there is no second copy.
+ * - "Look": ONE large preview of the current look plus two labeled
+ *   switch buttons ("Cap" / "Stylish hair") — the switch saves and
+ *   every CredonAvatar on screen follows. NEVER a row of avatar
+ *   thumbnails: no grid of previews, no matter how small. The 4-avatar
+ *   row at the top of the chat must never come back.
  * - "Right now": a live timeline of the current run's real stages
  *   (planning → searching → checking sources → thinking → writing →
  *   polishing), each with the time it started; completed steps stay
@@ -73,6 +80,23 @@ export function AvatarPanel({
 }) {
   const activeStep = timeline.find((s) => s.state === "active");
 
+  /* Current look, kept in sync with the stored value — the panel's
+   * preview and the header/panel/message avatars all render from this
+   * one value, so a switch here (or from a chat look command) updates
+   * everywhere at once. */
+  const [look, setLook] = useState<CredonLook>("cap");
+  useEffect(() => {
+    const update = () => setLook(loadCredonLook());
+    update();
+    window.addEventListener(LOOK_CHANGED_EVENT, update);
+    window.addEventListener("storage", update);
+    return () => {
+      window.removeEventListener(LOOK_CHANGED_EVENT, update);
+      window.removeEventListener("storage", update);
+    };
+  }, []);
+  const lookLabel = CREDON_LOOKS.find((l) => l.id === look)?.label ?? "Cap";
+
   /* The sheet's backdrop lives in the shared ModalShell (bg-black/60 +
    * blur), which is too thin to hide the bright orange header avatar
    * behind it — it showed through as a blurred orange blob at the top
@@ -97,6 +121,43 @@ export function AvatarPanel({
           <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--text-faint)" }}>
             Give Credon a job — exam prep, research, or a small tool — and it hands back finished work.
           </p>
+        </div>
+      </div>
+
+      {/* Look — ONE large preview of the current look, plus two labeled
+          switch buttons. No thumbnails, no grid of previews: the picker
+          shows a single avatar at a time. Switching saves immediately
+          and every CredonAvatar on screen follows. */}
+      <div className="mt-5">
+        <SectionLabel>Look</SectionLabel>
+        <div className="flex items-center gap-4 rounded-xl border px-3.5 py-3" style={{ borderColor: "var(--border)" }}>
+          <CredonAvatar size={72} look={look} />
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px]" style={{ color: "var(--text)" }}>
+              {lookLabel}
+            </p>
+            <p className="mt-0.5 text-[12px]" style={{ color: "var(--text-faint)" }}>
+              Pick how Credon looks — it changes everywhere.
+            </p>
+            <div className="mt-2.5 flex gap-2">
+              {CREDON_LOOKS.map((l) => (
+                <button
+                  key={l.id}
+                  type="button"
+                  onClick={() => saveCredonLook(l.id)}
+                  aria-pressed={look === l.id}
+                  className="min-h-[44px] flex-1 rounded-lg border px-3 text-[13px] font-medium transition-colors"
+                  style={
+                    look === l.id
+                      ? { borderColor: "var(--accent)", color: "var(--accent-text)", background: "color-mix(in srgb, var(--accent) 12%, transparent)" }
+                      : { borderColor: "var(--border)", color: "var(--text-dim)" }
+                  }
+                >
+                  {l.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       </div>
 

@@ -44,7 +44,7 @@ import { AgentPanel, ScheduleDialog } from "./agent-panel";
 import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
-import { CredonAvatar, credonStatusText } from "@/components/credon-avatar";
+import { CredonAvatar, credonStatusText, saveCredonLook } from "@/components/credon-avatar";
 import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
 import { SkillsPanel, type SkillId, type SkillRunRequest, type SkillRunResult } from "./skills-panel";
 import { OfflineBanner } from "./request-error";
@@ -198,9 +198,10 @@ export function Workspace() {
   const [agentFiles, setAgentFiles] = useState<WorkspaceFile[]>([]);
 
   /* ── avatar ──
-   * One avatar, one look (the cap — see credon-avatar.tsx). The ack key
-   * bumps on every send and is threaded to the just-sent user message,
-   * where the reaction chip lives; the header avatar never gets it. */
+   * One avatar, two looks (cap + stylish hair — see credon-avatar.tsx).
+   * The ack key bumps on every send and is threaded to the just-sent
+   * user message, where the reaction chip lives; the header avatar
+   * never gets it. */
   const [avatarPanelOpen, setAvatarPanelOpen] = useState(false);
   const [avatarAckKey, setAvatarAckKey] = useState(0);
 
@@ -506,21 +507,33 @@ export function Workspace() {
     return `![${prompt.slice(0, 60)}](${url})\n\n*Generated with Credon image — prompt: “${prompt}”*`;
   }
 
-  /* ── avatar look: there is exactly one look now (the cap). A "wear
-   * sunglasses / headphones" message is answered, not obeyed — no model
-   * call, no look switching, same as before for look commands. */
+  /* ── avatar look: two looks now (cap + stylish hair). A look command
+   * switches the look with no model call, and the ack bump + reaction
+   * chip already fired above, so the switch still gets its reaction.
+   * Any other look word is answered, not obeyed. */
   function tryAvatarLookCommand(text: string): boolean {
     const lower = text.toLowerCase();
-    if (/\bwear\s+(?:the\s+|a\s+)?cap\b/.test(lower)) {
-      notify("Credon is already wearing the cap — that's the one look.");
+    if (/\bwear\s+(?:the\s+|a\s+)?cap\b/.test(lower) || /\bcap\s+look\b/.test(lower)) {
+      saveCredonLook("cap");
+      notify("Cap look — done.");
       return true;
     }
     if (
-      /\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(sunglasses|headphones)\b/.test(lower) ||
+      /\bwear\s+(?:the\s+|a\s+)?stylish\s+hair\b/.test(lower) ||
+      /\bstylish\s+hair\b/.test(lower) ||
+      /\bchange\s+(?:your\s+|the\s+)?hair\b/.test(lower) ||
+      /\bhair\s+look\b/.test(lower)
+    ) {
+      saveCredonLook("hair");
+      notify("Stylish hair — looking sharp.");
+      return true;
+    }
+    if (
+      /\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(sunglasses|headphones|glasses|hat)\b/.test(lower) ||
       /\b(?:normal|default|classic)\s+look\b/.test(lower) ||
       /\btake\s+(?:them|it|those)\s+off\b/.test(lower)
     ) {
-      notify("Credon has one look now — the cap.");
+      notify("Credon has two looks now — the cap and stylish hair. Which one?");
       return true;
     }
     return false;
@@ -1557,8 +1570,9 @@ export function Workspace() {
           so the copies were a paint artefact of this button, the only
           element that combined backdrop-filter blur with an infinitely
           animating child. The button now has a solid background and NO
-          backdrop-filter, and the look picker (the only 4-avatar render
-          in the app) is deleted, so there is no longer any path — DOM or
+          backdrop-filter, and the look picker (one large preview + two
+          labeled buttons, never a row of avatar thumbnails) cannot
+          produce four avatars, so there is no longer any path — DOM or
           paint — to four avatars.
           READING MODE: once the list is scrolled down past 72px the
           header collapses to a small low-opacity chip (avatar scaled
