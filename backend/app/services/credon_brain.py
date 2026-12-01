@@ -958,6 +958,12 @@ _GENERIC_QUERY_WORDS = {
     "topic", "concept", "about", "more", "many", "much", "does", "did",
     "can", "could", "would", "should", "use", "used", "using", "get",
     "got", "make", "made", "won", "win", "wins",
+    # Question/intent verbs: they are never the subject, and when one
+    # leads the shaped query the engine answers the verb instead ("Do you
+    # know chatgpt" -> "know chatgpt" -> dictionary pages for "know").
+    # Drop them so the subject leads.
+    "know", "mean", "think", "say", "call", "believe", "feel",
+    "remember", "understand", "want", "need", "wish",
     "kya", "hota", "hai", "hoti", "hain", "samjhao", "batao", "matlab",
     "liye", "aur", "kaise", "karo", "karna", "mujhe", "mera", "meri",
     "mere", "yeh", "ye", "woh", "ka", "ki", "ke", "ko", "se", "mein",

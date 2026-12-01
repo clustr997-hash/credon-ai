@@ -53,6 +53,8 @@ from app.services.push_store import save_user_push_token
 from app.services.push_notify import send_test_push
 from app.services.free_agents import manager_plan, news_answer, weather_answer
 from app.utils.language import detect_language
+from app.skills.registry import MATCH_THRESHOLD, match_skill
+from app.skills.csv_summary import looks_like_csv, render_csv_summary, summarize_csv
 from time import perf_counter, time
 
 router = APIRouter()
@@ -1016,6 +1018,44 @@ def _is_pdf_reference_query(query: str) -> bool:
     return any(re.search(pattern, q) for pattern in patterns)
 
 
+# ── skills-as-packages hook ───────────────────────────────────────
+# Progressive disclosure (agentskills.io shape): on each incoming message,
+# match_skill() checks the message against the SKILL.md packages. On a
+# confident match ONLY (>= MATCH_THRESHOLD, clear margin over the
+# runner-up) the response is annotated with metadata.suggested_skill so
+# the UI can offer that skill's entry point. It NEVER changes routing: a
+# plain question matches nothing and flows exactly as before. A registry
+# failure is swallowed — a broken SKILL.md must not break chat.
+
+def _skill_hint(query: str) -> dict[str, Any] | None:
+    """metadata.suggested_skill for a confident skill-intent match, else None."""
+    try:
+        match = match_skill(query)
+    except Exception:
+        logger.exception("skill match failed; continuing without a hint")
+        return None
+    if not match or match.confidence < MATCH_THRESHOLD:
+        return None
+    skill = match.skill
+    return {
+        "skill": skill.name,
+        "confidence": round(match.confidence, 2),
+        "route": skill.route,
+        "mode": skill.mode,
+        "matched_phrase": match.matched_phrase,
+    }
+
+
+def _csv_summary_reply(doc: str, target_language: str) -> str:
+    """Real CSV stats for an attached CSV file, or "" when the text is not
+    a parseable table (the caller then falls through to the normal
+    document path — never a fake summary)."""
+    summary = summarize_csv(doc)
+    if not summary.get("ok"):
+        return ""
+    return render_csv_summary(summary, language=target_language)
+
+
 # ── attached-document handling ──────────────────────────────────
 # The frontend has sent the attached file's extracted text as
 # document_context for months — and the backend never read it, so an
@@ -1375,6 +1415,9 @@ def get_models() -> dict[str, object]:
 def chat(payload: ChatRequest) -> ChatResponse:
     start = perf_counter()
     cleaned_query, reply_context, has_attachment_marker = _extract_reply_context(payload.query, payload.reply_to)
+    # Skills hook: computed once per message; annotates the response on a
+    # confident match only and never changes routing (see _skill_hint).
+    skill_hint = _skill_hint(cleaned_query)
     target_language = cast(
         Literal["en", "hinglish"],
         payload.language if payload.language != "auto" else detect_language(cleaned_query),
@@ -1450,7 +1493,10 @@ def chat(payload: ChatRequest) -> ChatResponse:
                     suggestions=cast(list[str], cached.get("suggestions", [])),
                     thinking=str(cached.get("thinking", "")),
                     latency_ms=elapsed,
-                    metadata={"routing": {"selected_route": "response_cache", "reason": "recent_similar_query", "score": 1.0}},
+                    metadata={
+                        "routing": {"selected_route": "response_cache", "reason": "recent_similar_query", "score": 1.0},
+                        **({"suggested_skill": skill_hint} if skill_hint else {}),
+                    },
                 )
 
     # Numbered follow-up detection: "1", "2", "yes" → resolve to suggestion
@@ -1523,6 +1569,46 @@ def chat(payload: ChatRequest) -> ChatResponse:
                     latency_ms=elapsed,
                     metadata={"routing": {"selected_route": "document_task", "reason": "answer_questions_in_attached_document", "score": 1.0}},
                 )
+
+    # ── attached CSV (csv-summarizer skill) ──
+    # An attached CSV + a summarise/analyse ask (or a bare instruction
+    # aimed at the file) is answered FROM the file itself — real column
+    # stats, no model, no web search. Placed after the document-task
+    # branch so a PYQ paper is never mistaken for a spreadsheet.
+    if doc and looks_like_csv(doc) and (
+        (skill_hint and skill_hint["skill"] == "csv-summarizer")
+        or _is_document_task(cleaned_query)
+        or _mentions_attached_file(cleaned_query)
+    ):
+        csv_reply = _csv_summary_reply(doc, target_language)
+        if csv_reply:
+            csv_hint: dict[str, Any] = (
+                skill_hint
+                if skill_hint and skill_hint["skill"] == "csv-summarizer"
+                else {
+                    "skill": "csv-summarizer",
+                    "confidence": 1.0,
+                    "route": "POST /api/v1/chat (query + document_context = CSV text)",
+                    "mode": "chat",
+                    "matched_phrase": "",
+                }
+            )
+            save_message(payload.user_id, payload.session_id, "assistant", csv_reply)
+            elapsed = int((perf_counter() - start) * 1000)
+            return ChatResponse(
+                answer=csv_reply,
+                language=target_language,
+                confidence="high",
+                sources=[Source(title="Attached document", url="")],
+                images=[],
+                suggestions=["Which column has the highest average?", "Summarise one column for me"],
+                thinking="",
+                latency_ms=elapsed,
+                metadata={
+                    "routing": {"selected_route": "csv_skill", "reason": "attached_csv_summarised_from_file", "score": 1.0},
+                    "suggested_skill": csv_hint,
+                },
+            )
 
     if followup_mode and reply_context and not _is_pdf_reference_query(cleaned_query):
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
@@ -1735,7 +1821,10 @@ def chat(payload: ChatRequest) -> ChatResponse:
             suggestions=suggestions,
             thinking="",
             latency_ms=elapsed,
-            metadata={"routing": {"selected_route": "instant_mode", "reason": "web_off_deepthink_off", "score": 1.0}},
+            metadata={
+                "routing": {"selected_route": "instant_mode", "reason": "web_off_deepthink_off", "score": 1.0},
+                **({"suggested_skill": skill_hint} if skill_hint else {}),
+            },
         )
 
     has_model = _has_available_model()
@@ -1858,6 +1947,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
         "agent_plan": agent_plan,
         "answer_arbitration": {"chosen": arbitration_source},
         "evaluator": eval_diag,
+        **({"suggested_skill": skill_hint} if skill_hint else {}),
     }
     # Image search for visual queries
     images: list[ImageResult] = []
@@ -1909,6 +1999,9 @@ def chat_stream(payload: ChatRequest):
     """SSE endpoint with thinking → searching → answering stages."""
     start = perf_counter()
     cleaned_query, reply_context, has_attachment_marker = _extract_reply_context(payload.query, payload.reply_to)
+    # Skills hook (same as the sync endpoint): annotates the final done
+    # event on a confident match only; never changes routing.
+    skill_hint = _skill_hint(cleaned_query)
     target_language = cast(
         Literal["en", "hinglish"],
         payload.language if payload.language != "auto" else detect_language(cleaned_query),
@@ -2439,6 +2532,7 @@ def chat_stream(payload: ChatRequest):
             'intent': intent_meta,
             'agent_plan': agent_plan,
             'evaluator': eval_diag,
+            **({'suggested_skill': skill_hint} if skill_hint else {}),
             **(_image_response_metadata() if images_payload else {}),
         }
         yield f"data: {_json.dumps({'type': 'done', 'latency_ms': elapsed, 'confidence': adj_confidence, 'suggestions': suggestions, 'metadata': done_metadata})}\n\n"

@@ -18,12 +18,17 @@ Helvetica.
 
 Hierarchy (was flat before — title, question, answer and sources all
 looked the same weight/size):
-  * brand bar + document title (bold, 22pt)
+  * brand bar + document title (bold, 22pt), with clear air between
+    the title rule and the first content
   * ``#`` / ``##`` / ``###`` headings (16 / 13.5 / 12pt bold)
   * ``Question`` / ``Answer`` labels (small bold caps, 11pt, accent colour)
   * question paragraph bold 12.5pt, body 11pt, bullets/numbered lists indented, blockquotes italic
+  * one Q&A pair is separated from the next by extra air (plus the
+    ``---`` rule where the export uses one), never by a wall of text
   * ``Sources:`` citations as numbered ``[n] Title`` lines with the
-    real URL underneath as a clickable link — never a bare "Source"
+    real URL underneath on its own line as a clickable link — never a
+    bare "Source" — with a hairline under the Sources heading and a
+    clear gap between entries
 
 Glyph safety: every string passes through :func:`_safe_text`, which
 checks characters against the embedded font's cmap. Emoji (no glyph
@@ -340,6 +345,9 @@ def _title_block(pdf: Any, title: str, meta: str = "") -> None:
         pdf.set_text_color(0, 0, 0)
     pdf.ln(4)
     _rule(pdf)
+    # Air between the title rule and the first content, so the title
+    # reads as a title and not as the first line of the body.
+    pdf.ln(2)
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +373,7 @@ def _render_content(pdf: Any, content: str) -> None:
     in_sources = False
     source_no = 0
     pending_bold = False  # first paragraph after a "Question" label
+    qa_seen = False  # a Q&A pair has started — the next Question gets extra air
 
     for raw_line in lines:
         raw_stripped = raw_line.strip()
@@ -411,7 +420,7 @@ def _render_content(pdf: Any, content: str) -> None:
         # Horizontal rule.
         if stripped in {"---", "***", "___"}:
             in_sources = False
-            pdf.ln(2)
+            pdf.ln(3)
             _rule(pdf)
             continue
 
@@ -420,22 +429,32 @@ def _render_content(pdf: Any, content: str) -> None:
         # Chat-transcript labels.
         if stripped in {"Question", "Answer"}:
             in_sources = False
+            if stripped == "Question" and qa_seen:
+                # A clear visual gap between one Q&A pair and the next,
+                # even when the export joins blocks without a "---" rule
+                # (the all-chats export does). The separator is air,
+                # not another rule — "---" already does that job where
+                # the export uses one.
+                pdf.ln(3)
             pdf.ln(4)
             pdf.set_font(FONT_FAMILY, "B", 11)
             pdf.set_text_color(*ACCENT)
             _multi_cell_full(pdf, 6, stripped.upper())
             pdf.set_text_color(0, 0, 0)
             pending_bold = stripped == "Question"
+            if stripped == "Question":
+                qa_seen = True
             continue
 
         # Sources block.
         if stripped == "Sources:":
             in_sources = True
             source_no = 0
-            pdf.ln(4)
+            pdf.ln(5)
             pdf.set_font(FONT_FAMILY, "B", 10.5)
             _multi_cell_full(pdf, 6, "Sources")
             pdf.ln(1)
+            _rule(pdf, color=(230, 230, 230))
             continue
         if in_sources:
             sm = _SOURCE_LINE_RE.match(stripped)
@@ -452,9 +471,14 @@ def _render_content(pdf: Any, content: str) -> None:
                 pdf.set_x(pdf.l_margin + 12)
                 pdf.set_font(FONT_FAMILY, "", 9)
                 pdf.set_text_color(*LINK_BLUE)
+                # The URL sits on its own line under the title and is a
+                # real clickable link — never inline after the title,
+                # where a long URL would crowd it.
                 pdf.write(5, _safe_text(url), link=url)
                 pdf.set_text_color(0, 0, 0)
-                pdf.ln(6)
+                # A clear gap between one citation entry and the next,
+                # so [1] / [2] / [3] read as separate entries.
+                pdf.ln(7)
                 continue
             # A non-citation line ends the sources block.
             in_sources = False
@@ -485,6 +509,7 @@ def _render_content(pdf: Any, content: str) -> None:
                 text=_safe_text(f"\u2022 {bm.group(1)}"),
                 markdown=True,
             )
+            pdf.ln(1)
             continue
 
         # Numbered list items.
@@ -498,12 +523,13 @@ def _render_content(pdf: Any, content: str) -> None:
                 text=_safe_text(stripped),
                 markdown=True,
             )
+            pdf.ln(1)
             continue
 
         # Plain paragraph (bold if it is the question after its label).
         pdf.set_font(FONT_FAMILY, "B" if pending_bold else "", 12.5 if pending_bold else 11)
         _multi_cell_full(pdf, 6.2, _safe_text(stripped), markdown=True)
-        pdf.ln(1.5)
+        pdf.ln(2)
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +583,7 @@ def generate_cheat_sheet_pdf(
             text=_safe_text(clean_point),
             markdown=True,
         )
-        pdf.ln(1.5)
+        pdf.ln(2)
 
     return _pdf_bytes(pdf)
 
@@ -599,11 +625,14 @@ def generate_pyq_pdf(
         )
 
         if answer:
+            pdf.ln(1)
             pdf.set_font(FONT_FAMILY, "", 10)
             pdf.set_text_color(*DIM)
             _multi_cell_full(pdf, 5.5, _safe_text(f"Ans: {_strip_markdown(answer)}"), markdown=True)
             pdf.set_text_color(0, 0, 0)
 
-        pdf.ln(4)
+        # A clear gap between one question and the next, so a long
+        # compilation reads as separate questions, not one wall.
+        pdf.ln(6)
 
     return _pdf_bytes(pdf)

@@ -235,7 +235,19 @@ class TestGenerateSyncFallback(_MeshPatchedTestCase):
             "gemini": ("error", 429),
         })
         env = _keys_env(MODEL_RUNTIME_MODE="cloud")  # skip Ollama entirely
-        with _env(**env), patch("app.services.models.requests.post", side_effect=mock_post):
+        with (
+            _env(**env),
+            patch("app.services.models.requests.post", side_effect=mock_post),
+            # The Brain fallback does a LIVE web retrieval when the models
+            # fail, and synthesises a real answer when it finds sources —
+            # so whether DDG answers must not change this test's outcome.
+            # Pin retrieval to "no sources" here. (The retrieval stub at
+            # the top of this file only installs via setdefault, so it is
+            # a no-op once another test file has imported the real
+            # retrieval_v2 first — that is why this test was flaky in
+            # full-suite runs and green alone.)
+            patch("app.services.retrieval_v2.retrieve_sources", return_value=[]),
+        ):
             answer = generate_sync(MESSAGES)
         self.assertIn("wasn't able to find a strong answer", answer)
         self.assertNotIn("Groq says", answer)

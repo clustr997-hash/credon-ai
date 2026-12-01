@@ -6,6 +6,8 @@ import { domainOf, faviconFor } from "@/lib/api";
 import { Markdown } from "./markdown";
 import { AgentPanel } from "./agent-panel";
 import { RequestError } from "./request-error";
+import { CredonAvatar } from "@/components/credon-avatar";
+import { getRate, onSpeakingChange, setRate, TTS_RATES } from "@/lib/speech";
 import {
   IconBrain,
   IconCheck,
@@ -31,6 +33,36 @@ const FEEDBACK_REASONS = [
   { id: "too_slow", label: "Too slow" },
   { id: "other", label: "Something else" },
 ] as const;
+
+/* ── answer prose rhythm ──
+   globals.css owns the base .prose-credon rules, but this component
+   owns the answer surface, so the fine reading rhythm — paragraph,
+   list and heading spacing, line-height — lives here, injected once
+   per page load and scoped under .credon-answer so it never touches
+   anything else (notes, agent panel, empty state). */
+const ANSWER_PROSE_CSS = `
+.credon-answer .prose-credon { line-height: 1.75; }
+.credon-answer .prose-credon p { margin: 0.75em 0; }
+.credon-answer .prose-credon ul, .credon-answer .prose-credon ol { margin: 0.7em 0; }
+.credon-answer .prose-credon li { margin: 0.4em 0; }
+.credon-answer .prose-credon li > ul, .credon-answer .prose-credon li > ol { margin: 0.35em 0; }
+.credon-answer .prose-credon h2 { margin-top: 1.5em; }
+.credon-answer .prose-credon h3 { margin: 1.25em 0 0.5em; }
+.credon-answer .prose-credon blockquote { margin: 1em 0; }
+`;
+
+let answerProseStylesInjected = false;
+
+function useAnswerProseStyles() {
+  useEffect(() => {
+    if (typeof document === "undefined" || answerProseStylesInjected) return;
+    const el = document.createElement("style");
+    el.setAttribute("data-credon-answer-prose", "");
+    el.textContent = ANSWER_PROSE_CSS;
+    document.head.appendChild(el);
+    answerProseStylesInjected = true;
+  }, []);
+}
 
 export type FeedbackReason = (typeof FEEDBACK_REASONS)[number]["id"];
 
@@ -104,7 +136,13 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
   const webSources = sources.filter((source) => !knowledgeSources.includes(source));
   const headerLabel = webSources.length === 0 ? "Knowledge used" : `${sources.length} source${sources.length > 1 ? "s" : ""}`;
 
-  function renderSource(source: Source, i: number, type: "knowledge" | "web") {
+  // Numbered like the PDF export's [n] citations, so sources can be
+  // referred to by number. `n` is the global number across both
+  // sections (knowledge first, then web). Note the PDF numbers
+  // citations in stored order, so the numbers match the export only
+  // when the stored order is knowledge-first too — the numbering is
+  // consistent within each surface either way.
+  function renderSource(source: Source, n: number, type: "knowledge" | "web") {
     const domain = type === "knowledge" ? "Uploaded knowledge" : domainOf(source.url);
     // A source with a missing or generic title ("Source", "Untitled")
     // renders its domain instead — never the literal word "Source".
@@ -112,14 +150,21 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
     const displayTitle = GENERIC_SOURCE_TITLES.has(rawTitle.toLowerCase()) ? domain : rawTitle || domain;
     return (
       <a
-        key={`${source.url}-${i}`}
+        key={`${source.url}-${n}`}
         href={source.url}
         target="_blank"
         rel="noopener noreferrer"
         title={displayTitle}
-        className="flex items-start gap-3 rounded-lg px-2.5 py-2 transition-colors hover:bg-white/[0.03]"
+        aria-label={`Source ${n}: ${displayTitle}`}
+        className="flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-white/[0.03]"
       >
-        <span className="mt-0.5 text-[var(--text-dim)]">
+        <span
+          className="mt-0.5 w-4 shrink-0 text-right font-mono text-[11px] leading-[1.5]"
+          style={{ color: "var(--text-faint)" }}
+        >
+          {n}
+        </span>
+        <span className="mt-0.5 shrink-0 text-[var(--text-dim)]">
           {type === "knowledge" ? <IconFile size={15} /> : (
             <>
               {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -159,7 +204,7 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
               <p className="px-2.5 pb-1 text-[11px] font-medium uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
                 Local uploaded knowledge
               </p>
-              {knowledgeSources.map((source, i) => renderSource(source, i, "knowledge"))}
+              {knowledgeSources.map((source, i) => renderSource(source, i + 1, "knowledge"))}
             </section>
           )}
           {webSources.length > 0 && (
@@ -167,7 +212,7 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
               <p className="px-2.5 pb-1 text-[11px] font-medium uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
                 Live web results
               </p>
-              {webSources.map((source, i) => renderSource(source, i, "web"))}
+              {webSources.map((source, i) => renderSource(source, knowledgeSources.length + i + 1, "web"))}
             </section>
           )}
         </div>
@@ -255,6 +300,7 @@ export function ChatMessage({
   message,
   index,
   streaming,
+  ackKey = 0,
   onRegenerate,
   onFeedback,
   onSuggestion,
@@ -268,6 +314,11 @@ export function ChatMessage({
   message: Message;
   index: number;
   streaming: boolean;
+  /** Ack key for the just-sent user message (0 everywhere else): the
+   * avatar reaction lives ON this message, not in the header. The
+   * workspace passes the current key only to the latest user message,
+   * so exactly one chip ever shows. */
+  ackKey?: number;
   onRegenerate?: () => void;
   onFeedback?: (rating: "up" | "down", reason?: string) => void;
   onSuggestion?: (s: string) => void;
@@ -279,11 +330,22 @@ export function ChatMessage({
   onSaveTasks?: (message: Message) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [rate, setRateState] = useState(() => getRate());
+
+  // Any stop (second tap, new message, new read) clears this button.
+  // Only ever clears here — the button sets itself true on tap — so a
+  // read started from another message can't light this one up.
+  useEffect(
+    () => onSpeakingChange((s) => { if (!s) setSpeaking(false); }),
+    []
+  );
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(message.text);
   const [showReasons, setShowReasons] = useState(false);
   const [givenFeedback, setGivenFeedback] = useState<"up" | "down" | null>(null);
   const editRef = useRef<HTMLTextAreaElement>(null);
+  useAnswerProseStyles();
 
   useEffect(() => {
     if (editing) {
@@ -373,8 +435,27 @@ export function ChatMessage({
               replying to: {message.replyTo}
             </p>
           )}
-          <div className="rounded-2xl rounded-br-md px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap" style={{ background: "var(--accent-soft)", color: "var(--text)" }}>
+          <div
+            className="relative rounded-2xl rounded-br-md px-4 py-3 text-[14.5px] leading-[1.7] whitespace-pre-wrap"
+            style={{ background: "var(--accent-soft)", color: "var(--text)" }}
+          >
             {message.text}
+            {/* Credon's acknowledgement, ON the message: a small avatar
+              chip pinned to the bubble's bottom-left corner. It pops /
+              bounces once when the message is sent (ackKey), smiles with
+              its own mini C-mark bubble for ~1.2s, then sits quietly as
+              the "got it" mark — only on the latest user message, never
+              in the header, never a row of avatars. pointer-events-none
+              so it can never block the Edit button or text selection. */}
+            {ackKey > 0 && (
+              <span
+                className="pointer-events-none absolute -bottom-2.5 -left-2.5"
+                title="Credon got it"
+                aria-hidden
+              >
+                <CredonAvatar size={26} ackKey={ackKey} />
+              </span>
+            )}
           </div>
           {!streaming && onEdit && (
             <div className="msg-action-row mt-1 flex justify-end">
@@ -420,7 +501,9 @@ export function ChatMessage({
           onRetry={onRegenerate}
         />
       ) : message.text ? (
-        <Markdown content={message.text} />
+        <div className="credon-answer">
+          <Markdown content={message.text} />
+        </div>
       ) : null}
 
       {message.streaming && message.text && <span className="stream-caret" />}
@@ -470,8 +553,8 @@ export function ChatMessage({
           answer finishes so it can never fire mid-stream. Feedback only
           exists after completion (workspace passes onFeedback then). */}
       {message.text ? (
-        <div className="mt-2 flex items-center gap-1">
-          <div className="msg-action-row flex items-center gap-0.5">
+        <div className="mt-3 flex items-center gap-1">
+          <div className="msg-action-row flex items-center gap-1">
             <ActionBtn label={copied ? "Copied" : "Copy"} onClick={copyText}>
               {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
             </ActionBtn>
@@ -481,8 +564,26 @@ export function ChatMessage({
               </ActionBtn>
             )}
             {onSpeak && (
-              <ActionBtn label="Read aloud" onClick={() => onSpeak(message)}>
+              <ActionBtn
+                label={speaking ? "Stop reading" : "Read aloud"}
+                active={speaking}
+                onClick={() => { setSpeaking(true); onSpeak(message); }}
+              >
                 <IconVolume size={15} />
+              </ActionBtn>
+            )}
+            {onSpeak && (
+              <ActionBtn
+                label={`Reading speed: ${rate}× — tap to change`}
+                onClick={() => {
+                  const next = TTS_RATES[(TTS_RATES.indexOf(rate as (typeof TTS_RATES)[number]) + 1) % TTS_RATES.length];
+                  setRate(next);
+                  setRateState(next);
+                  // If this message is being read right now, restart it at the new speed.
+                  if (speaking) { setSpeaking(true); onSpeak(message); }
+                }}
+              >
+                <span className="text-[11px] font-semibold">{rate}×</span>
               </ActionBtn>
             )}
             {index > 0 && onRegenerate && (
@@ -580,7 +681,7 @@ function ActionBtn({
       title={label}
       aria-label={label}
       disabled={disabled}
-      className="msg-action-btn flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/5 active:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+      className="msg-action-btn flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-white/5 active:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
       style={{ color: active ? "var(--accent-text)" : "var(--text-faint)" }}
     >
       {children}

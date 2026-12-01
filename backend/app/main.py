@@ -17,6 +17,7 @@ from app.routes.agent import router as agent_router
 from app.routes.refinery import router as refinery_router
 from app.routes.platform import router as platform_router, run_due_jobs
 from app.routes.selfevolve import router as selfevolve_router
+from app.routes.documents import router as documents_router
 from app.cognitive.router import router as cognitive_router
 from app.services.knowledge_store import list_user_knowledge_snippets, postgres_health
 from app.services.chat_store import firestore_health
@@ -72,6 +73,7 @@ app.include_router(agent_router, prefix="/api/v1", tags=["Agent"])
 app.include_router(refinery_router, prefix="/api/v1", tags=["Refinery"])
 app.include_router(platform_router, prefix="/api/v1", tags=["Platform"])
 app.include_router(selfevolve_router, prefix="/api/v1", tags=["Self-evolution"])
+app.include_router(documents_router, prefix="/api/v1", tags=["Documents"])
 app.include_router(cognitive_router, prefix="/api/v1", tags=["Cognitive"])  # PCL v0.1
 
 

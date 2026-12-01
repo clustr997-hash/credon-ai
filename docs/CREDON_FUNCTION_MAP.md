@@ -50,14 +50,14 @@ env. Until then, judge every KEEP below as "works, but on fallback".
 | Web search toggle | Live web search before answering | Yes (search works; synthesis is the weak part) | **KEEP** |
 | Sources panel | Cited sources with real titles + domain fallback, never bare "Source" | Yes | **KEEP** |
 | Images in answers | Image results beside text answers | Yes (when search returns them) | **KEEP** |
-| Agent mode (`/agent/run`) | Multi-step plans: research → reason → code → browse; exam-prep plan (research + cheat-sheet PDF + quiz PDF) | Partly — plans run, research works, but exam-prep PDFs still fail live (reason step returns empty; agent synthesis falls back) | **KEEP** — Credon's "do a job" differentiator; fix the model first, then the exam-prep synthesis |
+| Agent mode (`/agent/run`) | Multi-step plans: research → reason → code → browse; exam-prep plan (research + cheat-sheet PDF + quiz PDF) | Partly — plans run, research works, but exam-prep PDFs still fail live (reason step returns empty; agent synthesis falls back). Round 3: steps only tick when they actually produced something; final failure names the real provider state (DeepSeek 402 / Groq 401 / Gemini no-key) + what the run produced. Round 4: §5 decision policy enforced in the executor — send/share/run_code ask first via approval cards, submit/pay denied, >3-step plans need one plan approval. | **KEEP** — Credon's "do a job" differentiator; fix the model first, then the exam-prep synthesis |
 | Model picker (composer + settings) | Pick which model answers | No — backend returns exactly one model, `credon`; a picker with one entry is noise | **HIDE** until there is genuinely more than one model to pick |
 | Uploads: PDF / image / text (`/ingest/*`) | Attach files; PDFs preview + download; text extracted into chat context; text-less files get an honest "can't read" badge | Yes (blank/scanned PDF fix confirmed live 1 Dec) | **KEEP** |
 | Knowledge modal | Upload text/PDF into the personal knowledge store, later retrieved as "knowledge" sources | Yes | **KEEP** |
 | Downloads modal | Export current chat / one answer / all chats as PDF | Yes | **KEEP** |
 | Copy · Share · Read aloud · Regenerate · 👍/👎 | Message actions, always visible on phones; Share = native sheet + clipboard fallback | Yes (per code; phone re-check owed by frontend worker) | **KEEP** |
-| Read aloud / voice input (`lib/speech.ts`) | Browser TTS + speech recognition | Yes, client-side | **KEEP** |
-| Avatar + Activity panel + looks | Cute 3D orange blob avatar (logo C-swirl as its smile), live activity timeline, look overlays | Yes — verified live: the old smiley in Swapnil's 1 Dec screenshot was a stale bundle on his phone (app open since before the deploy); slice 1 added a version-check toast that prompts a reload when a new build lands | **KEEP** — the avatar is now a 3D character, not the logo mark; looks are overlays on it. |
+| Read aloud / voice input (`lib/speech.ts`) | Browser TTS + speech recognition. Round 4: new engine — runtime voice pick (no hardcoded desktop names), Hinglish → Hindi voice, Devanagari → hi-IN, ~200-char sentence chunking (no 4500-char truncation, no Chrome long-utterance stall), speed 0.75×/1×/1.25×/1.5× persisted, clean stop, Stop state on the button, citation markers + URLs stripped before speaking | Yes, client-side (needs a real-phone voice check) | **KEEP** — Edge neural TTS evaluated as a later opt-in (free, no key, needs a backend proxy); Google Cloud TTS rejected (billing/card required); Piper rejected for now (needs a server). |
+| Avatar + Activity panel | ONE avatar: single cap look (the 4-look picker is gone — see §H), reaction chip on the just-sent user message, live status line (Ready / Searching… / Writing…), Activity panel with real session facts + live timeline, NO engine diagnostics in the panel | Yes — round 4 (1 Dec): the 4-avatar row in Swapnil's 22:22 screenshot was a paint artefact (live bundle has one header mount; header button combined backdrop-filter blur with an infinitely animating child — the classic Android Chrome ghost-copy trigger). Fixed by removing the backdrop-filter from the header button and deleting the look picker. Live status had a real wiring bug: the stream `token` handler did `setStage(null)`, so the header fell back to "Credon is working…" for the whole answer — now `setStage("generating")`. Phone confirmation still owed. | **KEEP** — one avatar, one look, live status. |
 | Sidebar: sessions / history | Past chats, grouped, rename/delete | Yes | **KEEP** |
 | Tasks modal (checklists from answers) | Extracts checklists from answers, saves locally | Works, local-only | **HIDE** — real but niche; keep it, move it out of the main sidebar so the first screen stays chat-first |
 | Slash commands + saved prompts (`lib/slash.ts`) | `/`-commands, saved prompt library | Works, local-only | **HIDE** — power-user feature, undiscoverable; keep, don't promote |
@@ -67,6 +67,11 @@ env. Until then, judge every KEEP below as "works, but on fallback".
 | Feedback (thumbs-down → `/feedback`) | Sends criticism, optionally regenerates with it | Yes | **KEEP** |
 | Direct mesh (`lib/direct.ts`) | Browser-side lanes straight to Groq / Gemini / NVIDIA / Cerebras / Mistral / OpenRouter, with local Q&A cache | Effectively off — needs `NEXT_PUBLIC_*` keys, none set | **HIDE** — keep the code, do not surface it until keys exist. The stale Groq lane (`llama-3.3-70b-versatile`, left the free tier Aug 2026) was fixed in the integration pass — lanes are now `gpt-oss-20b` / `gpt-oss-120b`. |
 | Answer Refinery skill | Paste several AIs' answers, get one critiqued best answer scored 0–1 | **Yes — wired in the integration pass (1 Dec):** router mounted in `main.py`, `skills-panel.tsx` mounted in the workspace empty state | **KEEP** — it works end to end (rules judge while no model is available; model judge when one is). |
+| Skills as packages (`backend/app/skills/`, agentskills.io shape) | 14 SKILL.md packages (exam-prep, research-report, build-tool, answer-refinery, expense-calculator, deep-research, code-review, test-writer, security-audit, csv-summarizer, pdf, docx, pptx, xlsx) — name + description + when-to-use + inputs/outputs/route/mode. Registry loads them, `match_skill()` intent-matches (threshold 0.70, margin 0.08); chat annotates `metadata.suggested_skill` on a confident match only, never changes routing; the UI shows a dismissible "Run skill?" chip above the composer that runs it as an Agent job. Every card shows its In:/Out: contract. | Yes — registry + hook + chip live in round 4; model-backed skills fail honestly without a key; Refinery (rules judge) and CSV work with no key | **KEEP** — the skill SHAPE is the Claude/Antigravity shape (frontmatter + progressive disclosure), not their brand. |
+| CSV summariser skill | Attached CSV + summarise ask → real column stats (rows/columns, numeric min/max/mean/median, text distinct + top values) from stdlib csv, no model, no web search, route `csv_skill` | Yes, round 4 | **KEEP** |
+| Document skills (DOCX / PPTX / XLSX) | `POST /api/v1/documents/read` (upload → extracted text), `/documents/docx|xlsx|pptx` (JSON → downloadable file). Stdlib only (zipfile + XML) — python-docx/pptx/openpyxl are NOT dependencies; files are real OOXML (LibreOffice-validated). Content generation still needs a model; file-writing works without one. | Yes, round 4 | **KEEP** — limits: docx no images/headers; pptx title + bullets only; xlsx one sheet, no formulas/charts. |
+| Decision policy (§5) + approval cards | `services/decision_policy.py`: POLICY table (search/read/draft/write ALLOW; run_code/send/share/publish/delete ASK; submit/pay DENY), `decide()` from reversibility/resolvability/goal-uncertainty (never raw confidence), 8-call/2-round caps, assumption ledger, decision log + Ask-F1 stats, single-use approvals (15-min expiry). Agent executor enforces it; panel renders ASK cards (exact recipient + text, [Send as shown] [Edit] [Cancel]) and DENY as plain refusal. Approval language in tool/PDF text is detected, logged, never granted. | Yes, round 4 — 42 new tests; TestClient-proven (send → ASK + nothing executes; run_code → preview ASK; submit/pay → denied) | **KEEP** — chat-route `decide()` wiring deliberately left for later; after approving, the user re-sends the goal (no in-stream resume yet); no real send tool exists (approved send honestly says so). |
+| Landing page (`/`) | Redesigned round 4: character-led hero (3D avatar 216px on an orange stage + speech bubble), one honest line, working hero composer → `/app`, 6 honest capability cards, "Under the hood" fallback chain + plain-truth box (no trained model of its own yet) | Yes, round 4 (build passes; phone look still owed) | **KEEP** |
 | Push notifications (FCM) | Register device token, test push | **No** — only caller was the deleted old chat page | **CUT** (frontend part removed this audit; backend endpoints listed in §B) |
 
 ### A3. Things removed from the frontend in this audit
@@ -86,7 +91,8 @@ All routes below are mounted under `/api/v1` unless noted.
 
 | Route | What it does | Works today? | Verdict |
 |---|---|---|---|
-| `POST /chat`, `POST /chat/stream` | Chat + SSE streaming; web retrieval, knowledge retrieval, self-question guard, greeting/intro handling, follow-up context | Degraded (fallback synthesis; no working model) | **KEEP** |
+| `POST /chat`, `POST /chat/stream` | Chat + SSE streaming; web retrieval, knowledge retrieval, self-question guard, greeting/intro handling, follow-up context. Round 4: skill-intent hook annotates `metadata.suggested_skill` on a confident match only (never changes routing); attached-CSV branch answers from the file (route `csv_skill`) | Degraded (fallback synthesis; no working model) | **KEEP** |
+| `POST /api/v1/documents/*` | See §B12 — DOCX/PPTX/XLSX read + write (new in round 4) | Yes | **KEEP** |
 | `GET /models` | Returns exactly one model, `credon` | Yes | **KEEP** |
 | `GET /chats/{user_id}`, `GET /chats/{user_id}/{session_id}`, `PATCH …`, `DELETE …` | Session list / transcript / rename / delete | Yes | **KEEP** |
 | `POST /feedback` | Stores thumbs-down criticism | Yes | **KEEP** |
@@ -98,7 +104,8 @@ All routes below are mounted under `/api/v1` unless noted.
 
 | Route | What it does | Works today? | Verdict |
 |---|---|---|---|
-| `POST /agent/run` | SSE agent: plans steps (research / browse / reason / code), exam-prep special path (research → cheat-sheet PDF + quiz PDF), sandboxed workspace, git/GitHub ops (owner-only), guest rate limit | Research/browse/code steps run; exam-prep PDFs fail live (model synthesis empty) | **KEEP** — the job-doing core |
+| `POST /agent/run` | SSE agent: plans steps (research / browse / reason / code), exam-prep special path (research → cheat-sheet PDF + quiz PDF), sandboxed workspace, git/GitHub ops (owner-only), guest rate limit. Round 4: §5 decision gates — submit/pay denied, send/share ask first, >3-step plans need plan approval, run_code needs exact-code approval (see §H) | Research/browse/code steps run; exam-prep PDFs fail live (model synthesis empty) | **KEEP** — the job-doing core |
+| `POST /agent/approvals`, `GET /agent/approvals/{id}`, `POST /agent/approvals/{id}/decision` | Create / fetch / approve-reject-edit an approval (single-use, 15-min expiry, bound to one exact tool + payload). DENY tools → 400 on create | Yes, round 4 (TestClient-proven) | **KEEP** |
 | `GET /agent/files` | (see B1) | No caller | **CUT** |
 
 Agent skills inside `/agent/run`: **exam-prep** (notes/PYQ → cheat-sheet PDF +
@@ -124,9 +131,21 @@ are the same engine with different plans.
 | `POST /ingest/bulk` | Bulk text ingest | No caller | **CUT** |
 | `POST /ingest/pdf-academic` | Academic-PDF ingest variant | No caller | **CUT** |
 
-Scanned-PDF / image OCR is impossible on the Render free tier (no Tesseract
-binary, no vision model) — honest "can't read" is the current behaviour, not
-a bug to patch in code.
+Scanned-PDF / image OCR: `services/ocr.py` (new, round 4) is a flag-gated
+client (`CREDON_OCR_ENABLED`, default OFF; `CREDON_OCR_ENGINE` =
+`tesseract` | `ocr_space`) wired into `ingest.py` — flag OFF is exactly
+today's honest "can't read" behaviour (verified, no new network calls);
+flag ON runs OCR when extraction yields no text and its text flows into
+the same document path as text PDFs. **Recommended fix: Docker deploy
+with Tesseract** (`render.yaml` runtime python → docker; the Dockerfile
+already installs `tesseract-ocr`; Rs 0; Render free tier fits; first
+build ~5–10 min; 12-page scan can take 1–3+ min on 0.1 CPU, ingest is
+fire-and-forget so chat isn't blocked). Needs Swapnil/parent approval —
+the deploy shape was NOT changed. Interim option: OCR.space free tier
+(25,000 req/mo, 500/day per shared Render IP, 1 MB, 3 PDF pages, Hindi +
+Marathi; files leave the server; needs a free key in env). EasyOCR /
+PaddleOCR rejected (RAM doesn't fit 512 MB free tier). Until either
+lands, "can't read this" stays honest.
 
 ### B5. Platform (`routes/platform.py`)
 
@@ -190,6 +209,10 @@ a bug to patch in code.
 | `knowledge_store.py` | Personal knowledge store (Postgres/pgvector + local JSON) | **KEEP** |
 | `chat_store.py` | Chat transcripts (Firestore) | **KEEP** |
 | `doc_generator.py` | Cheat-sheet / PYQ / notes PDFs | **KEEP** |
+| `decision_policy.py` | §5 decision-maker core (round 4): POLICY, decide(), budgets, ledger, decision log, approvals | **KEEP** |
+| `doc_formats.py` | Stdlib DOCX/PPTX/XLSX read + write (round 4) | **KEEP** |
+| `ocr.py` | Flag-gated OCR client: Tesseract (local) / OCR.space (cloud) (round 4) | **KEEP** — flag OFF = today's behaviour |
+| `skills/registry.py`, `skills/csv_summary.py` | SKILL.md registry + intent matcher; CSV stats (round 4) | **KEEP** |
 | `github_svc.py` | Repo access for self-evolution | **KEEP** |
 | `image_vision.py` | Image description | **KEEP** |
 | `ocr_ingest.py` | PDF/image text extraction | **KEEP** |
@@ -208,14 +231,32 @@ try/except when someone next touches `main.py`.
 
 | Item | What it is | Verdict |
 |---|---|---|
-| `backend/data/credon_distill_pilot.jsonl` (100 ex.) + `credon_distill_eval.jsonl` (50 q.) | Distillation training data (teacher-written) + held-out eval | **KEEP** — the fine-tune path |
+| `backend/data/credon_distill_pilot.jsonl` (350 ex. local — batch 7, NOT yet pushed; 300 live) + `credon_distill_eval.jsonl` (50 q.) | Distillation training data (teacher-written) + held-out eval | **KEEP** — the fine-tune path |
 | `backend/notebooks/credon_qlora_pilot.ipynb` | Colab QLoRA pilot (Qwen3-8B, 50 ex.) — **run COMPLETE 1 Dec ~20:07 IST**: T4, 3 epochs / 21 steps in 1m 09s, loss 2.943 → 1.3217, adapter (174.7 MB) + eval results in Drive `/credon-training/pilot-50/`. First pilot model exists, but it is a 50-example smoke test, not the real model — the real pilot is 500 examples. | **KEEP** |
 | `backend/scripts/` (`auto_trainer.py`, `build_distill_dataset.py`, `smoke_test.py`, `_live_smoke.py`, `_stream_smoke.py`, `final_validation.py`, `quick_validate.py`, `workflow_check.py`, `test_ingest.py`, `test_subject.py`, `clean_learned.py`, `autonomous_feedback_bot.py`, `setup_supabase_pgvector.sql`) | Maintenance / validation / smoke scripts | **KEEP** — run manually, not imported by the app; `smoke_test` vs `_live_smoke` vs `_stream_smoke` overlap and could be merged later, but they are small and harmless |
 | `backend/data/*.json` (learned, jobs, cognitive state, evals) | Local-file stores for the free tier | **KEEP** |
 
+### B12. Documents — DOCX / PPTX / XLSX (`routes/documents.py`, `services/doc_formats.py`) — new in round 4
+
+| Route | What it does | Works today? | Verdict |
+|---|---|---|---|
+| `GET /documents/formats` | Supported formats + PDF pointer | Yes | **KEEP** |
+| `POST /documents/read` | Multipart upload of `.docx`/`.pptx`/`.xlsx` → extracted text (+ paragraphs/tables/slides/sheets, `char_count`). 400 on wrong extension / empty / corrupt / no readable text — never a guessed summary. 25 MB cap | Yes (round-trip 43/43, LibreOffice-validated real OOXML) | **KEEP** |
+| `POST /documents/docx`, `/documents/xlsx`, `/documents/pptx` | JSON `{title, content|rows|slides}` → downloadable file | Yes | **KEEP** |
+
+Stdlib only — no python-docx / python-pptx / openpyxl (not dependencies;
+Render free tier + cold-start cost). PDF read/write not re-implemented
+(pypdf + fpdf2 already exist). Content generation still needs a model.
+
 ---
 
 ## C. "Less is more but creative" — the cut list
+
+**Cut in round 4 (1 Dec 2026, §H):** the 4-look picker (one cap look now);
+the engine block from the Activity panel (engine row + DeepSeek/Groq
+paragraph + supporting code — engine state lives on `/status` only);
+the header button's `backdrop-filter` (paint-ghost trigger for the
+4-avatar bug); the header ack bubble (reaction moved to the user message).
 
 **Cut in this audit (§D):** old chat page, `core.tsx` monolith, v1
 generation/retrieval services, share-link flow, dead icons, dead lib exports,
@@ -272,6 +313,9 @@ copy). Unify to one import when someone next touches those files.
 | `frontend/src/lib/cognitive.ts`: `streamCognitive()`, `CognitivePlanStep`, `StreamEvent` | Export-only; `pcl-live` uses `cognitiveThink` only; `StreamEvent` was used only by `streamCognitive`. |
 | `frontend/src/lib/firebase-client.ts`: `firebaseDb`, `FcmReadiness`, `getFcmReadiness()`, `enableFcmAndGetToken()` | `firebaseDb`: zero references anywhere. FCM helpers: only callers were the deleted chat page and the trimmed `core.tsx`. Live app uses Firebase Auth only. |
 | `backend/app/routes/platform.py`: `POST /share`, `GET /share/{share_id}`, `ShareCreate`, `_SHARES_FILE` | Zero callers in `frontend/src` (Share button uses native sheet since Phase 3), zero test references, no other reader of `shares.json` (file never even existed in `backend/data/`). The "already removed" claim in Phase 3 was wrong — only the frontend call had been removed. |
+| Round 4: `avatar-panel.tsx` 4-look picker + `credon-avatar.tsx` shades/headphones/cap overlays (except cap) | Swapnil asked for ONE hairstyle; `CredonLook` is now just `"cap"`, `loadCredonLook()` always returns `"cap"` (old saves migrate). The picker was the only place rendering four avatars at once. `CREDON_LOOKS` remains as a single-entry export (cap only) — nothing imports it. |
+| Round 4: `avatar-panel.tsx` engine block (engine row, "DeepSeek is out of balance…" paragraph, unreachable paragraph, `getProviderStatus`, `providerFailureLine`, `EngineState`, open-time check) | User-facing panel must not show engine diagnostics — Swapnil's words. Verified zero matches in the built chunk for "Engine limited" / "DeepSeek is out of balance" / "Engine online" / "Checking engine". Engine state stays on `/status` only. |
+| Round 4: header button `backdrop-filter: blur(12px)` | Only remaining trigger for the 4-avatar paint artefact (backdrop-filter + infinitely animating child on Android Chrome). Button now has a solid `var(--surface)` background. |
 
 **Verification after removals:** `npx tsc --noEmit` clean (exit 0);
 `python -m pytest tests/` → **45 passed, 6 skipped, 28 subtests passed**.
@@ -381,3 +425,88 @@ point for later.
   either way; that is why they are flagged, not deleted.
 - **`/health/mesh` consumers**: no in-repo caller; an external monitor could
   exist. Same reason for flag-not-delete.
+
+## H. Round 4 — skills as packages, document skills, decision core, TTS, OCR, landing, avatar/Activity fixes (1 Dec 2026 ~22:15–22:35 IST)
+
+One slice, nine workers + coordinator integration. Verification for the
+slice: `npx tsc --noEmit` clean; production build passes (16 routes);
+backend suite 93 passed (51 pre-existing + 42 new decision-policy tests;
+`test_free_model_fallback::test_all_providers_fail_gives_honest_fallback_not_crash`
+is a pre-existing order-dependent flake — fails once in a full run, passes
+alone and on re-run, in a file no round-4 worker touched).
+
+### H1. What landed
+
+- **Landing redesign (H):** character-led hero, honest capability grid,
+  plain-truth box (no trained model yet), working hero composer → `/app`.
+- **Skills as packages (I):** 14 SKILL.md packages + stdlib registry +
+  intent hook (`metadata.suggested_skill`, threshold 0.70, margin 0.08,
+  never changes routing) + CSV summariser (real stats, no model) +
+  skills-panel In:/Out: contracts on all 10 panel cards. Coordinator
+  addition: the UI now consumes the hint — a dismissible "Run skill?"
+  chip above the composer (`workspace.tsx` `renderSkillHint`, agent-mode
+  skills only).
+- **Document skills (J):** DOCX/PPTX/XLSX read + write, stdlib only,
+  LibreOffice-validated, `POST /api/v1/documents/*`.
+- **Avatar + occlusion (K):** header collapses to a 27px chip past 72px
+  scroll (full hit area kept — see Q), forced full while streaming,
+  reaction bubble suppressed while collapsed; avatar depth/gloss/happy
+  eyes/hairline edge.
+- **Chat + PDF polish (L):** `.credon-answer` rhythm, numbered tappable
+  sources, Q&A air gaps + citation hairline in PDF exports.
+- **Decision audit (M, read-only):** `/tmp/decision-audit.md` — ~19 asks,
+  ~10 silent guesses, 2 dead confirmations. Top finding (#1) fixed in
+  this slice (skill-hint chip). Rest are follow-ups, not shipped here:
+  mode pre-choice, silent skill no-ops, "yes" = suggestion 1, look-command
+  swallowing, image-gen swallowing, agent plan approval (partly covered
+  by P's plan gate), ambiguity as tappable chips, expense income ask
+  timing, 1-model picker.
+- **TTS (N):** new `lib/speech.ts` engine (runtime voice pick, Hinglish →
+  Hindi voice, chunking, speed 0.75–1.5×, Stop state). Coordinator applied
+  N's exact `message.tsx` integration edits. Edge neural TTS is the
+  later opt-in; Google Cloud TTS / Piper rejected (see §A2).
+- **OCR (O):** flag-gated `services/ocr.py` + `ingest.py` wiring (flag OFF
+  = today's behaviour). Docker + Tesseract recommended; deploy shape NOT
+  changed (Swapnil/parent decision). OCR.space free tier is the interim
+  option. Evaluation at `/tmp/ocr-evaluation.md`.
+- **Decision core (P):** `services/decision_policy.py` + agent executor
+  gates + approval endpoints + panel ApprovalCards (see §A2/B2). Chat-route
+  `decide()` wiring deliberately left for later; resume-after-approval
+  needs a `workspace.tsx` hook (user re-sends the goal for now); no real
+  send tool yet.
+- **Coordinator fixes in this slice:** Refinery contradiction detector
+  (numbers must quantify a noun — Swapnil's "joins sql 3 vs 4 AND 2 vs 4"
+  noise is now one flag per thing); `subject_search_query` drop-words
+  ("Do you know chatgpt" → `"chatgpt"`, was `"know chatgpt"` → dictionary
+  definitions); `_is_imperative_fragment` (page-heading main points);
+  `search_hint` steering + franchise meaning for transformers.
+
+### H2. The 4-avatar bug — root cause (Q, 1 Dec ~22:33 IST)
+
+Swapnil's 22:22 screenshot showed FOUR identical 3D avatars in a row.
+The React tree does not render 4: the live bundle (round 3, `7e7c7c8`)
+has exactly one header mount (`size:44`), one `<svg>` per component, and
+the picker (the only 4-avatar render) passes distinct looks at `size:40`
+and returns `null` when closed; no historical version ever rendered 4
+header avatars. The "Ready" pill sat between avatars 2 and 3 — impossible
+for real layout. Conclusion: a **paint artefact** — the header button was
+the only element combining `backdrop-filter: blur(12px)` with an
+infinitely animating child, the textbook Android Chrome ghost-copy
+trigger. Fixed by removing the backdrop-filter (solid surface now) and
+deleting the look picker. GPU compositing can't be reproduced in this VM,
+so Swapnil's phone must confirm it after deploy; if ghosts recur, the
+next step is disabling the idle-bob animation on the header instance.
+
+### H3. Still open after round 4 (not shipped)
+
+- Chat-route `decide()` wiring; resume-after-approval; real send tool.
+- OCR deploy decision (Docker + Tesseract vs OCR.space interim).
+- Edge neural TTS as an opt-in "Neural voice" toggle.
+- Decision-audit items M #2–#10 (see H1).
+- Stream endpoint has no CSV branch (composer can't attach CSV today);
+  the panel's CSV answers land in a per-user `csv-skill` session.
+- Model picker UI + Tasks modal / slash-commands HIDE verdicts (§A2) —
+  still open; they live in `workspace.tsx`.
+- Uncalled backend endpoints (§C.1–4) — product call, not deleted.
+- iOS home-screen PNG (upload via GitHub web UI); black-C logo question
+  still open with Swapnil.

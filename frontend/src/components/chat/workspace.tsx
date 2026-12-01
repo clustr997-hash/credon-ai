@@ -44,7 +44,7 @@ import { AgentPanel, ScheduleDialog } from "./agent-panel";
 import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
-import { CredonAvatar, credonStatusText, loadCredonLook, saveCredonLook, type CredonLook } from "@/components/credon-avatar";
+import { CredonAvatar, credonStatusText } from "@/components/credon-avatar";
 import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
 import { SkillsPanel, type SkillId, type SkillRunRequest, type SkillRunResult } from "./skills-panel";
 import { OfflineBanner } from "./request-error";
@@ -154,6 +154,9 @@ export function Workspace() {
   /* ── skills: which named skill is running, and its last outcome ── */
   const [skillRunning, setSkillRunning] = useState<SkillId | null>(null);
   const [skillResult, setSkillResult] = useState<SkillRunResult | null>(null);
+  /* ── skill hint: timestamp of the assistant message whose
+   * metadata.suggested_skill chip the user dismissed (or ran). ── */
+  const [dismissedSkillHint, setDismissedSkillHint] = useState<number | null>(null);
   /* ── connectivity: the deleted chat page used to show the offline
    * notice; the live app needs one here instead. ── */
   const [isOnline, setIsOnline] = useState(() =>
@@ -194,10 +197,28 @@ export function Workspace() {
   const [memory, setMemory] = useState<MemoryProfile>({ name: "", role: "", subjects: "", language: "", notes: "" });
   const [agentFiles, setAgentFiles] = useState<WorkspaceFile[]>([]);
 
-  /* ── avatar ── */
+  /* ── avatar ──
+   * One avatar, one look (the cap — see credon-avatar.tsx). The ack key
+   * bumps on every send and is threaded to the just-sent user message,
+   * where the reaction chip lives; the header avatar never gets it. */
   const [avatarPanelOpen, setAvatarPanelOpen] = useState(false);
-  const [avatarLook, setAvatarLook] = useState<CredonLook>("classic");
   const [avatarAckKey, setAvatarAckKey] = useState(0);
+
+  /* ── floating header: get out of the way while reading ──
+   * The header floats (absolute) over the message list, so at 44px +
+   * status line it covered lines of text while scrolling — Swapnil's
+   * 22:11 screenshots show "Good luck, Sroth…" and "Coverage 0.70…"
+   * hidden behind the avatar pill. Once the list is scrolled down past
+   * the header's own height, the header collapses to a small
+   * low-opacity chip: the avatar scales down, the status line folds
+   * away, the side controls fade. Scroll back near the top — or start
+   * streaming, when the working state must be visible — and the full
+   * header comes back. Tap still opens Activity in both states, and
+   * the hamburger / settings pills stay reachable. Pure CSS + the
+   * list's own scroll event; no new dependencies. */
+  const HEADER_COLLAPSE_AT = 72;
+  const [headerCompact, setHeaderCompact] = useState(false);
+  const headerCompactRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -210,7 +231,6 @@ export function Workspace() {
   useEffect(() => {
     setCollapsed(localStorage.getItem("credon-sidebar") === "1");
     setVoiceReplies(localStorage.getItem("credon-voice") === "1");
-    setAvatarLook(loadCredonLook());
     setMemory(loadJson("credon-memory", memory));
 
     const guest = localStorage.getItem("credon-guest") === "1";
@@ -290,6 +310,34 @@ export function Workspace() {
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages]);
+
+  /* collapse the floating header once the reader has scrolled past it
+   * (see HEADER_COLLAPSE_AT above). rAF-throttled so a fast fling
+   * doesn't re-render every scroll event; state only flips when the
+   * compactness actually changes. */
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let raf = 0;
+    const onScroll = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const compact = el.scrollTop > HEADER_COLLAPSE_AT;
+        if (compact !== headerCompactRef.current) {
+          headerCompactRef.current = compact;
+          setHeaderCompact(compact);
+        }
+      });
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /* shortcuts */
   useEffect(() => {
@@ -458,26 +506,21 @@ export function Workspace() {
     return `![${prompt.slice(0, 60)}](${url})\n\n*Generated with Credon image — prompt: “${prompt}”*`;
   }
 
-  /* ── avatar: change Credon's look (from the panel, or by typing it) ── */
-  function applyAvatarLook(next: CredonLook) {
-    setAvatarLook(next);
-    saveCredonLook(next);
-    notify(
-      next === "classic"
-        ? "Credon is back to the classic look"
-        : `Credon is now wearing ${next === "shades" ? "sunglasses" : next}`
-    );
-  }
-
+  /* ── avatar look: there is exactly one look now (the cap). A "wear
+   * sunglasses / headphones" message is answered, not obeyed — no model
+   * call, no look switching, same as before for look commands. */
   function tryAvatarLookCommand(text: string): boolean {
     const lower = text.toLowerCase();
-    const wear = lower.match(/\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(sunglasses|headphones|cap)\b/);
-    if (wear) {
-      applyAvatarLook(wear[1] === "sunglasses" ? "shades" : wear[1] === "headphones" ? "headphones" : "cap");
+    if (/\bwear\s+(?:the\s+|a\s+)?cap\b/.test(lower)) {
+      notify("Credon is already wearing the cap — that's the one look.");
       return true;
     }
-    if (/\b(?:normal|default|classic)\s+look\b/.test(lower) || /\btake\s+(?:them|it|those)\s+off\b/.test(lower)) {
-      applyAvatarLook("classic");
+    if (
+      /\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(sunglasses|headphones)\b/.test(lower) ||
+      /\b(?:normal|default|classic)\s+look\b/.test(lower) ||
+      /\btake\s+(?:them|it|those)\s+off\b/.test(lower)
+    ) {
+      notify("Credon has one look now — the cap.");
       return true;
     }
     return false;
@@ -506,6 +549,67 @@ export function Workspace() {
     } finally {
       setSkillRunning(null);
     }
+  }
+
+  /* ── skill hint: the backend annotates a confident skill-intent match
+   * (metadata.suggested_skill) on the chat answer. Until now nothing read
+   * it, so a clear "exam prep" message got a plain chat answer and the
+   * skill waited for a manual form fill (decision audit #1). Show one
+   * dismissible chip above the composer offering to run that skill as an
+   * Agent job, using the user's own message as the goal. Agent-mode
+   * skills only — Refinery has its own panel and CSV already auto-routes
+   * in chat, so neither gets a chip. */
+  const SKILL_HINT_MAP: Record<string, { id: SkillId; label: string }> = {
+    "exam-prep": { id: "exam-prep", label: "Exam prep" },
+    "research-report": { id: "research", label: "Research report" },
+    "build-tool": { id: "build-tool", label: "Build a tool" },
+    "expense-calculator": { id: "expense-calculator", label: "Expense calculator" },
+    "deep-research": { id: "deep-research", label: "Deep research" },
+    "code-review": { id: "code-review", label: "Code review" },
+    "test-writer": { id: "test-writer", label: "Test writer" },
+    "security-audit": { id: "security-audit", label: "Security audit" },
+  };
+
+  function renderSkillHint() {
+    if (streaming || skillRunning) return null;
+    const lastAssistant = [...messages]
+      .reverse()
+      .find((m) => m.role === "assistant" && !m.streaming && !m.error);
+    if (!lastAssistant || dismissedSkillHint === lastAssistant.timestamp) return null;
+    const hint = lastAssistant.metadata?.suggested_skill as
+      | { skill?: string; mode?: string }
+      | undefined;
+    if (!hint || hint.mode !== "agent" || typeof hint.skill !== "string") return null;
+    const mapped = SKILL_HINT_MAP[hint.skill];
+    if (!mapped) return null;
+    const lastUser = [...messages].reverse().find((m) => m.role === "user" && m.text.trim());
+    if (!lastUser) return null;
+    const run = () => {
+      setDismissedSkillHint(lastAssistant.timestamp);
+      void handleRunSkill({ skill: mapped.id, goal: `${mapped.label}: ${lastUser.text.trim()}`, context: "" });
+    };
+    return (
+      <div className="px-4 pb-2">
+        <div className="flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-[13px] text-[var(--text)]">
+          <span className="min-w-0 flex-1 truncate">This looks like {mapped.label} — run it as a skill?</span>
+          <button
+            type="button"
+            onClick={run}
+            className="shrink-0 rounded-lg bg-[var(--accent)] px-2.5 py-1 font-semibold text-white"
+          >
+            Run skill
+          </button>
+          <button
+            type="button"
+            onClick={() => setDismissedSkillHint(lastAssistant.timestamp)}
+            aria-label="Dismiss"
+            className="shrink-0 rounded-lg px-2 py-1 text-[var(--text-faint)]"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+    );
   }
 
   async function send(rawText?: string, opts: { feedbackNote?: string; forceMode?: ChatMode } = {}) {
@@ -761,7 +865,12 @@ export function Workspace() {
             patch({ sources: event.sources ?? [], confidence: event.confidence });
             break;
           case "token":
-            setStage(null);
+            // Tokens flowing IS the writing phase: keep the stage on
+            // "generating" so the header status reads "Writing your
+            // answer…" and the Activity timeline keeps a live step —
+            // the old setStage(null) here dropped the status back to a
+            // generic "working" for the whole answer.
+            setStage("generating");
             patch({ text: String(event.content ?? "") });
             break;
           case "done":
@@ -978,6 +1087,10 @@ export function Workspace() {
             break;
           }
           case "step_start":
+            // The agent run is past planning once a step starts: move the
+            // live stage (header status + Activity timeline) to Thinking
+            // so it doesn't sit on "Planning…" for the whole run.
+            setStage("thinking");
             setMessages((prev) => {
               const next = [...prev];
               const idx = next.findIndex((m) => m.streaming);
@@ -1307,6 +1420,12 @@ export function Workspace() {
     notify(`${fresh.length} tasks saved — find them in the sidebar`);
   }
 
+  /* Full header at the top of the list, or whenever Credon is working
+   * (the working state must stay visible). Collapsed to the small chip
+   * only while the user is scrolled down reading and nothing is
+   * streaming. */
+  const headerFull = !headerCompact || streaming;
+
   const displayName = isGuest ? "" : user?.displayName || memory.name || "";
   const OWNER_EMAIL = process.env.NEXT_PUBLIC_OWNER_EMAIL || "";
   const isOwner = !isGuest && Boolean(user?.email) && user!.email!.toLowerCase() === OWNER_EMAIL.toLowerCase();
@@ -1334,6 +1453,10 @@ export function Workspace() {
   }
 
   const lastMessage = messages[messages.length - 1];
+  /* The reaction chip lives on the just-sent user message: only the
+   * latest user message gets the current ackKey; every earlier one gets
+   * 0, so exactly one chip ever shows. */
+  const lastUserIndex = messages.map((m) => m.role).lastIndexOf("user");
 
   /* ── avatar panel: only real activity from this session ──
    * The live run itself is shown by the panel's timeline (from the
@@ -1427,10 +1550,27 @@ export function Workspace() {
           controls are small blurred pills so they stay legible over
           scrolling messages without becoming a bar again.
           ONE Credon: avatar top-middle, live status line under it, tap
-          opens Activity. No per-message avatars anywhere. */}
+          opens Activity. No per-message avatars anywhere. The button is
+          ONE mount — the live bundle was audited for the 4-avatar bug
+          (22:22 screenshots): the workspace chunk mounts exactly one
+          44px header avatar, and no loop in the tree can produce four,
+          so the copies were a paint artefact of this button, the only
+          element that combined backdrop-filter blur with an infinitely
+          animating child. The button now has a solid background and NO
+          backdrop-filter, and the look picker (the only 4-avatar render
+          in the app) is deleted, so there is no longer any path — DOM or
+          paint — to four avatars.
+          READING MODE: once the list is scrolled down past 72px the
+          header collapses to a small low-opacity chip (avatar scaled
+          to ~27px, status line folded away, side pills faded) so it
+          never covers message text while scrolling; it springs back
+          to full size at the top of the list or while streaming. Only
+          the inner visuals shrink — the button itself keeps its full
+          48px hit area in both states, so the tap target never drops
+          below 44px. Tap still opens Activity in both states. */}
         <header className="pointer-events-none absolute inset-x-0 top-0 z-30 px-3 py-2">
           <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
-            <div className="pointer-events-auto flex items-center justify-start pt-2">
+            <div className={`pointer-events-auto flex items-center justify-start pt-2 transition-opacity duration-300 ${headerFull ? "" : "opacity-60"}`}>
               <button
                 onClick={() => setMobileOpen(true)}
                 aria-label="Open menu"
@@ -1444,20 +1584,31 @@ export function Workspace() {
             </div>
             <button
               onClick={() => setAvatarPanelOpen(true)}
-              aria-label="Credon — tap to see activity and change look"
-              title="Credon — activity & look"
-              className="pointer-events-auto flex min-w-0 flex-col items-center gap-0.5 rounded-2xl px-3 pb-1 pt-1 transition-colors hover:bg-white/[0.05]"
-              style={{ background: "color-mix(in srgb, var(--surface) 72%, transparent)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
+              aria-label="Credon — tap to see activity"
+              title="Credon — activity"
+              className="pointer-events-auto flex min-h-[48px] min-w-[48px] items-center justify-center rounded-2xl px-3 pb-1 pt-1 transition-colors hover:bg-white/[0.05]"
+              style={{ background: "var(--surface)" }}
             >
-              <CredonAvatar size={44} thinking={streaming} look={avatarLook} ackKey={avatarAckKey} />
+              {/* The scale lives on this inner wrapper, never on the
+                button: the visuals shrink to 0.62 when collapsed while
+                the button keeps its full 48px hit area, so tapping
+                Activity always lands on a >=44px target. No
+                backdrop-filter here (see the 4-avatar note above):
+                solid surface, so the compositor has no backdrop to
+                sample around the animating avatar. */}
               <span
-                className="max-w-[62vw] truncate text-center text-[11.5px]"
-                style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
+                className={`flex origin-top flex-col items-center gap-0.5 transition-all duration-300 ease-out ${headerFull ? "scale-100 opacity-100" : "scale-[0.62] opacity-80"}`}
               >
-                {credonStatusText(stage, streaming)}
+                <CredonAvatar size={44} thinking={streaming} />
+                <span
+                  className={`max-w-[62vw] truncate overflow-hidden text-center text-[11.5px] transition-all duration-300 ${headerFull ? "max-h-5 opacity-100" : "max-h-0 opacity-0"}`}
+                  style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
+                >
+                  {credonStatusText(stage, streaming)}
+                </span>
               </span>
             </button>
-            <div className="pointer-events-auto flex items-center justify-end gap-1.5 pt-2">
+            <div className={`pointer-events-auto flex items-center justify-end gap-1.5 pt-2 transition-opacity duration-300 ${headerFull ? "" : "opacity-60"}`}>
               {!backendReachable() && directAvailable() && (
                 <span className="hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "color-mix(in srgb, var(--surface-2) 85%, transparent)", color: "var(--text-faint)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }} title="Credon engine offline — answering via the model network">
                   <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
@@ -1495,6 +1646,7 @@ export function Workspace() {
                     message={message}
                     index={index}
                     streaming={streaming}
+                    ackKey={message.role === "user" && index === lastUserIndex ? avatarAckKey : 0}
                     onRegenerate={!message.streaming && index === messages.length - 1 && message.role === "assistant" ? regenerate : undefined}
                     onFeedback={!message.streaming ? giveFeedback : undefined}
                     onSuggestion={(s) => void send(s)}
@@ -1521,6 +1673,8 @@ export function Workspace() {
             <OfflineBanner />
           </div>
         )}
+
+        {renderSkillHint()}
 
         <Composer
           value={query}
@@ -1619,8 +1773,6 @@ export function Workspace() {
       <AvatarPanel
         open={avatarPanelOpen}
         onClose={() => setAvatarPanelOpen(false)}
-        look={avatarLook}
-        onSelectLook={applyAvatarLook}
         status={credonStatusText(stage, streaming)}
         working={streaming}
         activity={avatarActivity}

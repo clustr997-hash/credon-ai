@@ -7,11 +7,51 @@ from fastapi import APIRouter, File, Form, UploadFile
 from pydantic import BaseModel
 
 from app.services.knowledge_store import ingest_knowledge_text, detect_query_subject
+from app.services import ocr as ocr_client
 from app.services.ocr_ingest import extract_text_from_pdf_bytes, ocr_image_bytes
 from app.services.image_vision import describe_image_bytes
 
 router = APIRouter()
 IngestResponse = dict[str, Any]
+
+
+def _extract_pdf_with_ocr_fallback(raw: bytes) -> tuple[dict[str, Any], bool, str | None]:
+    """Extract PDF text, with OCR as a fallback when the flag is ON.
+
+    Returns ``(parsed, ocr_attempted, ocr_error)`` where ``parsed`` has the
+    usual ``{"text", "method", "chars"}`` shape.
+
+    Flag OFF: exactly today's behaviour — ``extract_text_from_pdf_bytes``
+    as before (on the Render native image the Tesseract step inside it is
+    inert because no binary exists, so the honest failure path is
+    unchanged). No new network calls.
+    Flag ON + ``tesseract`` engine: same call — the local Tesseract
+    page-OCR step inside it is the engine.
+    Flag ON + ``ocr_space`` engine: text-only extraction first, then the
+    OCR.space cloud client; its text flows into the same ``parsed`` shape
+    so callers store it exactly like extracted text.
+    """
+    if ocr_client.is_ocr_enabled() and ocr_client.ocr_engine_name() == "ocr_space":
+        parsed = ocr_client.extract_pdf_text_only(raw)
+        if parsed["text"]:
+            return parsed, False, None
+        result = ocr_client.ocr_pdf(raw)
+        if result["text"].strip():
+            return (
+                {"text": result["text"], "method": "pdf_ocr_space", "chars": len(result["text"])},
+                True,
+                None,
+            )
+        return parsed, True, result.get("error")
+    return extract_text_from_pdf_bytes(raw), False, None
+
+
+def _ocr_failure_note(ocr_attempted: bool, ocr_error: str | None) -> str:
+    """Extra honest detail for the failure message when OCR was tried."""
+    if not ocr_attempted:
+        return ""
+    detail = f" OCR was attempted but found no readable text.{f' ({ocr_error})' if ocr_error else ''}"
+    return detail
 
 
 # ── Pydantic models for structured ingest ────────────────────────
@@ -53,7 +93,7 @@ async def ingest_pdf(
     semester: str = Form(""),
 ) -> IngestResponse:
     raw = await file.read()
-    parsed = extract_text_from_pdf_bytes(raw)
+    parsed, ocr_attempted, ocr_error = _extract_pdf_with_ocr_fallback(raw)
     parsed_tags = [tag.strip().lower() for tag in tags.split(",") if tag.strip()]
     normalized_source_type = source_type.strip().lower() or "pdf"
 
@@ -61,10 +101,13 @@ async def ingest_pdf(
         # Honest failure: do NOT store a placeholder sentence as knowledge.
         # A scanned/image-based PDF has no extractable text here (no
         # Tesseract OCR binary on the free tier), and pretending otherwise
-        # pollutes retrieval with fake content.
+        # pollutes retrieval with fake content. When the OCR flag is on and
+        # OCR was attempted, say so — the failure is still honest, just
+        # with more information about what was tried.
         message = (
             f"No readable text could be extracted from {file.filename or 'document.pdf'}. "
             "It is probably a scanned or image-based file — try a text-based PDF."
+            f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
         )
         return {
             "ok": False,
@@ -94,6 +137,9 @@ async def ingest_pdf(
         "filename": file.filename,
         "document_id": document_id,
         "extract_method": parsed["method"],
+        # OCR text when OCR produced it (lets a later frontend change feed
+        # it into the chat's document_context); "" for plain text PDFs.
+        "ocr_text": parsed["text"] if parsed["method"].startswith("pdf_ocr") else "",
         "chars": parsed["chars"],
         **stats,
     }
@@ -108,7 +154,17 @@ async def ingest_image(
     # OCR first: on the free tier there is no Tesseract binary and no vision
     # model, so most images yield no text — say so honestly instead of
     # storing a placeholder sentence or a Brain-guessed description.
-    ocr_text = ocr_image_bytes(raw)
+    # Flag OFF: exactly today's call (local Tesseract if a binary exists,
+    # "" on Render). Flag ON + ocr_space engine: the cloud client instead.
+    ocr_attempted = False
+    ocr_error: str | None = None
+    if ocr_client.is_ocr_enabled() and ocr_client.ocr_engine_name() == "ocr_space":
+        ocr_attempted = True
+        result = ocr_client.ocr_image(raw)
+        ocr_text = result["text"]
+        ocr_error = result.get("error")
+    else:
+        ocr_text = ocr_image_bytes(raw)
     if ocr_text.strip():
         document_id = f"img-{uuid4().hex[:10]}"
         stats = ingest_knowledge_text(
@@ -125,7 +181,7 @@ async def ingest_image(
             "chars": len(ocr_text),
             "image_context": "",
             "ocr_text": ocr_text,
-            "vision_method": "ocr_only",
+            "vision_method": "ocr_space" if ocr_attempted else "ocr_only",
             "vision_warning": "",
             **stats,
         }
@@ -158,6 +214,7 @@ async def ingest_image(
     message = (
         f"No readable text could be extracted from {file.filename or 'image'}. "
         "Text extraction from images needs Tesseract OCR, which is not installed on this deployment."
+        f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
     )
     return {
         "ok": False,
@@ -258,12 +315,13 @@ async def ingest_pdf_academic(
 ) -> IngestResponse:
     """Ingest PDF with academic metadata — subject, tags, source type."""
     raw = await file.read()
-    parsed = extract_text_from_pdf_bytes(raw)
+    parsed, ocr_attempted, ocr_error = _extract_pdf_with_ocr_fallback(raw)
 
     if not parsed["text"]:
         message = (
             f"No readable text could be extracted from {file.filename or 'document.pdf'}. "
             "It is probably a scanned or image-based file — try a text-based PDF."
+            f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
         )
         return {
             "ok": False,
@@ -293,6 +351,7 @@ async def ingest_pdf_academic(
         "filename": file.filename,
         "document_id": document_id,
         "extract_method": parsed["method"],
+        "ocr_text": parsed["text"] if parsed["method"].startswith("pdf_ocr") else "",
         "detected_subject": detected_subject,
         "source_type": source_type,
         "tags": tag_list,

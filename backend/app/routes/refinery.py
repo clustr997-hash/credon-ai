@@ -244,53 +244,123 @@ def _thing_key(thing: str) -> str:
     return " ".join(sorted(words))
 
 
-def _find_contradictions(answers: list[dict[str, str]]) -> list[dict[str, Any]]:
-    """Flag when two answers give different numbers for the same context.
+# A number only counts as a claim when it quantifies a noun: "3 types of
+# joins", "5 candidate keys". A bare number merely appearing near a word
+# is not a claim — "Question 3 asks about joins", "Score: 4/4" and "2
+# tables" say nothing about how many joins there are.
+_QUANTITY_RE = re.compile(
+    r"\b(\d[\d,]*\.?\d*)\s+"
+    r"(?:(types?|kinds?|forms?|ways|methods?)\s+of\s+)?"
+    r"([A-Za-z][a-z\-]{1,30}(?:\s+[A-Za-z][a-z\-]{1,30})?)"
+)
+# Words that, right before a number, mean it is a label, not a quantity
+# ("Question 3", "Step 2", "Score: 4/4" never reaches here — "/" breaks
+# the pattern — but "Table 3" and "Example 2" do need this guard).
+_QUANTITY_PREFIX_DENY = {
+    "question", "q", "step", "part", "chapter", "section", "page", "score",
+    "marks", "mark", "exercise", "example", "fig", "figure", "table", "no",
+    "number", "item", "point", "rule", "case",
+}
+# A verb right after the number means the "noun" is not one ("3 asks
+# about joins" is a sentence, not a quantity).
+_QUANTITY_NOUN_DENY = {
+    "asks", "says", "means", "is", "was", "are", "were", "has", "have",
+    "shows", "gives", "takes", "makes", "uses", "needs", "should", "will",
+    "would", "can", "could", "may", "might", "must", "shall", "let", "get",
+    "got", "go", "goes", "come", "comes",
+}
 
-    Conservative: same context = at least 2 shared content words in the
-    40-char window around the number. Labelled 'possible' — the user checks.
+
+def _quantity_key(noun: str) -> str:
+    """Normalise a quantified noun to its content words, singularised:
+    'types of joins' -> 'join', 'candidate keys' -> 'candidate key', so
+    the same claim in different words still groups together."""
+    words = []
+    for w in _words(noun):
+        if w in _STOPWORDS:
+            continue
+        if w in {"type", "types", "kind", "kinds", "form", "forms", "way", "ways", "method", "methods"}:
+            continue
+        if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+            w = w[:-1]
+        words.append(w)
+    return " ".join(words[:2])
+
+
+def _norm_number(raw: str) -> str:
+    """'4,000' -> '4000', '4.0' -> '4' — same value, one spelling."""
+    try:
+        return "%g" % float(raw.replace(",", ""))
+    except ValueError:
+        return raw.strip()
+
+
+def _find_contradictions(answers: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Flag when two answers give different numbers for the same thing.
+
+    Only quantified nouns count: the number must directly quantify a noun
+    ("3 types of joins" vs "4 joins"), and the flag is one per thing,
+    listing every value each source gave. The old rule compared any two
+    numbers whose 40-char windows shared words, which counted occurrences
+    instead of claims — one DBMS run flagged 'joins sql' twice (3 vs 4
+    AND 2 vs 4) for a single disagreement. Labelled 'possible' — the user
+    checks. When one source gives two numbers for the same thing, the note
+    says so plainly: that answer is inconsistent on the point.
     """
     out: list[dict[str, Any]] = []
-    numbered: list[dict[str, Any]] = []
+    by_thing: dict[str, dict[str, list[str]]] = {}
     for ans in answers:
-        for m in re.finditer(r"\b\d[\d,]*\.?\d*\b", ans["text"]):
-            window = ans["text"][max(0, m.start() - 40): m.end() + 40]
-            # The number itself must not be part of the context, or two
-            # different numbers would never share one.
-            ctx = {
-                w for w in _words(window)
-                if len(w) >= 3 and w not in _STOPWORDS and w != m.group(0).lower()
-            }
-            if len(ctx) < 2:
+        for m in _QUANTITY_RE.finditer(ans["text"]):
+            raw_value = m.group(1)
+            # A year is not a quantity.
+            if re.fullmatch(r"(19|20)\d\d", raw_value.replace(",", "")):
                 continue
-            numbered.append({
-                "source": ans["source"], "value": m.group(0),
-                "ctx": ctx, "context": window.strip()[:120],
-            })
-    # Pairwise: two numbers from different sources contradict when their
-    # windows share at least 2 content words. (Grouping by a fixed key
-    # missed real disagreements whenever the surrounding words differed.)
-    seen_pairs: set[tuple[str, str, str]] = set()
-    for i, a in enumerate(numbered):
-        for b in numbered[i + 1:]:
-            if a["source"] == b["source"] or a["value"] == b["value"]:
+            before = re.search(r"([A-Za-z]+)\s*$", ans["text"][:m.start()])
+            if before and before.group(1).lower() in _QUANTITY_PREFIX_DENY:
                 continue
-            shared = sorted(a["ctx"] & b["ctx"])
-            if len(shared) < 2 or len(out) >= 5:
+            noun = m.group(3)
+            first_word = noun.split()[0].lower() if noun.split() else ""
+            if first_word in _QUANTITY_NOUN_DENY:
                 continue
-            pair_key = (a["value"], b["value"], " ".join(shared[:3]))
-            if pair_key in seen_pairs:
+            key = _quantity_key(noun)
+            if not key:
                 continue
-            seen_pairs.add(pair_key)
-            out.append({
-                "kind": "number",
-                "claim": f"Different numbers for '{' '.join(shared[:3])}'",
-                "values": [
-                    {"source": a["source"], "value": a["value"]},
-                    {"source": b["source"], "value": b["value"]},
-                ],
-                "note": "Possible contradiction — the answers disagree here. Check the originals before trusting either number.",
-            })
+            value = _norm_number(raw_value)
+            per_source = by_thing.setdefault(key, {})
+            vals = per_source.setdefault(ans["source"], [])
+            if value not in vals:
+                vals.append(value)
+    for key, per_source in by_thing.items():
+        if len(per_source) < 2 or len(out) >= 5:
+            continue
+        all_values = {v for vals in per_source.values() for v in vals}
+        if len(all_values) < 2:
+            continue
+        values = [
+            {"source": src, "value": ", ".join(vals)}
+            for src, vals in per_source.items()
+        ]
+        inconsistent = [src for src, vals in per_source.items() if len(vals) > 1]
+        if inconsistent:
+            detail = ", ".join(
+                f"{src}: {', '.join(per_source[src])}" for src in inconsistent
+            )
+            note = (
+                "Possible contradiction — the answers disagree here. "
+                f"{' and '.join(inconsistent)} "
+                f"{'gives' if len(inconsistent) == 1 else 'give'} more than one number "
+                f"for this ({detail}), so "
+                f"{'that answer is' if len(inconsistent) == 1 else 'those answers are'} "
+                "inconsistent on this point. Check the originals before trusting any of these numbers."
+            )
+        else:
+            note = "Possible contradiction — the answers disagree here. Check the originals before trusting either number."
+        out.append({
+            "kind": "number",
+            "claim": f"Different numbers for '{key}'",
+            "values": values,
+            "note": note,
+        })
 
     # Named values: "the capital of France is Paris" vs "... is Lyon".
     # Same claim shape = same thing key (e.g. "capital france"); different

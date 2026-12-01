@@ -10,21 +10,44 @@ import { getLiveApiBase } from "@/lib/api";
  * Wiring (coordinator): render <SkillsPanel onRunSkill={...} ... /> where
  * skills should be offered (e.g. the empty state / a Skills tab).
  *  - onRunSkill({ skill, goal, context }) is called for exam-prep,
- *    research, build-tool and expense-calculator. Wire it to the existing agent run
+ *    research, build-tool, expense-calculator, deep-research, code-review,
+ *    test-writer and security-audit. Wire it to the existing agent run
  *    (POST /api/v1/agent/run, guest works with user_id only) — the
  *    goal strings are shaped so the agent's forced exam-prep plan and
  *    file writing kick in. The agent's own progress shows in chat;
  *    feed the outcome back via `runningSkill` / `lastResult` so the
  *    card shows the honest result (including "couldn't generate" when
- *    no model is live) instead of spinning forever.
+ *    no model is live) instead of spinning forever. The code skills and
+ *    deep-research NEED a working model key and say so on their cards.
  *  - The Refinery runs inside this panel: it POSTs to
  *    /api/v1/refinery/run and renders the critique + best answer inline.
  *    It works without a model (rules judge) and says so.
+ *  - The CSV summariser also runs inside this panel: it POSTs the file
+ *    text as document_context to POST /api/v1/chat (the csv-summarizer
+ *    skill's real route — see backend/app/skills/csv-summarizer/SKILL.md)
+ *    and renders the stats inline. It works without a model (pure
+ *    stdlib stats) and says so. Its answers land in a per-user
+ *    "csv-skill" chat session, not the current one.
+ *
+ * In/Out contracts: every card's In:/Out: lines are copied from the same
+ * skill's SKILL.md frontmatter (backend/app/skills/<name>/SKILL.md) —
+ * one source of truth by hand. If you change a frontmatter inputs/outputs
+ * line, change the matching string in SKILLS below, and vice versa.
  *
  * No new dependencies. Theme-aware via the app CSS variables.
  */
 
-export type SkillId = "exam-prep" | "research" | "build-tool" | "expense-calculator" | "refinery";
+export type SkillId =
+  | "exam-prep"
+  | "research"
+  | "build-tool"
+  | "expense-calculator"
+  | "refinery"
+  | "deep-research"
+  | "code-review"
+  | "test-writer"
+  | "security-audit"
+  | "csv-summarizer";
 
 export type SkillRunRequest = {
   skill: SkillId;
@@ -108,6 +131,41 @@ const SKILLS: {
     input: "One question + your intent + 2–6 answers pasted from other AIs",
     output: "Critique of each answer, scores 0–1 vs your intent, one best answer",
   },
+  {
+    id: "deep-research",
+    title: "Deep research",
+    glyph: "◎",
+    input: "A topic or question",
+    output: "Cited synthesis, claim-by-claim sources + couldn't-verify list",
+  },
+  {
+    id: "code-review",
+    title: "Code review",
+    glyph: "⌗",
+    input: "Pasted code (+ language, optional)",
+    output: "Bug list + security notes + concrete fixes",
+  },
+  {
+    id: "test-writer",
+    title: "Test writer",
+    glyph: "✓",
+    input: "Pasted code or a function to test",
+    output: "Test files + a run report (pass/fail)",
+  },
+  {
+    id: "security-audit",
+    title: "Security audit",
+    glyph: "⚿",
+    input: "Pasted code (+ what it does, optional)",
+    output: "Vulnerability list with severity + concrete fixes",
+  },
+  {
+    id: "csv-summarizer",
+    title: "CSV summariser",
+    glyph: "▦",
+    input: "An attached CSV file (its text)",
+    output: "Row/column counts + per-column stats + a short summary",
+  },
 ];
 
 function scoreColor(score: number): string {
@@ -127,6 +185,17 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
   /* expense-calculator input */
   const [expenses, setExpenses] = useState("");
 
+  /* code-review / test-writer / security-audit input (shared paste box —
+   * one skill is open at a time, so one box is enough) */
+  const [codeText, setCodeText] = useState("");
+
+  /* csv-summarizer inputs + inline result (runs in-panel, not via agent) */
+  const [csvFileName, setCsvFileName] = useState("");
+  const [csvText, setCsvText] = useState("");
+  const [csvRunning, setCsvRunning] = useState(false);
+  const [csvError, setCsvError] = useState<string | null>(null);
+  const [csvResult, setCsvResult] = useState<string | null>(null);
+
   /* refinery inputs */
   const [question, setQuestion] = useState("");
   const [intent, setIntent] = useState("");
@@ -139,7 +208,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
   const [refResult, setRefResult] = useState<RefineryResponse | null>(null);
   const [copied, setCopied] = useState(false);
 
-  function runAgentSkill(skill: Exclude<SkillId, "refinery">) {
+  function runAgentSkill(skill: Exclude<SkillId, "refinery" | "csv-summarizer">) {
     if (disabled) return;
     if (skill === "exam-prep") {
       if (!topic.trim()) return;
@@ -154,6 +223,34 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
         skill,
         goal: `Research report: ${topic.trim()}. Write a sourced report with a clear couldn't-verify list for claims that could not be confirmed from sources.`,
         context: "",
+      });
+    } else if (skill === "deep-research") {
+      if (!topic.trim()) return;
+      onRunSkill({
+        skill,
+        goal: `Deep research: ${topic.trim()}. Research this in depth across several independent sources, compare what they agree and disagree on, cite every claim, and list what could not be verified.`,
+        context: "",
+      });
+    } else if (skill === "code-review") {
+      if (!codeText.trim()) return;
+      onRunSkill({
+        skill,
+        goal: `Code review: review the code below for bugs, logic errors, and security issues, and give a concrete fix for each finding, ranked by impact. Review only — do not run the code.`,
+        context: codeText.trim(),
+      });
+    } else if (skill === "test-writer") {
+      if (!codeText.trim()) return;
+      onRunSkill({
+        skill,
+        goal: `Write tests for the code below: unit tests covering the main paths and edge cases, as files in the workspace, run them, and give a short run report (pass/fail counts). If a test fails because the code is buggy, say so and point at the bug — do not quietly weaken the test.`,
+        context: codeText.trim(),
+      });
+    } else if (skill === "security-audit") {
+      if (!codeText.trim()) return;
+      onRunSkill({
+        skill,
+        goal: `Security audit the code below: list vulnerabilities with severity (high/medium/low) and a concrete fix for each. Audit only — do not exploit anything and do not run attacks. Say plainly what the audit did not cover.`,
+        context: codeText.trim(),
       });
     } else if (skill === "expense-calculator") {
       // Entry point, not a calculator: the Agent builds it as working
@@ -172,6 +269,48 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
         goal: `Build a small tool: ${toolDesc.trim()}. Write the working code as files in the workspace, run it, and give a short run report showing what it does and that it works.`,
         context: "",
       });
+    }
+  }
+
+  async function runCsvSkill() {
+    // Real call, no model: the file text rides as document_context to
+    // POST /api/v1/chat, and the backend's csv-summarizer branch answers
+    // with real column stats from the file itself. Runs in the panel's
+    // own "csv-skill" session so it never pollutes the current chat.
+    if (!csvText.trim() || csvRunning) return;
+    setCsvRunning(true);
+    setCsvError(null);
+    setCsvResult(null);
+    try {
+      const base = await getLiveApiBase();
+      const res = await fetch(`${base}/api/v1/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: userId,
+          session_id: "csv-skill",
+          query: `Summarise this CSV file (${csvFileName || "data.csv"})`,
+          language: "auto",
+          use_web: false,
+          deep_think: false,
+          document_context: csvText.slice(0, 12000),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(String(data.detail || `CSV summary failed (${res.status})`));
+      const answer = String(data.answer || "").trim();
+      if (!answer) throw new Error("No summary came back — try again.");
+      setCsvResult(answer);
+    } catch (err) {
+      // No model is involved here, so a failure means the engine is
+      // unreachable or the file didn't parse — say which.
+      setCsvError(
+        err instanceof Error
+          ? err.message
+          : "The Credon engine couldn't be reached. Try again in a moment."
+      );
+    } finally {
+      setCsvRunning(false);
     }
   }
 
@@ -546,6 +685,158 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                               ))}
                             </div>
                           </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {skill.id === "deep-research" && (
+                    <div className="flex flex-col gap-2">
+                      <input
+                        value={topic}
+                        onChange={(e) => setTopic(e.target.value)}
+                        placeholder="Topic — e.g. How do LLMs actually learn from data?"
+                        className="rounded-lg border px-3 py-2 text-[13px] outline-none"
+                        style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                      />
+                      <button
+                        onClick={() => runAgentSkill("deep-research")}
+                        disabled={disabled || isRunning || !topic.trim()}
+                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        style={{ background: "var(--accent)", color: "#fff" }}
+                      >
+                        {isRunning ? "Running…" : "Research in depth"}
+                      </button>
+                      <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                        Runs through Agent mode — it needs a working model key to compare sources and write the
+                        synthesis, and will say so instead of faking it if none is live.
+                      </p>
+                    </div>
+                  )}
+
+                  {skill.id === "code-review" && (
+                    <div className="flex flex-col gap-2">
+                      <textarea
+                        value={codeText}
+                        onChange={(e) => setCodeText(e.target.value)}
+                        placeholder="Paste your code here — e.g. a Python function that isn't working right"
+                        rows={5}
+                        className="resize-y rounded-lg border px-3 py-2 font-mono text-[12.5px] outline-none"
+                        style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                      />
+                      <button
+                        onClick={() => runAgentSkill("code-review")}
+                        disabled={disabled || isRunning || !codeText.trim()}
+                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        style={{ background: "var(--accent)", color: "#fff" }}
+                      >
+                        {isRunning ? "Running…" : "Review my code"}
+                      </button>
+                      <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                        Runs through Agent mode — it needs a working model key to read the code, and will say so
+                        instead of faking a review if none is live. Your code is reviewed only, never run.
+                      </p>
+                    </div>
+                  )}
+
+                  {skill.id === "test-writer" && (
+                    <div className="flex flex-col gap-2">
+                      <textarea
+                        value={codeText}
+                        onChange={(e) => setCodeText(e.target.value)}
+                        placeholder="Paste the code or function to test"
+                        rows={5}
+                        className="resize-y rounded-lg border px-3 py-2 font-mono text-[12.5px] outline-none"
+                        style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                      />
+                      <button
+                        onClick={() => runAgentSkill("test-writer")}
+                        disabled={disabled || isRunning || !codeText.trim()}
+                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        style={{ background: "var(--accent)", color: "#fff" }}
+                      >
+                        {isRunning ? "Running…" : "Write the tests"}
+                      </button>
+                      <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                        Runs through Agent mode — it needs a working model key to write and run the tests, and will
+                        say so instead of faking test files or a run report if none is live.
+                      </p>
+                    </div>
+                  )}
+
+                  {skill.id === "security-audit" && (
+                    <div className="flex flex-col gap-2">
+                      <textarea
+                        value={codeText}
+                        onChange={(e) => setCodeText(e.target.value)}
+                        placeholder="Paste the code to audit — and what it does, if that helps"
+                        rows={5}
+                        className="resize-y rounded-lg border px-3 py-2 font-mono text-[12.5px] outline-none"
+                        style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                      />
+                      <button
+                        onClick={() => runAgentSkill("security-audit")}
+                        disabled={disabled || isRunning || !codeText.trim()}
+                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        style={{ background: "var(--accent)", color: "#fff" }}
+                      >
+                        {isRunning ? "Running…" : "Audit this code"}
+                      </button>
+                      <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                        Audit only — nothing is exploited and no attacks are run. Needs a working model key through
+                        Agent mode, and will say so instead of faking an audit if none is live.
+                      </p>
+                    </div>
+                  )}
+
+                  {skill.id === "csv-summarizer" && (
+                    <div className="flex flex-col gap-2">
+                      <label
+                        className="cursor-pointer rounded-lg border px-3 py-2 text-center text-[13px] font-medium"
+                        style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                      >
+                        {csvFileName ? `📄 ${csvFileName}` : "Choose a CSV file…"}
+                        <input
+                          type="file"
+                          accept=".csv,text/csv"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            setCsvFileName(file.name);
+                            setCsvError(null);
+                            setCsvResult(null);
+                            void file
+                              .text()
+                              .then((t) => setCsvText(t))
+                              .catch(() => setCsvError("Couldn't read that file in this browser."));
+                          }}
+                        />
+                      </label>
+                      <button
+                        onClick={() => void runCsvSkill()}
+                        disabled={disabled || csvRunning || !csvText.trim()}
+                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        style={{ background: "var(--accent)", color: "#fff" }}
+                      >
+                        {csvRunning ? "Summarising…" : "Summarise CSV"}
+                      </button>
+                      <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                        No model needed — Credon reads the file and computes real stats (rows, columns, ranges,
+                        averages, most common values). Nothing is invented; a file that isn't a table gets an honest
+                        error instead of fake numbers.
+                      </p>
+                      {csvError && (
+                        <div className="rounded-lg px-3 py-2 text-[12.5px]" style={{ background: "var(--surface-2)", color: "#dc2626" }}>
+                          {csvError}
+                        </div>
+                      )}
+                      {csvResult && (
+                        <div
+                          className="whitespace-pre-wrap rounded-xl border p-3 text-[12.5px] leading-relaxed"
+                          style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                        >
+                          {csvResult}
                         </div>
                       )}
                     </div>

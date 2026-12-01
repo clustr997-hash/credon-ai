@@ -14,11 +14,18 @@ import { useEffect, useId, useState } from "react";
  * and warm blush cheeks. The logo mark itself (logo.tsx, header brand,
  * favicon) is untouched; this is the character, not the brand tile.
  *
+ * ONE LOOK: the cap. Swapnil asked for one hairstyle, not four variants,
+ * so the cap is the single canonical look everywhere — header, panel,
+ * message chip, landing. There is no look picker and no look switching
+ * any more; any stored look from before migrates to the cap. The cap is
+ * drawn as an overlay on the character: a dark dome with a sheen and a
+ * crisp edge, a centre button, and a warm brim.
+ *
  * Pure layered SVG + CSS, no image files, no new dependencies, so it
  * loads instantly on a phone and stays crisp at every size (26px message
  * avatar, 30px header, 56px panel, 68px empty state).
  *
- * Behaviours (unchanged from the flat-mark version):
+ * Behaviours:
  * - Persistent animated presence: gentle idle bob + the eyes blink.
  * - Working scene instead of a spinner: while working, Credon lifts a
  *   touch and sits at a little laptop, typing — its little arms bob on
@@ -28,17 +35,20 @@ import { useEffect, useId, useState } from "react";
  *   own reaction bubble — a little white pop with Credon's own C-mark and
  *   a sparkle, drawn in the same SVG style (no emoji character, no
  *   thumbs-up copied from anyone else). The bubble lives ~1.2s, then
- *   fades; the working scene takes over underneath it cleanly.
- * - Changeable look: classic / sunglasses / headphones / cap, drawn as
- *   overlays on the character (lenses over the eyes, a cap on its head,
- *   a band + cups for headphones). The chosen look is saved in
- *   localStorage and every CredonAvatar on screen picks it up (via a
- *   `credon-look-changed` event), so the look also appears in the
- *   working scene and next to messages.
+ *   fades; the working scene takes over underneath it cleanly. During
+ *   that same ~1.2s the eyes close into happy ∩ arcs, so the ack reads
+ *   as a little smile, then the normal eyes come back. Pass
+ *   `reaction={false}` to suppress just the bubble (the bounce and happy
+ *   eyes still play).
+ *   The ack lives ON the user's message now (a small CredonAvatar chip
+ *   attached to the just-sent user bubble in message.tsx), NOT on the
+ *   header avatar: the header passes no ackKey, so it keeps only the
+ *   idle bob/blink, the working scene, and the status line.
  *
  * Small-size notes: no detail below ~2 units in the 48-unit viewBox
  * (nothing that vanishes under 44px), no text inside the avatar. The
- * eyes, swirl and cheeks are the only face details; feet and the ground
+ * eyes, swirl and cheeks are the only face details (the happy closed-eye
+ * arcs swap in for the eyes during the ack, same footprint); feet and the ground
  * shadow are deliberately subtle. The C is drawn big and bold (scale
  * 0.9, stroke 3) with a soft warm drop shadow, so it still reads as the
  * Credon C at phone size.
@@ -46,33 +56,32 @@ import { useEffect, useId, useState } from "react";
  * Usage:
  *   <CredonAvatar size={28} />                              — calm, in a message
  *   <CredonAvatar size={28} working />                      — typing at laptop
- *   <CredonAvatar size={30} working ackKey={ackKey} />      — header, live
- *   <CredonAvatar size={56} look="shades" />                — look picker preview
+ *   <CredonAvatar size={44} working />                      — header, live
+ *   <CredonAvatar size={26} ackKey={ackKey} />              — reaction chip on a user message
  */
 
-export type CredonLook = "classic" | "shades" | "headphones" | "cap";
+/** The one look. There used to be four (classic / shades / headphones /
+ * cap); Swapnil asked for ONE hairstyle, so the cap is canonical and the
+ * other three are gone — including the 4-look picker, which was the only
+ * place in the app that ever rendered four avatars at once. */
+export type CredonLook = "cap";
 
 export const CREDON_LOOKS: { id: CredonLook; label: string; hint: string }[] = [
-  { id: "classic", label: "Classic", hint: "Just Credon" },
-  { id: "shades", label: "Sunglasses", hint: "Cool Credon" },
-  { id: "headphones", label: "Headphones", hint: "Deep focus" },
-  { id: "cap", label: "Cap", hint: "Out and about" },
+  { id: "cap", label: "Cap", hint: "Credon's cap" },
 ];
 
 const LOOK_KEY = "credon-avatar-look";
 const LOOK_CHANGED_EVENT = "credon-look-changed";
 
 export function isCredonLook(v: unknown): v is CredonLook {
-  return v === "classic" || v === "shades" || v === "headphones" || v === "cap";
+  return v === "cap";
 }
 
+/** Always the cap. Any look saved before the single-look change migrates
+ * here, so every CredonAvatar on screen — header, panel, message chip,
+ * landing — wears the same cap. */
 export function loadCredonLook(): CredonLook {
-  try {
-    const v = localStorage.getItem(LOOK_KEY);
-    return isCredonLook(v) ? v : "classic";
-  } catch {
-    return "classic";
-  }
+  return "cap";
 }
 
 export function saveCredonLook(look: CredonLook) {
@@ -84,24 +93,29 @@ export function saveCredonLook(look: CredonLook) {
   }
 }
 
-/** Live status line for the header, wired to the real chat stage. */
+/** Live status line for the header (and the Activity panel's header line —
+ * same text, same source of truth: the workspace's `stage` state).
+ * Short labels: the header line is 11.5px under a 44px avatar. When
+ * Credon is streaming tokens the backend has stopped sending `status`
+ * events, so `stage` is null — but tokens ARE being written, so that
+ * reads as "Writing your answer…", never a generic "working". */
 export function credonStatusText(stage: string | null, streaming: boolean): string {
   if (!streaming) return "Ready";
   switch (stage) {
     case "planning":
-      return "Credon is planning…";
+      return "Planning…";
     case "searching":
-      return "Credon is searching the web…";
+      return "Searching the web…";
     case "evaluating":
-      return "Credon is checking sources…";
+      return "Checking sources…";
     case "thinking":
-      return "Credon is thinking…";
+      return "Thinking…";
     case "generating":
-      return "Credon is writing your answer…";
+      return "Writing your answer…";
     case "composing":
-      return "Credon is polishing your answer…";
+      return "Polishing your answer…";
     default:
-      return "Credon is working…";
+      return "Writing your answer…";
   }
 }
 
@@ -111,6 +125,7 @@ export function CredonAvatar({
   working = false,
   look,
   ackKey = 0,
+  reaction = true,
   className = "",
 }: {
   size?: number;
@@ -124,13 +139,28 @@ export function CredonAvatar({
    *  above the character for ~1.2s. Re-mounts on every change, so rapid
    *  double-sends re-trigger cleanly. */
   ackKey?: number;
+  /** Set false to suppress just the reaction bubble (bounce + happy
+   *  eyes still play). The header never passes an ackKey at all, so the
+   *  bubble can only ever pop on a message chip. */
+  reaction?: boolean;
   className?: string;
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const bodyId = `cavb${uid}`;
   const glossId = `cavg${uid}`;
   const clipId = `cavk${uid}`;
-  const [storedLook, setStoredLook] = useState<CredonLook>("classic");
+  const [storedLook, setStoredLook] = useState<CredonLook>("cap");
+  /* Happy closed eyes for the ack reaction: on from the moment ackKey
+   * changes, off again after ~1.2s (the bubble's lifetime). Initialised
+   * from ackKey so a first render with ackKey > 0 already smiles. */
+  const [happy, setHappy] = useState(() => ackKey > 0);
+
+  useEffect(() => {
+    if (ackKey <= 0) return;
+    setHappy(true);
+    const t = setTimeout(() => setHappy(false), 1200);
+    return () => clearTimeout(t);
+  }, [ackKey]);
 
   useEffect(() => {
     const update = () => setStoredLook(loadCredonLook());
@@ -198,16 +228,26 @@ export function CredonAvatar({
               opacity="0.55"
               transform="translate(1.3 1.9)"
             />
-            {/* plump body */}
+            {/* plump body — a hairline edge stroke crisps the silhouette
+                at phone size (44px), where the soft gradient alone blurs */}
             <path
               d="M24 5 C33 5 40.5 11.5 40.5 21.5 C40.5 32.5 33.5 42 24 42 C14.5 42 7.5 32.5 7.5 21.5 C7.5 11.5 15 5 24 5 Z"
               fill={`url(#${bodyId})`}
+              stroke="#A34A26"
+              strokeWidth="0.7"
+              strokeOpacity="0.4"
             />
             {/* inner shade along the base + glossy highlight + rim light,
                 clipped to the body */}
             <g clipPath={`url(#${clipId})`}>
               <ellipse cx="24" cy="40.5" rx="13.5" ry="5" fill="#A34A26" opacity="0.24" />
               <ellipse cx="24" cy="41.5" rx="9" ry="2.6" fill="#8F3D1F" opacity="0.16" />
+              {/* soft inner shadow hugging the base curve, so the belly
+                  reads round instead of flat */}
+              <path d="M12.5 35.5 Q24 43.5 35.5 35.5" stroke="#7E3418" strokeWidth="3" strokeLinecap="round" fill="none" opacity="0.16" />
+              {/* faint warm bounce light on the lower-left — a second,
+                  quieter gloss variation against the top-left highlight */}
+              <ellipse cx="14" cy="34" rx="5.5" ry="3.2" fill="#FFD9B8" opacity="0.12" transform="rotate(-18 14 34)" />
               <ellipse cx="16.5" cy="12" rx="8.6" ry="5" fill={`url(#${glossId})`} transform="rotate(-24 16.5 12)" />
               {/* bright specular dot inside the gloss */}
               <ellipse cx="14.5" cy="10" rx="2.4" ry="1.4" fill="#FFFFFF" opacity="0.5" transform="rotate(-24 14.5 10)" />
@@ -230,17 +270,29 @@ export function CredonAvatar({
             <circle cx="12.9" cy="27.8" r="2.7" fill="#FF7A5C" opacity="0.5" />
             <circle cx="35.1" cy="27.8" r="2.7" fill="#FF7A5C" opacity="0.5" />
 
-            {/* eyes — bigger, with brighter glints and a tiny sparkle */}
-            <g className="credon-avatar-eye">
-              <ellipse cx="17.6" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
-              <circle cx="18.7" cy="18.1" r="1.05" fill="#FFFFFF" />
-              <circle cx="16.9" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
-            </g>
-            <g className="credon-avatar-eye credon-avatar-eye-2">
-              <ellipse cx="30.4" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
-              <circle cx="31.5" cy="18.1" r="1.05" fill="#FFFFFF" />
-              <circle cx="29.7" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
-            </g>
+            {/* eyes — bigger, with brighter glints and a tiny sparkle.
+                During the ack reaction they close into happy ∩ arcs for
+                ~1.2s (see `happy` above), so the bounce reads as a smile;
+                the blink animation only runs on the open eyes. */}
+            {happy ? (
+              <g>
+                <path d="M15.2 20.4 Q17.6 17.1 20 20.4" stroke="#2B2320" strokeWidth="2.1" strokeLinecap="round" fill="none" />
+                <path d="M28 20.4 Q30.4 17.1 32.8 20.4" stroke="#2B2320" strokeWidth="2.1" strokeLinecap="round" fill="none" />
+              </g>
+            ) : (
+              <>
+                <g className="credon-avatar-eye">
+                  <ellipse cx="17.6" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
+                  <circle cx="18.7" cy="18.1" r="1.05" fill="#FFFFFF" />
+                  <circle cx="16.9" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
+                </g>
+                <g className="credon-avatar-eye credon-avatar-eye-2">
+                  <ellipse cx="30.4" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
+                  <circle cx="31.5" cy="18.1" r="1.05" fill="#FFFFFF" />
+                  <circle cx="29.7" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
+                </g>
+              </>
+            )}
 
             {/* the face mark: the official logo's white C-swirl, worn as
                 the smile, with its centre dot as a nose. Same path data
@@ -270,34 +322,25 @@ export function CredonAvatar({
               <circle cx="16" cy="16" r="2" fill="#FFFFFF" />
             </g>
 
-            {/* sunglasses — lenses over the eyes */}
-            {resolvedLook === "shades" && (
-              <g>
-                <rect x="13" y="16" width="10" height="7" rx="3.5" fill="#1F1F24" />
-                <rect x="25" y="16" width="10" height="7" rx="3.5" fill="#1F1F24" />
-                <path d="M23 19.5 H25" stroke="#1F1F24" strokeWidth="2" strokeLinecap="round" />
-                <circle cx="15.8" cy="18" r="1.2" fill="rgba(255,255,255,0.75)" />
-                <circle cx="27.8" cy="18" r="1.2" fill="rgba(255,255,255,0.75)" />
-              </g>
-            )}
-
-            {/* cap — dome on the head, brim over the eyes */}
+            {/* cap — the one look. Dome on the head, brim over the eyes,
+                centre seam for a stitched look. Refined for small sizes:
+                a sheen across the dome and a crisp edge stroke, so the
+                cap still reads as a cap at 44px instead of a dark blob,
+                plus a lighter top edge on the brim. */}
             {resolvedLook === "cap" && (
               <g>
-                <path d="M8.5 14.5 Q8.5 2 24 2 Q39.5 2 39.5 14.5 L39.5 15.5 L8.5 15.5 Z" fill="#2B2B30" />
+                <path
+                  d="M8.5 14.5 Q8.5 2 24 2 Q39.5 2 39.5 14.5 L39.5 15.5 L8.5 15.5 Z"
+                  fill="#2B2B30"
+                  stroke="#17171A"
+                  strokeWidth="0.6"
+                  strokeOpacity="0.5"
+                />
+                <ellipse cx="17" cy="7" rx="7" ry="2.8" fill="#FFFFFF" opacity="0.12" transform="rotate(-14 17 7)" />
+                <path d="M24 5.5 Q24 9.5 24 13.5" stroke="#FFFFFF" strokeWidth="0.9" strokeLinecap="round" fill="none" opacity="0.18" />
                 <rect x="5" y="13.5" width="38" height="4.2" rx="2.1" fill="#E08158" />
+                <path d="M7 14.2 H41" stroke="#F5A97F" strokeWidth="0.8" strokeLinecap="round" fill="none" opacity="0.7" />
                 <circle cx="24" cy="3.5" r="1.6" fill="#F5A97F" />
-              </g>
-            )}
-
-            {/* headphones — band over the head, cups on the ears */}
-            {resolvedLook === "headphones" && (
-              <g>
-                <path d="M11.5 23 Q11.5 4.5 24 4.5 Q36.5 4.5 36.5 23" stroke="#2B2B30" strokeWidth="3.6" strokeLinecap="round" fill="none" />
-                <rect x="6.5" y="19.5" width="6" height="11.5" rx="3" fill="#2B2B30" />
-                <rect x="35.5" y="19.5" width="6" height="11.5" rx="3" fill="#2B2B30" />
-                <rect x="8" y="22.5" width="3" height="5.5" rx="1.5" fill="#E08158" opacity="0.9" />
-                <rect x="37" y="22.5" width="3" height="5.5" rx="1.5" fill="#E08158" opacity="0.9" />
               </g>
             )}
           </g>
@@ -323,10 +366,12 @@ export function CredonAvatar({
           sparkle, keyed to ackKey so every send re-pops it — even a rapid
           double-send. It floats above the character while the bounce
           plays, then fades on its own; the working scene (laptop) takes
-          over underneath without fighting it, and the look overlays
-          (cap/shades/headphones) stay on the character throughout. Pure
-          SVG + CSS — no emoji character, no thumbs-up. */}
-      {ackKey > 0 && (
+          over underneath without fighting it, and the cap stays on the
+          character throughout. Pure
+          SVG + CSS — no emoji character, no thumbs-up. Suppressed when
+          `reaction` is false (collapsed header) so it can never float
+          over message text while the user is reading. */}
+      {ackKey > 0 && reaction && (
         <span
           key={ackKey}
           className="credon-avatar-react pointer-events-none absolute"

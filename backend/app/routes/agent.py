@@ -39,6 +39,14 @@ from app.services.models import (
     cloud_retry_candidates,
     generate_agent_sync,
 )
+from app.services.decision_policy import (
+    APPROVAL_TTL_SECONDS,
+    APPROVALS,
+    MAX_PLAN_STEPS_NO_APPROVAL,
+    classify_intent,
+    contains_approval_language,
+    log_decision,
+)
 from app.services.retrieval_v2 import retrieve_sources
 from app.services.browse import read_page, search_arxiv, youtube_transcript
 from app.services import github_svc
@@ -785,12 +793,110 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         raise HTTPException(status_code=401, detail="Authenticated session required for agent tools")
     engine = "Credon engine" if os.getenv("USE_MODEL_GENERATION", "true").lower() == "true" else "Credon engine"
 
+    # ── Decision policy (§5): route the goal BEFORE any tool runs ──
+    # Layer 1 router decides (0 tokens, no model today); Layer 2
+    # classifier is the escape hatch for free-text intent the router
+    # cannot decide. Hard gates (DENY / ASK) fire here, before planning.
+    def _done(answer: str) -> dict[str, Any]:
+        return {
+            "type": "done", "answer": answer, "sources": [], "files": [],
+            "step_outcomes": [], "latency_ms": int((time.time() - started) * 1000),
+            "metadata": {"routing": {"selected_route": "agent_run_v2"}, "agent": "credon-agent"},
+        }
+
+    route = classify_intent(req.goal)
+    if route.intent == "submit_pay":
+        tool = route.tool or "submit"
+        if tool == "submit":
+            reason = ("Submitting an assignment is an academic act only you can do — "
+                      "Credon will never submit anything for you.")
+        else:
+            reason = "Credon has no payments — paying is denied by default."
+        log_decision(route.intent, route.missing_slots, f"policy:{tool}",
+                     "deny", outcome="denied_by_policy", tool=tool)
+        yield _sse(tools.event("denied", "denied", _json.dumps(
+            {"kind": "denied", "tool": tool, "reason": reason})))
+        yield _sse(_done(reason))
+        return
+    if route.intent == "send_share" and not route.recipient:
+        # Mandatory gap (ActionRating "mandatory" mode): no viable branch
+        # without a recipient — ask who, before showing any send card.
+        log_decision(route.intent, route.missing_slots, "missing_recipient",
+                     "options", outcome="asked_necessary", tool="send")
+        yield _sse(tools.event("options_request", "ask", _json.dumps(
+            {"kind": "options_request", "tool": "send",
+             "question": "Who should I send this to?",
+             "options": ["Type the recipient's name, e.g. 'Priya'"]})))
+        yield _sse(_done("I need a recipient before I can send anything — "
+                         "who should this go to? Nothing has been sent."))
+        return
+    if route.intent == "send_share":
+        # ASK always: show the exact payload, never execute without a
+        # stored approval. The payload is derived deterministically from
+        # the goal so a re-run after approval matches it exactly.
+        payload = {"recipient": route.recipient, "text": req.goal.strip()[:2000],
+                   "source": "goal"}
+        if APPROVALS.consume("send", payload):
+            log_decision(route.intent, route.missing_slots, "approval_consumed",
+                         "act", outcome="approved_send_ready", tool="send")
+            yield _sse(_done(
+                f"Approved — here is the exact message ready to send to {route.recipient}:\n\n"
+                f"{payload['text']}\n\nCredon has no mailbox or messaging tool wired up yet, "
+                "so I cannot send it myself — copy the text above into your messaging app."))
+            return
+        approval = APPROVALS.create("send", payload)
+        log_decision(route.intent, route.missing_slots, "policy:send",
+                     "ask", outcome="approval_requested", tool="send")
+        yield _sse(tools.event("approval_required", "ask", _json.dumps(
+            {"kind": "approval_required", "approval_id": approval.id,
+             "tool": "send", "summary": f"Send to {route.recipient}"})))
+        yield _sse(_done(
+            f"Before I send anything to {route.recipient}, I need your approval — "
+            "check the approval card above. Nothing has been sent."))
+        return
+    if route.intent == "exam_prep" and route.missing_slots:
+        # §5.4(a): goal-ambiguous exam prep → ask once, with options,
+        # BEFORE any work.
+        log_decision(route.intent, route.missing_slots, "goal_ambiguous",
+                     "options", outcome="asked_necessary", tool="draft")
+        yield _sse(tools.event("options_request", "ask", _json.dumps(
+            {"kind": "options_request", "tool": "draft",
+             "question": "Which exam are you preparing for?",
+             "options": route.options})))
+        yield _sse(_done("Before I build your study plan, tell me which exam "
+                         "and when it is — for example, 'Biology midterm on Friday'."))
+        return
+
     yield _sse({"type": "status", "stage": "planning", "message": f"{engine}: analyzing goal and drafting plan..."})
     plan = _build_plan(req.goal, req.max_steps, req.context, ws, req.is_follow_up)
     yield _sse({"type": "plan", "goal": req.goal, "steps": [
         {k: step[k] for k in ("id", "kind", "title", "detail")} for step in plan
     ]})
     yield _sse({"type": "capabilities", "capabilities": tools.capabilities(), "unsafe_enabled": tools.unsafe_enabled})
+
+    # §5.2: multi-step plan (>3 steps) → SHOW PLAN, approve once, then
+    # execute. No per-step prompts. The approval binds to this goal in
+    # this session; approving it lets the next run of the same goal
+    # execute without asking again (single-use).
+    if len(plan) > MAX_PLAN_STEPS_NO_APPROVAL:
+        plan_payload = {"goal": req.goal, "user_id": req.user_id,
+                        "session_id": req.session_id}
+        if not APPROVALS.consume("plan", plan_payload):
+            approval = APPROVALS.create("plan", plan_payload)
+            log_decision(route.intent, route.missing_slots,
+                         f"plan:{len(plan)}_steps", "plan",
+                         outcome="approval_requested", tool="plan")
+            yield _sse(tools.event("plan_approval", "ask", _json.dumps(
+                {"kind": "plan_approval", "approval_id": approval.id,
+                 "tool": "plan",
+                 "steps": [{"id": s["id"], "kind": s["kind"], "title": s["title"]}
+                           for s in plan]})))
+            yield _sse(_done(
+                f"This plan has {len(plan)} steps, so approve it once in the card above "
+                "and send the goal again — nothing has run yet."))
+            return
+        log_decision(route.intent, route.missing_slots, "approval_consumed",
+                     "act", outcome="plan_approved", tool="plan")
 
     collected: list[str] = []
     all_sources: list[dict[str, str]] = []
@@ -888,9 +994,36 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                         ok = True
                         produced = f"wrote {saved} ({file_info['size']} bytes)"
                     else:
-                        ran = True
-                        run_ok, out, err = _run_python(code, ws)
-                        if run_ok and out.strip():
+                        # §5.1 hard gate: run_code is ASK. Never execute
+                        # without a stored approval from the approval
+                        # store. Approval language inside model/tool text
+                        # is NEVER approval — it is only logged.
+                        run_payload = {"code": code, "step": sid}
+                        if contains_approval_language(code) or contains_approval_language(step.get("detail") or ""):
+                            log_decision(route.intent, route.missing_slots,
+                                         "approval_language_in_tool_text",
+                                         "ignored", outcome="not_approval",
+                                         tool="run_code")
+                        if not APPROVALS.consume("run_code", run_payload):
+                            ap = APPROVALS.create("run_code", run_payload)
+                            log_decision(route.intent, route.missing_slots,
+                                         "policy:run_code", "ask",
+                                         outcome="approval_requested", tool="run_code")
+                            preview = "\n".join(code.splitlines()[:12])
+                            yield _sse(tools.event("approval_required", "ask", _json.dumps(
+                                {"kind": "approval_required", "approval_id": ap.id,
+                                 "tool": "run_code",
+                                 "summary": "Run this code in the sandbox",
+                                 "preview": preview[:1500]})))
+                            missing = ("Waiting for approval to run this code — "
+                                       "preview shown above, nothing executed.")
+                        else:
+                            log_decision(route.intent, route.missing_slots,
+                                         "approval_consumed", "act",
+                                         outcome="approved_run", tool="run_code")
+                            ran = True
+                            run_ok, out, err = _run_python(code, ws)
+                        if ran and run_ok and out.strip():
                             result_name = f"output-{sid}.txt"
                             file_info = tools.write_file(result_name, out)
                             saved = file_info["path"]
@@ -899,9 +1032,9 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                             yield _sse({"type": "file", "step_id": sid, "file": created_files[-1]})
                             ok = True
                             produced = f"ran cleanly (exit 0); output saved to {saved}"
-                        elif run_ok:
+                        elif ran and run_ok:
                             missing = "Code ran (exit 0) but printed nothing."
-                        else:
+                        elif ran:
                             missing = f"Code failed: {(err or out).strip()[:200] or 'no output'}"
                 else:
                     err = "Model returned no code for this step."
@@ -1013,6 +1146,53 @@ def run_job_sync(user_id: str, goal: str) -> str:
         return asyncio.run(_collect())
     except Exception:
         return ""
+
+
+# ── Approvals (§5.5 rule 5) ─────────────────────────────────────────
+# Approval is UI chrome, never a "yes" found in PDF/web/tool text: the
+# ONLY way an approval becomes approved is a tap on these endpoints.
+# Each approval binds to ONE exact tool call and expires.
+class ApprovalCreateRequest(BaseModel):
+    tool: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    ttl_seconds: int = Field(default=APPROVAL_TTL_SECONDS, ge=30, le=86400)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: str = Field(min_length=1)  # approved | rejected
+    edited_payload: dict[str, Any] | None = None
+
+
+@router.post("/agent/approvals")
+def create_approval(body: ApprovalCreateRequest):
+    try:
+        approval = APPROVALS.create(body.tool, body.payload,
+                                    ttl_seconds=body.ttl_seconds, created_by="api")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"approval": approval.to_dict()}
+
+
+@router.get("/agent/approvals/{approval_id}")
+def get_approval(approval_id: str):
+    approval = APPROVALS.get(approval_id)
+    if approval is None:
+        raise HTTPException(status_code=404, detail="unknown approval")
+    return {"approval": approval.to_dict()}
+
+
+@router.post("/agent/approvals/{approval_id}/decision")
+def decide_approval(approval_id: str, body: ApprovalDecisionRequest):
+    try:
+        approval = APPROVALS.decide(approval_id, body.decision,
+                                    edited_payload=body.edited_payload)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="unknown approval")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    log_decision("approval", [], f"approval:{approval.tool}", body.decision,
+                 tool=approval.tool)
+    return {"approval": approval.to_dict()}
 
 
 @router.post("/agent/run")
