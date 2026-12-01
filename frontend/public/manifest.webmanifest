@@ -1,17 +1,23 @@
 {
-  "name": "Credon AI",
-  "short_name": "Credon",
-  "description": "Agentic AI workspace — research, reason, build.",
-  "start_url": "/app",
-  "display": "standalone",
   "background_color": "#0b0b0d",
-  "theme_color": "#0b0b0d",
+  "description": "Agentic AI workspace — research, reason, build.",
+  "display": "standalone",
   "icons": [
     {
-      "src": "/credon-logo.svg",
+      "purpose": "any",
       "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
+      "src": "/credon-avatar-icon.svg",
+      "type": "image/svg+xml"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "any",
+      "src": "/credon-avatar-icon.svg",
+      "type": "image/svg+xml"
     }
-  ]
+  ],
+  "name": "Credon AI",
+  "short_name": "Credon",
+  "start_url": "/app",
+  "theme_color": "#0b0b0d"
 }

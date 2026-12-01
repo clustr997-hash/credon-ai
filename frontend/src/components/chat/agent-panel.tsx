@@ -11,6 +11,27 @@ const KIND_LABEL: Record<string, string> = {
   code: "Code",
 };
 
+/* ── Verified step outcomes ─────────────────────────────────────
+   The backend emits one marker line per finished step into the
+   terminal stream: "◇ step <id> outcome: ok|empty - <summary>".
+   A step counts as done ONLY when its marker says it produced
+   verifiable output (sources / a file / run output). A step that ran
+   but produced nothing shows as empty, never as a green tick.
+   Runs streamed before this change have no markers; those fall back
+   to the step status so old history still renders. */
+const OUTCOME_RE = /^◇ step (\d+) outcome: (ok|empty) - (.*)$/;
+
+type StepOutcome = { ok: boolean; note: string };
+
+function parseStepOutcomes(terminal: string[]): Map<number, StepOutcome> {
+  const outcomes = new Map<number, StepOutcome>();
+  for (const line of terminal ?? []) {
+    const m = line.match(OUTCOME_RE);
+    if (m) outcomes.set(Number(m[1]), { ok: m[2] === "ok", note: m[3] });
+  }
+  return outcomes;
+}
+
 type Tab = "plan" | "tools" | "terminal" | "files" | "report";
 
 export function AgentPanel({
@@ -45,7 +66,13 @@ export function AgentPanel({
 
   if (!agent) return null;
 
-  const doneCount = agent.steps.filter((s) => s.status === "done").length;
+  const outcomes = parseStepOutcomes(agent.activeTerminal ?? []);
+  // The counter counts only steps the backend verified as productive.
+  // With no markers (old runs) it falls back to the step status.
+  const doneCount =
+    outcomes.size > 0
+      ? agent.steps.filter((s) => outcomes.get(s.id)?.ok).length
+      : agent.steps.filter((s) => s.status === "done").length;
   const running = agent.steps.some((s) => s.status === "running");
   const terminal = agent.activeTerminal ?? [];
 
@@ -119,36 +146,51 @@ export function AgentPanel({
           <div className="border-t p-4" style={{ borderColor: "var(--border)" }}>
             {tab === "plan" && (
               <div className="space-y-0.5">
-                {agent.steps.map((step, i) => (
-                  <div key={step.id} className="anim-fade-up flex items-start gap-3 rounded-lg px-2 py-1.5" style={{ animationDelay: `${i * 0.05}s` }}>
-                    <span
-                      className={`mt-[1px] flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full text-[10px] ${
-                        step.status === "done"
-                          ? "text-emerald-400"
-                          : step.status === "running"
-                            ? "pulse-dot text-[var(--accent-text)]"
-                            : ""
-                      }`}
-                      style={{
-                        background: step.status === "done" ? "rgba(74,222,128,0.15)" : step.status === "running" ? "var(--accent-soft)" : "transparent",
-                        border: step.status === "pending" ? "1px solid var(--border-strong)" : "none",
-                      }}
-                    >
-                      {step.status === "done" ? "✓" : step.status === "running" ? "•" : ""}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-[13.5px] leading-snug" style={{ color: step.status === "pending" ? "var(--text-faint)" : "var(--text)" }}>
-                        {step.title}
-                      </p>
-                      {step.status !== "pending" && (
-                        <p className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>
-                          {KIND_LABEL[step.kind] ?? step.kind}
-                          {step.status === "running" && <span className="shimmer-text"> · in progress…</span>}
+                {agent.steps.map((step, i) => {
+                  const outcome = outcomes.get(step.id);
+                  const verifiedDone = outcome?.ok === true;
+                  const verifiedEmpty = outcome?.ok === false;
+                  // With an outcome marker, the marker decides: a step the
+                  // backend reported as empty never shows a green tick.
+                  const showDone = outcome ? verifiedDone : step.status === "done";
+                  return (
+                    <div key={step.id} className="anim-fade-up flex items-start gap-3 rounded-lg px-2 py-1.5" style={{ animationDelay: `${i * 0.05}s` }}>
+                      <span
+                        className={`mt-[1px] flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full text-[10px] ${
+                          showDone
+                            ? "text-emerald-400"
+                            : verifiedEmpty
+                              ? "text-red-400"
+                              : step.status === "running"
+                                ? "pulse-dot text-[var(--accent-text)]"
+                                : ""
+                        }`}
+                        style={{
+                          background: showDone ? "rgba(74,222,128,0.15)" : verifiedEmpty ? "rgba(248,113,113,0.15)" : step.status === "running" ? "var(--accent-soft)" : "transparent",
+                          border: step.status === "pending" && !verifiedEmpty ? "1px solid var(--border-strong)" : "none",
+                        }}
+                      >
+                        {showDone ? "✓" : verifiedEmpty ? "✕" : step.status === "running" ? "•" : ""}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-[13.5px] leading-snug" style={{ color: step.status === "pending" ? "var(--text-faint)" : "var(--text)" }}>
+                          {step.title}
                         </p>
-                      )}
+                        {step.status !== "pending" && (
+                          <p className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>
+                            {KIND_LABEL[step.kind] ?? step.kind}
+                            {step.status === "running" && !outcome && <span className="shimmer-text"> · in progress…</span>}
+                          </p>
+                        )}
+                        {outcome && (
+                          <p className="mt-0.5 text-[11.5px] leading-snug" style={{ color: verifiedEmpty ? "rgba(248,113,113,0.85)" : "var(--text-faint)" }}>
+                            {verifiedEmpty ? `Empty — ${outcome.note}` : outcome.note}
+                          </p>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -166,7 +208,9 @@ export function AgentPanel({
                   {!agent.unsafeEnabled && <p className="mt-2 text-[11.5px]" style={{ color: "var(--text-faint)" }}>Unsafe operations remain disabled until the authenticated owner enables them server-side.</p>}
                 </div>
                 {(agent.toolEvents || []).length === 0 ? (
-                  <p className="py-6 text-center text-[12.5px]" style={{ color: "var(--text-faint)" }}>Tool calls will appear here as the agent runs.</p>
+                  <p className="py-6 text-center text-[12.5px]" style={{ color: "var(--text-faint)" }}>
+                    {streaming ? "Tool calls will appear here as the agent runs." : "No tools were used in this run — nothing was produced here."}
+                  </p>
                 ) : (agent.toolEvents || []).map((evt, i) => (
                   <div key={`${evt.name}-${i}`} className="rounded-xl border p-3" style={{ borderColor: "var(--border)" }}>
                     <div className="flex items-center justify-between gap-3">
@@ -189,7 +233,11 @@ export function AgentPanel({
                   </span>
                 </div>
                 <div ref={termRef} className="max-h-64 min-h-[120px] overflow-y-auto p-3">
-                  {terminal.length === 0 && <div className="term-line" style={{ color: "rgba(255,255,255,0.25)" }}>waiting for steps…</div>}
+                  {terminal.length === 0 && (
+                    <div className="term-line" style={{ color: "rgba(255,255,255,0.25)" }}>
+                      {streaming ? "waiting for steps…" : "No terminal output was produced in this run."}
+                    </div>
+                  )}
                   {terminal.map((line, i) => (
                     <div
                       key={i}
@@ -221,7 +269,9 @@ export function AgentPanel({
                 ) : null}
                 {files.length === 0 && (
                   <p className="py-6 text-center text-[12.5px]" style={{ color: "var(--text-faint)" }}>
-                    Files the agent writes will appear here — scripts, outputs, reports.
+                    {streaming
+                      ? "Files the agent writes will appear here — scripts, outputs, reports."
+                      : "No files were written in this run."}
                   </p>
                 )}
                 {files.map((file) => (
@@ -245,7 +295,11 @@ export function AgentPanel({
 
             {tab === "report" && (
               <div className="max-h-64 overflow-y-auto rounded-xl border p-3.5 text-[13px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
-                {reportText ? `${reportText.slice(0, 2400)}${reportText.length > 2400 ? "\n…" : ""}` : "The final report will appear here when the run completes."}
+                {reportText
+                  ? `${reportText.slice(0, 2400)}${reportText.length > 2400 ? "\n…" : ""}`
+                  : streaming
+                    ? "The final report will appear here when the run completes."
+                    : "No report was produced in this run."}
               </div>
             )}
           </div>

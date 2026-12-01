@@ -1020,7 +1020,32 @@ def subject_search_query(query: str) -> str:
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-']*", query or "")
     kept = [w for w in words if w.lower() not in _SEARCH_DROP_WORDS]
     shaped = " ".join(kept).strip()
-    return shaped or (query or "").strip()
+    if not shaped:
+        return (query or "").strip()
+    # When the query's own words rank one meaning of an ambiguous term
+    # first, steer the search toward that meaning: a bare "transformers"
+    # query returns the film franchise, while "transformers neural
+    # network" returns the AI model. Without the hint the disambiguator
+    # has nothing to pick from (it can only re-rank what retrieval
+    # returned). No hint when the meaning is unclear — a bare ambiguous
+    # word stays bare.
+    kept_lower = {w.lower() for w in kept}
+    kept_stems = {_stem(w) for w in kept}
+    for term, meanings in _MEANING_TABLE.items():
+        if _stem(term) not in kept_stems and term not in kept_lower:
+            continue
+        best = _ranked_meaning(query, term)
+        hint = meanings[best].get("search_hint") if best else None
+        if hint:
+            # Only the hint words the query doesn't already have: the
+            # hint for "capital" is "capital city" and the shaped query
+            # is already "capital France", so appending the whole hint
+            # would repeat "capital".
+            extra = [w for w in hint.split() if w.lower() not in kept_lower]
+            if extra:
+                shaped = f"{shaped} {' '.join(extra)}".strip()
+        break
+    return shaped
 
 
 # ── Meaning disambiguation ───────────────────────────────────────
@@ -1036,25 +1061,36 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
     "transformer": {
         "ai": {
             "label": "transformers in AI (the attention-based model behind chatbots like ChatGPT)",
+            "search_hint": "neural network",
             "strong_cues": {"neural", "attention", "llm", "bert", "gpt", "chatgpt", "language model", "deep learning", "machine learning", "ai"},
             "weak_cues": {"simple", "exam", "study", "learn", "model", "computer", "data", "training", "algorithm", "token"},
             "source_markers": {"attention", "neural", "language model", "bert", "gpt", "deep learning", "self-attention", "encoder", "decoder", "token", "transformer model", "llm", "machine learning", "artificial intelligence"},
         },
         "electrical": {
             "label": "electrical transformers (the device that changes voltage)",
+            "search_hint": "voltage",
             "strong_cues": {"electrical", "electric", "voltage", "coil", "substation", "winding", "alternating"},
             "weak_cues": {"power", "grid", "current", "motor", "lamp", "street", "wiring", "step"},
             "source_markers": {"voltage", "coil", "step-up", "step-down", "power grid", "electrical", "alternating current", "winding", "substation", "electromagnetic induction", "step up", "step down"},
         },
+        "franchise": {
+            "label": "Transformers the film/toy franchise",
+            "search_hint": "film franchise",
+            "strong_cues": {"movie", "film", "hasbro", "robot", "optimus", "autobot", "decepticon", "toy"},
+            "weak_cues": {"series", "character", "cartoon"},
+            "source_markers": {"hasbro", "optimus", "autobot", "decepticon", "media franchise", "film series", "toy line"},
+        },
     },
     "machine": {
         "ml": {
+            "search_hint": "machine learning",
             "label": "machine learning (computers learning from data)",
             "strong_cues": {"learning", "ml", "ai", "neural", "algorithm", "data"},
             "weak_cues": {"model", "training", "computer", "predict", "dataset", "examples"},
             "source_markers": {"machine learning", "learns from data", "training data", "supervised", "neural network", "algorithm", "learn from examples"},
         },
         "mechanical": {
+            "search_hint": "simple machine",
             "label": "mechanical machines (devices that apply force)",
             "strong_cues": {"mechanical", "thermodynamic", "lever", "pulley", "gear", "engine"},
             "weak_cues": {"force", "power", "motor", "device"},
@@ -1063,12 +1099,14 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
     },
     "capital": {
         "city": {
+            "search_hint": "capital city",
             "label": "a capital city",
             "strong_cues": {"city", "country", "capital city"},
             "weak_cues": {"france", "paris", "located", "world"},
             "source_markers": {"capital of", "city of", "most populous", "located in", "capital city"},
         },
         "finance": {
+            "search_hint": "capital finance",
             "label": "capital in finance (money for investment)",
             "strong_cues": {"money", "finance", "financial", "investment", "economics"},
             "weak_cues": {"fund", "funding", "assets", "market"},
@@ -1077,12 +1115,14 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
     },
     "python": {
         "language": {
+            "search_hint": "programming language",
             "label": "Python the programming language",
             "strong_cues": {"programming", "language", "code", "library"},
             "weak_cues": {"learn", "tutorial", "function", "developer", "software"},
             "source_markers": {"programming language", "python code", "library", "framework", "syntax"},
         },
         "snake": {
+            "search_hint": "snake",
             "label": "pythons the snakes",
             "strong_cues": {"snake", "reptile", "animal", "species", "venom"},
             "weak_cues": {"zoo", "wild", "pet"},
@@ -1091,12 +1131,14 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
     },
     "apple": {
         "company": {
+            "search_hint": "company",
             "label": "Apple the company",
             "strong_cues": {"iphone", "company", "stock", "mac", "ios"},
             "weak_cues": {"phone", "tech", "product"},
             "source_markers": {"iphone", "mac", "ios", "tim cook", "apple inc"},
         },
         "fruit": {
+            "search_hint": "fruit",
             "label": "apples the fruit",
             "strong_cues": {"fruit", "eat", "nutrition", "tree", "orchard"},
             "weak_cues": {"food", "vitamin", "healthy"},
@@ -1105,12 +1147,14 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
     },
     "java": {
         "language": {
+            "search_hint": "programming language",
             "label": "Java the programming language",
             "strong_cues": {"programming", "language", "code", "spring", "jvm"},
             "weak_cues": {"learn", "developer", "software"},
             "source_markers": {"programming language", "jvm", "spring", "java code"},
         },
         "island": {
+            "search_hint": "island Indonesia",
             "label": "Java the island (or its coffee)",
             "strong_cues": {"island", "indonesia", "coffee"},
             "weak_cues": {"travel", "bean"},
@@ -1119,12 +1163,14 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
     },
     "bank": {
         "finance": {
+            "search_hint": "bank account",
             "label": "a bank (money)",
             "strong_cues": {"money", "account", "loan", "finance", "interest"},
             "weak_cues": {"deposit", "atm", "credit"},
             "source_markers": {"bank account", "interest rate", "loan", "deposit", "financial"},
         },
         "river": {
+            "search_hint": "river bank",
             "label": "a river bank",
             "strong_cues": {"river", "water", "erosion", "shore"},
             "weak_cues": {"flood", "stream"},
@@ -1132,6 +1178,26 @@ _MEANING_TABLE: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
 }
+
+
+def _ranked_meaning(query: str, term: str) -> str | None:
+    """The meaning of `term` the query's own cues strictly rank first,
+    or None when no meaning wins (bare word, or a tie). Used by the
+    search shaper so retrieval asks for the right meaning in the first
+    place — the disambiguator can only re-rank sources it was given."""
+    q = (query or "").lower()
+    tokens = set(re.findall(r"[a-z]+", q))
+    scores = {
+        name: (
+            _cue_score(q, tokens, set(spec["strong_cues"]), 2)
+            + _cue_score(q, tokens, set(spec["weak_cues"]), 1)
+        )
+        for name, spec in _MEANING_TABLE[term].items()
+    }
+    ranked = sorted(scores.values(), reverse=True)
+    if ranked[0] > 0 and (len(ranked) == 1 or ranked[0] > ranked[1]):
+        return max(scores, key=lambda n: scores[n])
+    return None
 
 
 def _classify_source_meaning(source: dict[str, Any], term: str) -> str | None:
@@ -1404,6 +1470,38 @@ def _echoes_query(sentence: str, query: str) -> bool:
     return sent == q or _similarity(sent, q) >= 0.9
 
 
+# Page headings / calls-to-action that lead snippets but never answer
+# anything: "Check writing for AI-generated patterns with ChatGPT."
+# They start with a bare imperative verb and state nothing (no copula
+# or auxiliary). A real answer sentence about the subject states
+# something ("ChatGPT is an AI chatbot..."), so the copula check keeps
+# genuine sentences that happen to open with one of these words
+# ("Gettysburg is...", "Use of transformers is widespread").
+_IMPERATIVE_OPENERS = {
+    "check", "learn", "discover", "try", "get", "see", "explore", "find",
+    "download", "buy", "click", "read", "watch", "start", "use", "sign",
+    "create", "shop", "compare", "book", "apply", "visit", "search",
+    "browse", "join", "subscribe", "play", "listen", "install", "open",
+    "enter", "choose", "pick", "build", "make", "write", "ask", "tell",
+    "give", "take", "go", "come", "look", "follow", "share", "save",
+    "add", "remove", "update", "set", "enable", "disable",
+}
+_COPULA_RE = re.compile(
+    r"\b(is|are|was|were|can|could|will|would|has|have|had|does|did|may|might|must|shall|should)\b",
+    re.I,
+)
+
+
+def _is_imperative_fragment(sentence: str) -> bool:
+    """True for a heading/CTA fragment, not a real answer sentence."""
+    words = re.findall(r"[A-Za-z]+", sentence or "")
+    if not words:
+        return True
+    if words[0].lower() not in _IMPERATIVE_OPENERS:
+        return False
+    return not _COPULA_RE.search(sentence)
+
+
 def _usable_answer_sentence(sentence: str, source: dict[str, Any], query: str) -> bool:
     """One rule for the main-point and supporting-point loops: a
     candidate sentence must be a real statement from the source body
@@ -1416,6 +1514,8 @@ def _usable_answer_sentence(sentence: str, source: dict[str, Any], query: str) -
     if _matches_source_title(sentence, source):
         return False
     if _echoes_query(sentence, query):
+        return False
+    if _is_imperative_fragment(sentence):
         return False
     return True
 

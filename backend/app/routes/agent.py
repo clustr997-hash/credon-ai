@@ -15,6 +15,7 @@ from __future__ import annotations
 import json as _json
 import os
 import re
+import requests
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,15 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.services.models import generate_agent_sync
+from app.services.models import (
+    AGENT_MODEL,
+    _cloud_api_model,
+    _cloud_provider_for_model,
+    _provider_credentials,
+    _provider_headers,
+    cloud_retry_candidates,
+    generate_agent_sync,
+)
 from app.services.retrieval_v2 import retrieve_sources
 from app.services.browse import read_page, search_arxiv, youtube_transcript
 from app.services import github_svc
@@ -312,6 +321,155 @@ _AGENT_GENERAL_FAILURE_MSG = (
 )
 
 
+# ── Honest failure reporting ─────────────────────────────────────
+# When the agent cannot produce a final answer, the panel must say
+# plainly WHY, using the live provider state — never a generic "please
+# try again". The probe below is the same tiny real-generation check
+# /health/providers uses (a provider counts only if it actually
+# generates text). It runs ONLY on the failure path, never on success,
+# and it changes nothing about routing — it only reports what the
+# agent's own model calls just hit.
+_PROVIDER_PROBE_TIMEOUT_SEC = 8
+_PROVIDER_LABELS = {"deepseek": "DeepSeek", "groq": "Groq", "gemini": "Gemini"}
+_PROVIDER_CHAIN = ("deepseek", "groq", "gemini")
+
+
+def _probe_provider_generation(provider: str, api_key: str, base_url: str, api_model: str) -> tuple[str, str]:
+    """One tiny real-generation probe. Returns (state, human detail).
+
+    state: working | rejected | no_balance | rate_limited | failed |
+    unreachable. The detail names the real condition (e.g. a 402 means
+    the key is valid but the balance is exhausted).
+    """
+    try:
+        resp = requests.post(
+            f"{base_url.rstrip('/')}/chat/completions",
+            headers=_provider_headers(provider, api_key),
+            json={
+                "model": api_model,
+                "messages": [{"role": "user", "content": "Reply with the single word OK."}],
+                "max_tokens": 5,
+                "temperature": 0,
+            },
+            timeout=_PROVIDER_PROBE_TIMEOUT_SEC,
+        )
+    except requests.Timeout:
+        return "unreachable", "unreachable (timed out)"
+    except Exception:
+        return "unreachable", "unreachable"
+    if resp.status_code == 200:
+        try:
+            text = (resp.json().get("choices", [{}])[0].get("message", {}).get("content", "") or "").strip()
+        except Exception:
+            text = ""
+        return ("working", "working") if text else ("failed", "reachable but generated no text")
+    if resp.status_code == 401:
+        return "rejected", "key rejected (401)"
+    if resp.status_code == 402:
+        return "no_balance", "out of balance (402 Insufficient Balance)"
+    if resp.status_code == 429:
+        return "rate_limited", "rate limited (429)"
+    return "failed", f"failed (HTTP {resp.status_code})"
+
+
+def _probe_agent_providers() -> list[dict[str, str]]:
+    """Live status of the agent fallback chain's providers.
+
+    Providers in the chain (i.e. with a key configured) get a real
+    generation probe; the rest are reported as "no key configured"
+    with no network call. Returns one dict per provider:
+    {"provider", "label", "state", "detail"}.
+    """
+    probed: set[str] = set()
+    results: list[dict[str, str]] = []
+    for candidate in cloud_retry_candidates(AGENT_MODEL):
+        provider = _cloud_provider_for_model(candidate)
+        if not provider or provider in probed:
+            continue
+        probed.add(provider)
+        label = _PROVIDER_LABELS.get(provider, provider)
+        api_key, base_url = _provider_credentials(provider)
+        if not api_key:
+            results.append({"provider": provider, "label": label, "state": "no_key", "detail": "no key configured"})
+            continue
+        state, detail = _probe_provider_generation(provider, api_key, base_url, _cloud_api_model(candidate))
+        results.append({"provider": provider, "label": label, "state": state, "detail": detail})
+    for provider in _PROVIDER_CHAIN:
+        if provider not in probed:
+            results.append({
+                "provider": provider,
+                "label": _PROVIDER_LABELS[provider],
+                "state": "no_key",
+                "detail": "no key configured",
+            })
+    return results
+
+
+def _next_step_for_providers(providers: list[dict[str, str]]) -> str:
+    """The one concrete next step, derived from the live provider state."""
+    states = {p["provider"]: p["state"] for p in providers}
+    if any(p["state"] == "working" for p in providers):
+        return "A provider answered a health check just now, so this looks like a transient failure — re-run the goal."
+    groq = states.get("groq")
+    deepseek = states.get("deepseek")
+    if groq in ("no_key", "rejected"):
+        step = (
+            "Add a free Groq key: console.groq.com → API Keys → create one, "
+            "set it as GROQ_API_KEY in the Render environment, redeploy, then re-run this goal."
+        )
+        if deepseek == "no_balance":
+            step += " (Alternatively, top up DeepSeek at platform.deepseek.com.)"
+        return step
+    if deepseek == "no_balance":
+        return (
+            "Top up DeepSeek at platform.deepseek.com, or add a free Groq key "
+            "(console.groq.com → API Keys → GROQ_API_KEY in Render, then redeploy), then re-run this goal."
+        )
+    return (
+        "Add a working model key — a free Groq key works: console.groq.com → API Keys → "
+        "GROQ_API_KEY in the Render environment, redeploy, then re-run this goal."
+    )
+
+
+def _honest_failure_message(req: AgentRunRequest, summary: dict[str, Any]) -> str:
+    """Final message when synthesis fails: plain reason, what WAS
+    produced, and the one concrete next step. Never a bare retry ask.
+
+    summary: {"sources": [...], "files": [...], "steps": [...]} from the
+    run itself — only real output is listed, never invented output.
+    """
+    is_exam = _is_exam_prep(req.goal)
+    providers = _probe_agent_providers()
+    why = "; ".join(f"{p['label']}: {p['detail']}" for p in providers)
+    if any(p["state"] == "working" for p in providers):
+        why += " — yet the model calls during this run still returned nothing"
+    job = "the cheat-sheet and quiz" if is_exam else "a final answer"
+    lines = [
+        f"I couldn't generate {job} for \"{req.goal[:80]}\" — no working AI model is available right now.",
+        "",
+        f"Why: {why}. The code-writing and final-answer steps need a model, so they could not run.",
+        "",
+        "What this run did produce:",
+    ]
+    sources = summary.get("sources") or []
+    if sources:
+        titles = "; ".join((s.get("title") or "source")[:60] for s in sources[:3])
+        lines.append(f"- Research: {len(sources)} source(s) found ({titles}).")
+    else:
+        lines.append("- Research: no sources found.")
+    files = summary.get("files") or []
+    if files:
+        lines.append("- Deliverable files written: " + ", ".join(f["path"] for f in files) + ".")
+    else:
+        lines.append("- Deliverable files written: none.")
+    empty_steps = [s for s in (summary.get("steps") or []) if not s.get("ok")]
+    for step in empty_steps:
+        missing = (step.get("missing") or "no output").rstrip(".")
+        lines.append(f"- Step \"{step['title']}\" produced nothing: {missing}.")
+    lines += ["", f"Next step: {_next_step_for_providers(providers)}"]
+    return "\n".join(lines)
+
+
 def _exam_final_prompt(goal: str, collected: list[str]) -> str:
     """Short final prompt for exam-prep: research + draft only, no 9000-char work log.
 
@@ -342,14 +500,20 @@ def _exam_final_prompt(goal: str, collected: list[str]) -> str:
     )
 
 
-def _agent_final_answer(req: AgentRunRequest, collected: list[str], final_system: str) -> str:
+def _agent_final_answer(
+    req: AgentRunRequest,
+    collected: list[str],
+    final_system: str,
+    summary: dict[str, Any] | None = None,
+) -> str:
     """Compose the agent's final answer, split from the raw work log.
 
     First try: a short prompt (exam-prep: research + draft only; general:
     work log trimmed to 4000 chars). On failure, retry once with an even
-    shorter goal-only prompt. If that also fails, return an honest short
-    message — never the raw work log echoed back, and never a Brain
-    canned/fallback answer.
+    shorter goal-only prompt. If that also fails, return an honest
+    message naming the real reason and what the run did produce — never
+    the raw work log echoed back, never a Brain canned/fallback answer,
+    and never a bare "please try again".
     """
     is_exam = _is_exam_prep(req.goal)
     if is_exam:
@@ -384,6 +548,8 @@ def _agent_final_answer(req: AgentRunRequest, collected: list[str], final_system
             {"role": "user", "content": short_prompt},
         ])
     if _is_agent_failure(text):
+        if summary is not None:
+            return _honest_failure_message(req, summary)
         return _AGENT_EXAM_FAILURE_MSG if is_exam else _AGENT_GENERAL_FAILURE_MSG
     return text
 
@@ -629,11 +795,18 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
     collected: list[str] = []
     all_sources: list[dict[str, str]] = []
     created_files: list[dict[str, Any]] = []
+    # Per-step verified outcomes. A step counts as done ONLY when it
+    # produced verifiable output (sources / file / run output); a step
+    # that ran but produced nothing is reported as empty, never ticked.
+    step_outcomes: list[dict[str, Any]] = []
 
     for step in plan:
         sid = step["id"]
         yield _sse({"type": "step_start", "step_id": sid, "kind": step["kind"], "title": step["title"]})
         terminal: list[str] = []
+        ok = False
+        produced = ""
+        missing = ""
 
         if step["kind"] == "research":
             q = step.get("search_query") or step["title"]
@@ -657,6 +830,12 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
             ) or "No web results found."
             collected.append(f"### Research: {step['title']}\n{body}")
             terminal += ["", body[:1200]]
+            found = len(sources) + len(papers)
+            ok = found > 0
+            if ok:
+                produced = f"{found} source{'s' if found != 1 else ''} found"
+            else:
+                missing = "web search returned no sources"
 
         elif step["kind"] == "browse":
             url = step.get("url") or (step.get("search_query") or "")
@@ -671,10 +850,11 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                 created_files.append(file_info)
                 yield _sse(tools.event("workspace.write", "ok", f"wrote {fname}", files_changed=[fname]))
                 yield _sse({"type": "file", "step_id": sid, "file": created_files[-1]})
+                ok = True
+                produced = f"read {len(page['text'])} chars via {page['method']}; saved {fname}"
             else:
                 terminal.append("  ✕ page could not be read (may require the browser tool)")
-            yield _sse({"type": "step_done", "step_id": sid, "ok": bool(page["text"]), "terminal": terminal[-40:]})
-            continue
+                missing = "page could not be read (may require the browser tool)"
 
         elif step["kind"] == "code":
             code = step.get("python_code") or ""
@@ -682,46 +862,59 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
             if _is_exam_prep(req.goal) and "file" in (step.get("title") or "").lower():
                 # Exam-prep write-files step: the PDFs are generated from the
                 # structured cheat-sheet/quiz after the final answer, so there
-                # is no Python to run here. Never report "no code" for it.
+                # is no Python to run here and no file yet. Report it as
+                # empty (deferred), never as done — the PDFs show up in the
+                # Files tab if the final answer succeeds.
                 terminal.append("→ files generated from the structured cheat-sheet/quiz in the PDF step")
-                collected.append(f"### Code step: {step['title']}\nStatus: ok (deferred to PDF step)\n")
-                yield _sse({"type": "step_done", "step_id": sid, "ok": True, "terminal": terminal[-40:]})
-                continue
-            ok = False
-            out = err = ""
-            if code.strip():
-                preview = "\n".join(f"  │ {line}" for line in code.splitlines()[:12])
-                terminal.append(preview)
-                if len(code.splitlines()) > 12:
-                    terminal.append(f"  │ ... (+{len(code.splitlines()) - 12} lines)")
-                fname = step.get("filename") or f"script-{sid}.py"
-                if fname.endswith((".md", ".txt", ".json", ".csv", ".html", ".css", ".js", ".py", ".ts")) and not code.lstrip().startswith(("print", "import", "from", "def", "class", "#!")):
-                    file_info = tools.write_file(fname, code)
-                    saved = file_info["path"]
-                    created_files.append(file_info)
-                    yield _sse(tools.event("workspace.write", "ok", f"wrote {saved}", files_changed=[saved]))
-                    yield _sse({"type": "file", "step_id": sid, "file": created_files[-1]})
-                    terminal.append(f"  ✓ wrote {saved}")
-                    ok = True
-                else:
-                    ok, out, err = _run_python(code, ws)
-                    if ok and out.strip():
-                        result_name = f"output-{sid}.txt"
-                        file_info = tools.write_file(result_name, out)
+                collected.append(f"### Code step: {step['title']}\nStatus: deferred (no files yet)\n")
+                missing = "No files written yet — the cheat-sheet/quiz PDFs are generated from the final answer."
+            else:
+                run_ok = False
+                ran = False
+                out = err = ""
+                if code.strip():
+                    preview = "\n".join(f"  │ {line}" for line in code.splitlines()[:12])
+                    terminal.append(preview)
+                    if len(code.splitlines()) > 12:
+                        terminal.append(f"  │ ... (+{len(code.splitlines()) - 12} lines)")
+                    fname = step.get("filename") or f"script-{sid}.py"
+                    if fname.endswith((".md", ".txt", ".json", ".csv", ".html", ".css", ".js", ".py", ".ts")) and not code.lstrip().startswith(("print", "import", "from", "def", "class", "#!")):
+                        file_info = tools.write_file(fname, code)
                         saved = file_info["path"]
                         created_files.append(file_info)
                         yield _sse(tools.event("workspace.write", "ok", f"wrote {saved}", files_changed=[saved]))
                         yield _sse({"type": "file", "step_id": sid, "file": created_files[-1]})
-            else:
-                err = "Model returned no code for this step."
-            terminal.append(f"→ process finished {'exit 0' if ok else 'exit 1'}")
-            if out.strip():
-                terminal.extend(out.strip().splitlines()[:20])
-            if err.strip():
-                terminal.append(f"stderr: {err.strip()[:400]}")
-            collected.append(
-                f"### Code step: {step['title']}\nStatus: {'ok' if ok else 'failed'}\n```\n{(out or err).strip()[:1200]}\n```"
-            )
+                        terminal.append(f"  ✓ wrote {saved}")
+                        ok = True
+                        produced = f"wrote {saved} ({file_info['size']} bytes)"
+                    else:
+                        ran = True
+                        run_ok, out, err = _run_python(code, ws)
+                        if run_ok and out.strip():
+                            result_name = f"output-{sid}.txt"
+                            file_info = tools.write_file(result_name, out)
+                            saved = file_info["path"]
+                            created_files.append(file_info)
+                            yield _sse(tools.event("workspace.write", "ok", f"wrote {saved}", files_changed=[saved]))
+                            yield _sse({"type": "file", "step_id": sid, "file": created_files[-1]})
+                            ok = True
+                            produced = f"ran cleanly (exit 0); output saved to {saved}"
+                        elif run_ok:
+                            missing = "Code ran (exit 0) but printed nothing."
+                        else:
+                            missing = f"Code failed: {(err or out).strip()[:200] or 'no output'}"
+                else:
+                    err = "Model returned no code for this step."
+                    missing = "Model returned no code for this step."
+                if ran:
+                    terminal.append(f"→ process finished {'exit 0' if run_ok else 'exit 1'}")
+                if out.strip():
+                    terminal.extend(out.strip().splitlines()[:20])
+                if err.strip():
+                    terminal.append(f"stderr: {err.strip()[:400]}")
+                collected.append(
+                    f"### Code step: {step['title']}\nStatus: {'ok' if ok else 'failed'}\n```\n{(out or err).strip()[:1200]}\n```"
+                )
 
         else:  # reason
             terminal.append("$ credon think --deep")
@@ -737,8 +930,26 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                 analysis = ""
             collected.append(f"### Analysis: {step['title']}\n{analysis}")
             terminal += ["", analysis[:1000]]
+            ok = bool(analysis.strip())
+            if ok:
+                produced = f"analysis written ({len(analysis.strip())} chars)"
+            else:
+                missing = "model returned no usable analysis"
 
-        yield _sse({"type": "step_done", "step_id": sid, "ok": True, "terminal": terminal[-40:]})
+        # One step_done for every step, carrying the VERIFIED outcome.
+        # The terminal marker line is the record the panel renders from:
+        # a step ticks only when its marker says it produced output.
+        outcome_line = f"◇ step {sid} outcome: {'ok' if ok else 'empty'} - {produced or missing}"
+        terminal.append(outcome_line)
+        step_outcomes.append({
+            "id": sid, "kind": step["kind"], "title": step["title"],
+            "ok": ok, "produced": produced, "missing": missing,
+        })
+        yield _sse({
+            "type": "step_done", "step_id": sid, "ok": ok,
+            "produced": produced, "missing": missing,
+            "terminal": terminal[-40:],
+        })
 
     yield _sse({"type": "status", "stage": "composing", "message": "Composing final report..."})
     final_system = (
@@ -748,7 +959,11 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         "'## Cheat Sheet' with 8-12 bullet points, then '## Quiz' with exactly 10 numbered questions, "
         "each followed by its answer on the next line starting 'Answer:'."
     )
-    final_answer = _agent_final_answer(req, collected, final_system)
+    final_answer = _agent_final_answer(req, collected, final_system, {
+        "sources": all_sources,
+        "files": created_files,
+        "steps": step_outcomes,
+    })
 
     if _is_exam_prep(req.goal):
         pdf_infos, pdf_note = _make_exam_pdfs(req, final_answer, tools, ws)
@@ -770,6 +985,7 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         "answer": final_answer,
         "sources": all_sources[:8],
         "files": created_files,
+        "step_outcomes": step_outcomes,
         "latency_ms": int((time.time() - started) * 1000),
         "metadata": {"routing": {"selected_route": "agent_run_v2"}, "agent": "credon-agent"},
     })

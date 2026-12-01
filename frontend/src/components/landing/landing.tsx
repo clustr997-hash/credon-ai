@@ -47,7 +47,7 @@ function Reveal({
 const NAV_LINKS = [
   { label: "Capabilities", href: "#capabilities" },
   { label: "Agent", href: "#agent" },
-  { label: "Models", href: "#models" },
+  { label: "Under the hood", href: "#models" },
 ];
 
 export default function LandingPage() {
@@ -191,7 +191,7 @@ export default function LandingPage() {
             Proof of work
           </p>
           <h2 className="max-w-xl font-display text-4xl leading-tight tracking-tight md:text-5xl">
-            Real sessions. Real outputs.
+            What a session looks like.
           </h2>
         </Reveal>
         <div className="mt-12 grid gap-4 lg:grid-cols-3">
@@ -292,11 +292,15 @@ export default function LandingPage() {
               Under the hood
             </p>
             <h2 className="mx-auto max-w-2xl font-display text-4xl leading-tight tracking-tight md:text-5xl">
-              One question. Seven lanes. Zero downtime.
+              One question. One Credon mind.
             </h2>
             <p className="mx-auto mt-5 max-w-xl text-stone-600">
-              Credon routes every message across a mesh of free model lanes. If one is busy,
-              another answers — you never see a limit, a quota, or an error.
+              Credon answers with one model, backed by a fallback chain across DeepSeek, Groq
+              and Gemini — and when no provider is reachable it says so instead of inventing an
+              answer.{" "}
+              <Link href="/status" className="font-medium text-[#b4552e] hover:underline">
+                See live provider status →
+              </Link>
             </p>
           </Reveal>
 
@@ -307,9 +311,9 @@ export default function LandingPage() {
           <Reveal delay="d-2">
             <div className="mx-auto mt-12 grid max-w-3xl grid-cols-2 gap-4 sm:grid-cols-4">
               {[
-                { n: "7", l: "model lanes" },
-                { n: "<0.4s", l: "cached answers" },
-                { n: "0", l: "quota errors shown" },
+                { n: "1", l: "model — Credon" },
+                { n: "3", l: "providers in the fallback chain" },
+                { n: "Live", l: "provider status on the status page" },
                 { n: "₹0", l: "forever tier" },
               ].map((stat) => (
                 <div key={stat.l} className="rounded-2xl border border-stone-900/[0.07] bg-white p-5 text-center shadow-sm">
@@ -363,7 +367,7 @@ export default function LandingPage() {
             <ul className="space-y-2 text-[13.5px] text-stone-600">
               <li><a href="#capabilities" className="transition-colors hover:text-stone-900">Capabilities</a></li>
               <li><a href="#agent" className="transition-colors hover:text-stone-900">Agent mode</a></li>
-              <li><a href="#models" className="transition-colors hover:text-stone-900">Model family</a></li>
+              <li><a href="#models" className="transition-colors hover:text-stone-900">Under the hood</a></li>
               <li><Link href="/changelog" className="transition-colors hover:text-stone-900">Changelog</Link></li>
               <li><Link href="/status" className="transition-colors hover:text-stone-900">Status</Link></li>
             </ul>
@@ -429,7 +433,7 @@ function TranscriptCard({
 }
 
 function MeshFlow() {
-  const lanes = ["Alpha", "Flash", "Reasoning", "Deep", "Scout", "+2 more"];
+  const lanes = ["DeepSeek", "Groq", "Gemini"];
   return (
     <div className="mx-auto mt-12 max-w-3xl overflow-hidden rounded-2xl border border-stone-900/[0.08] bg-[#0d0d10] p-6 shadow-xl md:p-8">
       <div className="flex flex-col items-center gap-6 md:flex-row md:gap-4">
@@ -458,7 +462,7 @@ function MeshFlow() {
             ))}
           </div>
           <p className="mt-3 text-center text-[11.5px] leading-relaxed text-white/40">
-            score = headroom · speed · capability · health → best lane answers, rest stay warm
+            fallback chain — first live provider answers; if none is live, Credon says so
           </p>
         </div>
 
@@ -473,30 +477,6 @@ function MeshFlow() {
           <p className="mt-0.5 text-[12.5px] text-white/85">answer + sources</p>
         </div>
       </div>
-    </div>
-  );
-}
-
-function FeatureCard({
-  icon,
-  title,
-  body,
-  className = "",
-}: {
-  icon: React.ReactNode;
-  title: string;
-  body: string;
-  className?: string;
-}) {
-  return (
-    <div
-      className={`group rounded-2xl border border-stone-900/[0.07] bg-white p-6 shadow-sm transition-all duration-300 hover:-translate-y-1 hover:border-[#c9653c]/25 hover:shadow-lg hover:shadow-stone-900/[0.06] ${className}`}
-    >
-      <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-[#c9653c]/10 text-[#b4552e] transition-transform duration-300 group-hover:scale-110">
-        {icon}
-      </div>
-      <h3 className="text-[17px] font-semibold tracking-tight">{title}</h3>
-      <p className="mt-1.5 text-[14px] leading-relaxed text-stone-600">{body}</p>
     </div>
   );
 }
@@ -652,55 +632,5 @@ function AgentCard() {
         </div>
       </div>
     </div>
-  );
-}
-
-/* icons — thin stroke, consistent 20px grid */
-function IconBase({ children }: { children: React.ReactNode }) {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-      {children}
-    </svg>
-  );
-}
-function GlobeIcon() {
-  return (
-    <IconBase>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z" />
-    </IconBase>
-  );
-}
-function DocIcon() {
-  return (
-    <IconBase>
-      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-      <path d="M14 3v5h5M9 13h6M9 17h4" />
-    </IconBase>
-  );
-}
-function TerminalIcon() {
-  return (
-    <IconBase>
-      <rect x="3" y="4" width="18" height="16" rx="2.5" />
-      <path d="m7 9 3 3-3 3M12.5 15H17" />
-    </IconBase>
-  );
-}
-function RouteIcon() {
-  return (
-    <IconBase>
-      <circle cx="5.5" cy="18.5" r="2.5" />
-      <circle cx="18.5" cy="5.5" r="2.5" />
-      <path d="M8 18.5h6.5a4 4 0 0 0 4-4v-1M5.5 16v-6.5a4 4 0 0 1 4-4H16" />
-    </IconBase>
-  );
-}
-function BrainIcon() {
-  return (
-    <IconBase>
-      <path d="M12 4.5a3 3 0 0 0-3 3v9a3 3 0 0 0 6 0v-9a3 3 0 0 0-3-3z" />
-      <path d="M9 8H7a3 3 0 0 0-1 5.8A3 3 0 0 0 9 19h1M15 8h2a3 3 0 0 1 1 5.8A3 3 0 0 1 15 19h-1" />
-    </IconBase>
   );
 }

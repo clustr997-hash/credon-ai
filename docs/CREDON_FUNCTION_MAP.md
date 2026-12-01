@@ -293,6 +293,80 @@ No commits, no pushes, no `git checkout/reset/clean` used.
 | `docs/*.md`, `backend/docs/*` | Documentation; out of scope for a code audit. |
 | Anything in files owned by other workers (`message.tsx`, `workspace.tsx`, `avatar-panel.tsx`, `credon-avatar.tsx`, `firebase.json`, `services/models.py`, `credon_brain.py`, `generation_v2.py`, `lib/api.ts`, app route pages, landing) | Untouched per instructions — dead-code candidates inside them (if any) are listed here for the coordinator instead of edited. None were found that are provably dead without editing those files: the model picker and notifications toggle in `workspace.tsx`/`settings-modal.tsx` are UI decisions, not dead code. |
 
+## G. Worker F — home-screen icon, removals, expense-calculator skill (1 Dec 2026 ~22:15 IST)
+
+**Verification:** `npx tsc --noEmit` clean (exit 0); `next build` passes
+(16/16 static pages, incl. `/pcl-live` — route kept). Build artifacts
+reverted (`frontend/out` restored, `frontend/.next` removed,
+`next-env.d.ts` + `tsconfig.tsbuildinfo` restored to HEAD). No commits, no
+pushes. Files touched: `frontend/public/manifest.webmanifest`,
+`frontend/public/credon-avatar-icon.svg` (new),
+`frontend/src/app/layout.tsx`, `frontend/src/components/chat/skills-panel.tsx`,
+`frontend/src/components/landing/landing.tsx`, this map. Nothing else.
+
+### G1. Home-screen icon (new) — SVG, not PNG (coordinator correction 1 Dec 2026 ~22:45 IST)
+
+Worker F rendered the 3D avatar character (`credon-avatar.tsx`, Classic look, no
+cap — the white C is the smile, per the component) to PNGs with resvg and
+render-checked them (C legible at 192px and 48px). **The PNGs could not be
+deployed:** the GitHub snapshot push accepts UTF-8 text only, and the
+single-file upload route stores its `content` argument verbatim as text —
+the first PNG uploaded that way landed as 19,356 bytes of base64 text, not
+a PNG (verified via raw.githubusercontent.com; the broken file was deleted
+again). `docs/image.png` in the repo came from the human initial commit,
+not from any connector route. So the icon ships as a standalone SVG instead:
+
+| File | Purpose |
+|---|---|
+| `frontend/public/credon-avatar-icon.svg` | The same 3D character, static, Classic look — same shapes/gradients as `credon-avatar.tsx`, character in the central 80% of a 60-unit viewBox (maskable safe zone). Render-checked at 192px and 48px (cairosvg + Lanczos downscale): C, eyes, blush and feet legible. |
+
+Manifest `icons` lists the SVG twice (`purpose: any` + `purpose: maskable`,
+`sizes: "any"`). Modern Android Chrome accepts an SVG manifest icon for Add
+to Home screen — Swapnil's phone is Android (Vivo V27), so this is the icon
+he will see. Favicon unchanged: `layout.tsx` `icon`/`shortcut` still
+`/credon-logo.svg`; `apple` points at the SVG as a best-effort (iOS ignores
+SVG touch icons — iPhones fall back to a screenshot). An iOS PNG can be
+uploaded later via the GitHub web UI (Upload files in `frontend/public/`).
+Not used: the old smiley (long gone) and the black-C variant — that question
+is still open with Swapnil, so it was not silently picked. **Not verifiable
+from this VM:** actual Add-to-Home-Screen behaviour on a real phone
+(install prompt, icon shown on the home screen).
+
+### G2. Removals executed (proof log)
+
+| Removed / hid | Proof |
+|---|---|
+| `/pcl-live` — HIDE confirmed already in effect | Repo-wide grep finds zero links to it: only its own `page.tsx` and a comment in `core.tsx:14` mention `pcl-live`. No code change needed; route kept for debugging, still renders in the build (16/16 pages). |
+| `landing.tsx`: `FeatureCard` + `IconBase`/`GlobeIcon`/`DocIcon`/`TerminalIcon`/`RouteIcon`/`BrainIcon` | Defined, never rendered: grep before removal found only their own definitions, zero uses repo-wide. Removed (~2.2k chars). |
+| Landing stale copy (not code, but visibly wrong claims) | "One question. Seven lanes. Zero downtime." + "you never see a limit, a quota, or an error" is false today: exactly one model (`credon`), the mesh is effectively off (needs `NEXT_PUBLIC_*` keys, none set), and DeepSeek 402 quota errors exist. Rewrote to "One question. One Credon mind." + one model backed by a 3-provider fallback chain (DeepSeek → Groq → Gemini), with a link to `/status`; stats now "1 model — Credon" / "3 providers in the fallback chain" / "Live provider status" / "₹0 forever tier"; `MeshFlow` lanes are now DeepSeek/Groq/Gemini with an honest fallback caption. "Real sessions. Real outputs." → "What a session looks like." (the transcripts are hard-coded mocks, not real sessions). Nav "Models" + footer "Model family" → "Under the hood"; the `#models` anchor is kept so no link breaks. No redesign, no dead links found (all footer/nav links resolve to real routes/anchors). |
+
+### G3. Expense-calculator skill (entry point, not a calculator)
+
+`skills-panel.tsx`: new "Expense calculator" card (₹ glyph), `SkillId`
+extended with `"expense-calculator"`. It runs through the existing
+`handleRunSkill` → Agent mode path — no `workspace.tsx` change was needed
+(`handleRunSkill` is skill-agnostic; verified by reading it). The goal is
+shaped for a 19-year-old engineering student with student-life categories
+(food, travel, phone/data, study material, fun) and a monthly budget view;
+income/expenses typed in the card ride as context, and with the box empty
+the goal tells the agent to ask one short question first (monthly income +
+top 3 spending categories) instead of guessing numbers. The card copy says
+it runs through Agent mode and needs a working model key, and will say so
+instead of faking it. No calculator UI or logic was built here — the parent
+builds the calculator directly as an artifact; this is the Credon entry
+point for later.
+
+### G4. Deliberately left (out of this worker's scope, or already gone)
+
+| Item | Why it stays / was not touched |
+|---|---|
+| Model picker UI (§A2 HIDE) | Lives in `workspace.tsx:1544/1579` (`selectedModel` state) — outside worker F's allowed files. Verdict stands; needs the coordinator or a worker allowed to touch `workspace.tsx`. |
+| Notifications toggle (§C.6 CUT) | Already gone — `settings-modal.tsx` has only two toggles, "Live web search" and "Spoken replies"; every remaining "notify" hit is the `onNotify` toast callback. Nothing to cut. |
+| Tasks modal / slash commands HIDE (§A2) | Live in `workspace.tsx`, outside allowed files — not edited. |
+| Backend endpoint cuts (§C.1–4: v1 `/generate/*`, `/ingest/bulk`, `/ingest/pdf-academic`, `/notifications/*`, `/agent/files`, `/cognitive/teach|feedback`, `/api/suggestions`, `/cognitive/think/stream`, `push_notify.py`/`push_store.py`) | Backend files, outside worker F's frontend scope — still open for the coordinator's decision. |
+| Favicon + `src/app/icon.svg` | Untouched per the task (SVG logo stays the favicon). |
+| `frontend/out/` (tracked static export) | The build rewrote it and `rm -rf frontend/out` briefly deleted tracked files; restored with `git checkout -- frontend/out`. `tsconfig.tsbuildinfo` was also restored to HEAD (it had been dirtied by a concurrent worker's run before this worker's `tsc`; it regenerates on the next typecheck). |
+
 ## F. Things I could not verify
 
 - **Phone behaviour** (avatar animation, action-row visibility, PDF attach +

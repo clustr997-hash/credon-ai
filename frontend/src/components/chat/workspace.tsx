@@ -518,6 +518,7 @@ export function Workspace() {
     // stays in the composer: extraction must finish first, so the text
     // below is complete when the message is sent.)
     if ((!text && attached.length === 0) || streaming || !authReady) return;
+    setAvatarAckKey((k) => k + 1); // avatar reacts the moment a message is sent — before the look-command / image-gen early returns, so every real send reacts
     if (!text) text = defaultInstructionFor(attached);
     // Skills run through Agent mode even when the composer is in chat mode.
     const runMode = opts.forceMode ?? mode;
@@ -592,7 +593,6 @@ export function Workspace() {
     setMessages((prev) => [...prev, userMessage, assistantMessage]);
     setQuery("");
     setStreaming(true);
-    setAvatarAckKey((k) => k + 1); // avatar nods when a message is sent
     setStage(runMode === "agent" ? "planning" : "searching");
 
     const controller = new AbortController();
@@ -1478,7 +1478,7 @@ export function Workspace() {
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
           {messages.length === 0 ? (
             <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-24">
-              <EmptyStateHero name={displayName} onPick={(q) => (mode === "agent" ? setQuery(q) : void send(q))} mode={mode} />
+              <EmptyStateHero name={displayName} onPick={(q) => (mode === "agent" ? setQuery(q) : void send(q))} mode={mode} sessions={sessions} subjects={memory.subjects} />
               <SkillsPanel
                 onRunSkill={(req) => void handleRunSkill(req)}
                 runningSkill={skillRunning}

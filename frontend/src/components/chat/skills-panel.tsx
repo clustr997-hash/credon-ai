@@ -10,7 +10,7 @@ import { getLiveApiBase } from "@/lib/api";
  * Wiring (coordinator): render <SkillsPanel onRunSkill={...} ... /> where
  * skills should be offered (e.g. the empty state / a Skills tab).
  *  - onRunSkill({ skill, goal, context }) is called for exam-prep,
- *    research and build-tool. Wire it to the existing agent run
+ *    research, build-tool and expense-calculator. Wire it to the existing agent run
  *    (POST /api/v1/agent/run, guest works with user_id only) — the
  *    goal strings are shaped so the agent's forced exam-prep plan and
  *    file writing kick in. The agent's own progress shows in chat;
@@ -24,7 +24,7 @@ import { getLiveApiBase } from "@/lib/api";
  * No new dependencies. Theme-aware via the app CSS variables.
  */
 
-export type SkillId = "exam-prep" | "research" | "build-tool" | "refinery";
+export type SkillId = "exam-prep" | "research" | "build-tool" | "expense-calculator" | "refinery";
 
 export type SkillRunRequest = {
   skill: SkillId;
@@ -95,6 +95,13 @@ const SKILLS: {
     output: "Working code as files + a run report showing it works",
   },
   {
+    id: "expense-calculator",
+    title: "Expense calculator",
+    glyph: "₹",
+    input: "Monthly income + what you spend on",
+    output: "A personal expense calculator as working files + a run report",
+  },
+  {
     id: "refinery",
     title: "Answer Refinery",
     glyph: "◆",
@@ -116,6 +123,9 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
   const [topic, setTopic] = useState("");
   const [notes, setNotes] = useState("");
   const [toolDesc, setToolDesc] = useState("");
+
+  /* expense-calculator input */
+  const [expenses, setExpenses] = useState("");
 
   /* refinery inputs */
   const [question, setQuestion] = useState("");
@@ -144,6 +154,16 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
         skill,
         goal: `Research report: ${topic.trim()}. Write a sourced report with a clear couldn't-verify list for claims that could not be confirmed from sources.`,
         context: "",
+      });
+    } else if (skill === "expense-calculator") {
+      // Entry point, not a calculator: the Agent builds it as working
+      // files and runs it with the user's numbers. Income/expenses ride
+      // as context when given; without them the goal tells the agent to
+      // ask one short question first instead of guessing numbers.
+      onRunSkill({
+        skill,
+        goal: `Build me a personal expense calculator as working code files in the workspace, run it with my numbers, and give a short run report showing it works. Make it personal to me — a 19-year-old engineering student — with categories that fit student life (food, travel, phone/data, study material, fun) and a monthly budget view that shows where the money goes. If I haven't given my income and expenses, ask me one short question first — my monthly income and my top 3 spending categories — instead of guessing numbers.`,
+        context: expenses.trim(),
       });
     } else {
       if (!toolDesc.trim()) return;
@@ -337,6 +357,32 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       >
                         {isRunning ? "Running…" : "Build it"}
                       </button>
+                    </div>
+                  )}
+
+                  {skill.id === "expense-calculator" && (
+                    <div className="flex flex-col gap-2">
+                      <textarea
+                        value={expenses}
+                        onChange={(e) => setExpenses(e.target.value)}
+                        placeholder="Monthly income + what you spend on — e.g. ₹8,000/month; food ₹3,000, travel ₹800, phone ₹300… and what you want to track"
+                        rows={3}
+                        className="resize-y rounded-lg border px-3 py-2 text-[13px] outline-none"
+                        style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                      />
+                      <button
+                        onClick={() => runAgentSkill("expense-calculator")}
+                        disabled={disabled || isRunning}
+                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        style={{ background: "var(--accent)", color: "#fff" }}
+                      >
+                        {isRunning ? "Running…" : "Build my expense calculator"}
+                      </button>
+                      <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                        Runs through Agent mode — it needs a working model key to build and run the code, and will say
+                        so instead of faking it if none is live. Leave the box empty and Credon asks one short
+                        question first instead of guessing your numbers.
+                      </p>
                     </div>
                   )}
 

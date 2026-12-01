@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import type { Message, Source } from "@/lib/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Message, SessionSummary, Source } from "@/lib/api";
 import { domainOf, faviconFor } from "@/lib/api";
 import { Markdown } from "./markdown";
 import { AgentPanel } from "./agent-panel";
@@ -614,32 +614,264 @@ export function TypingIndicator({ stage }: { stage: string }) {
   );
 }
 
+/* ── dynamic home suggestions ──
+   The old four chips were identical on every visit. These are built
+   from real state only — never invented:
+   - time of day (the greeting already varies; the chips fit it too),
+   - the user's own recent sessions: `preview` is the session's first
+     question (≤120 chars, newest first), so "Continue: <topic>" only
+     ever names a session that exists, and a thread chip (PDF / exam /
+     Credon / BAIL-MAN) only appears when that preview mentions it,
+   - subjects the user typed in their profile ("Revise <subject>").
+   With no history at all, a rotating generic pool still changes every
+   visit: the seed is day-of-year + home visits (localStorage, so it
+   works for guests with no account), and the last set shown is stored
+   so the next visit never repeats the same four. Every chip still
+   carries a real `q` that gets sent on tap. */
+
+type StarterChip = { icon?: React.ReactNode; label: string; q: string };
+
+const VISITS_KEY = "credon-home-visits";
+const LAST_CHIPS_KEY = "credon-home-last-chips";
+
+function readVisitCount(): number {
+  if (typeof window === "undefined") return 0;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(VISITS_KEY) || "null") as { count?: unknown } | null;
+    return typeof parsed?.count === "number" ? parsed.count : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function bumpVisitCount(): void {
+  try {
+    localStorage.setItem(VISITS_KEY, JSON.stringify({ count: readVisitCount() + 1 }));
+  } catch {
+    /* private mode — rotation still varies by date */
+  }
+}
+
+/* Small deterministic PRNG so a seed always yields the same order. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function seededShuffle<T>(items: readonly T[], seed: number): T[] {
+  const arr = [...items];
+  const rand = mulberry32(seed);
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/* Short label from a session preview: whole words, never mid-word. */
+function shortTopic(preview: string): string {
+  const clean = preview.replace(/\s+/g, " ").trim();
+  if (clean.length <= 34) return clean;
+  const cut = clean.slice(0, 34);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > 20 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+}
+
+type RecentThread = "pdf" | "exam" | "credon" | "film";
+
+/* Which ongoing thread a recent session belongs to, from its own first
+ * question. No match → no thread chip, never a guessed one. */
+function detectThread(preview: string): RecentThread | null {
+  const p = preview.toLowerCase();
+  if (/\b(pdf|pyq|question paper|previous year)\b/.test(p)) return "pdf";
+  if (/\b(exam|dbms|dsa|placement|revision|revise|cheat[- ]?sheet|quiz|semester|unit\s*\d)\b/.test(p)) return "exam";
+  if (/\bcredon\b/.test(p)) return "credon";
+  if (/\b(bail-?man|film|reel|shot list)\b/.test(p)) return "film";
+  return null;
+}
+
+function threadChip(thread: RecentThread, topic: string, preview: string): StarterChip {
+  switch (thread) {
+    case "pdf":
+      return { icon: <IconFile size={14} />, label: "Quiz me on that PDF", q: `Quiz me on the PDF we worked on — "${preview}". One question at a time, and explain the answer when I get stuck.` };
+    case "exam":
+      return { icon: <IconSparkle size={14} />, label: "Cheat-sheet from my notes", q: `Make a cheat-sheet from the notes in our recent chat about "${preview}".` };
+    case "credon":
+      return { icon: <IconSparkle size={14} />, label: "Next step on Credon", q: `What's the next step on building Credon, based on our recent chat about "${preview}"?` };
+    case "film":
+      return { icon: <IconSparkle size={14} />, label: "Work on BAIL-MAN", q: `Let's work on BAIL-MAN — pick up from our recent chat about "${preview}".` };
+  }
+}
+
+const TIME_POOLS: Record<"late" | "morning" | "afternoon" | "evening", StarterChip[]> = {
+  late: [
+    { icon: <IconSparkle size={14} />, label: "Plan tomorrow", q: "Help me plan tomorrow — study time, Credon work, and the one thing I must finish." },
+    { icon: <IconRefresh size={14} />, label: "One last quiz question", q: "Ask me one quick quiz question on an engineering topic — keep it short." },
+    { icon: <IconGlobe size={14} />, label: "Today's tech news, briefly", q: "Summarise today's most important tech news in a few lines." },
+    { icon: <IconSparkle size={14} />, label: "One useful idea for tonight", q: "Give me one useful idea to think about before I sleep — something practical." },
+    { icon: <IconRefresh size={14} />, label: "Wind-down revision", q: "A short, calm revision round before I stop for the day — one question at a time." },
+  ],
+  morning: [
+    { icon: <IconSparkle size={14} />, label: "Plan my day", q: "Help me plan today — study, Credon work, and the one thing I must finish." },
+    { icon: <IconRefresh size={14} />, label: "Quick revision quiz", q: "Give me a quick 10-minute revision — ask me one question at a time." },
+    { icon: <IconSparkle size={14} />, label: "Teach me one concept", q: "Teach me one important exam concept in simple words — your pick, with an example." },
+    { icon: <IconGlobe size={14} />, label: "This morning's news", q: "Summarise this morning's most important news in India and the world, briefly." },
+    { icon: <IconRefresh size={14} />, label: "Make today's study plan", q: "Make me a study plan for today — exam prep, with time blocks." },
+    { icon: <IconSparkle size={14} />, label: "Explain a concept simply", q: "Explain how transformers work in simple words" },
+  ],
+  afternoon: [
+    { icon: <IconGlobe size={14} />, label: "Research with live sources", q: "What are this week's biggest AI breakthroughs?" },
+    { icon: <IconSparkle size={14} />, label: "Explain a concept simply", q: "Explain how transformers work in simple words" },
+    { icon: <IconFile size={14} />, label: "Work with my PDFs", q: "I want to work with a PDF — what can you do with one I upload?" },
+    { icon: <IconRefresh size={14} />, label: "Plan something big", q: "Help me plan a 30-day DSA prep schedule for placements" },
+    { icon: <IconSparkle size={14} />, label: "Teach me something in 5 minutes", q: "Teach me something useful in 5 minutes — your pick, explained simply." },
+    { icon: <IconGlobe size={14} />, label: "Today's tech news", q: "Summarise today's most important tech news in a few lines." },
+  ],
+  evening: [
+    { icon: <IconSparkle size={14} />, label: "Plan tomorrow", q: "Help me plan tomorrow — study time, Credon work, and the one thing I must finish." },
+    { icon: <IconRefresh size={14} />, label: "Quick quiz", q: "Quiz me — one question at a time, on an engineering topic of your choice." },
+    { icon: <IconGlobe size={14} />, label: "Today's tech news", q: "Summarise today's most important tech news in a few lines." },
+    { icon: <IconSparkle size={14} />, label: "Teach me something in 5 minutes", q: "Teach me something useful in 5 minutes — your pick, explained simply." },
+    { icon: <IconRefresh size={14} />, label: "Make a study plan", q: "Make me a study plan for this week — exam prep, with daily targets." },
+    { icon: <IconSparkle size={14} />, label: "Explain a concept simply", q: "Explain how transformers work in simple words" },
+  ],
+};
+
+/* Fallback pool: used to fill the set, and the whole set when there is
+ * no recent history at all. Still rotates by seed on every visit. */
+const GENERIC_POOL: StarterChip[] = [
+  { icon: <IconSparkle size={14} />, label: "Explain a concept simply", q: "Explain how transformers work in simple words" },
+  { icon: <IconGlobe size={14} />, label: "Research with live sources", q: "What are this week's biggest AI breakthroughs?" },
+  { icon: <IconFile size={14} />, label: "Work with my PDFs", q: "I want to work with a PDF — what can you do with one I upload?" },
+  { icon: <IconRefresh size={14} />, label: "Plan something big", q: "Help me plan a 30-day DSA prep schedule for placements" },
+  { icon: <IconSparkle size={14} />, label: "Teach me something in 5 minutes", q: "Teach me something useful in 5 minutes — your pick, explained simply." },
+  { icon: <IconGlobe size={14} />, label: "Today's tech news", q: "Summarise today's most important tech news in a few lines." },
+  { icon: <IconRefresh size={14} />, label: "Make a study plan", q: "Make me a study plan for this week — exam prep, with daily targets." },
+  { icon: <IconGlobe size={14} />, label: "Biggest story today, simply", q: "What's the biggest story in the world today, explained simply?" },
+];
+
+/* Agent mode keeps its goal templates — those are job starters, not
+ * home suggestions, and rotating them would hide the point of the mode. */
+const AGENT_STARTERS: StarterChip[] = [
+  { label: "Build a Python expense tracker", q: "Build a simple expense tracker in Python with a CSV storage layer, add/update/list features and a demo run" },
+  { label: "Research + write a mini report", q: "Research the current state of solid-state batteries and write a one-page report with sources" },
+  { label: "Scrape & analyze a web page", q: "Open https://news.ycombinator.com and summarize the top 5 stories with links" },
+  { label: "Make a slide deck", q: "Make a 6-slide deck about the solar system with a '## Slide N:' structure I can export to PPTX" },
+];
+
+/* Pure picker: exactly 4 chips. Session chips are capped at 2 so at
+ * least half the set always rotates, even with the same history. */
+export function pickStarters(opts: { hour: number; sessions: SessionSummary[]; subjects?: string; seed: number }): StarterChip[] {
+  const { hour, sessions, subjects, seed } = opts;
+  const part = hour < 5 ? "late" : hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening";
+  const picked: StarterChip[] = [];
+  const seen = new Set<string>();
+  const add = (chip: StarterChip) => {
+    if (picked.length >= 4 || seen.has(chip.label)) return;
+    seen.add(chip.label);
+    picked.push(chip);
+  };
+
+  // 1. Continuations from real recent sessions (newest first, max 2 chips).
+  const recents = [...(sessions || [])]
+    .filter((s) => s.preview && s.preview.trim())
+    .sort((a, b) => Date.parse(b.last_updated || "") - Date.parse(a.last_updated || ""))
+    .slice(0, 2);
+  for (const s of recents) {
+    if (picked.length >= 2) break;
+    const preview = s.preview.replace(/\s+/g, " ").trim();
+    const topic = shortTopic(preview);
+    add({ icon: <IconRefresh size={14} />, label: `Continue: ${topic}`, q: `Continue where we left off on "${preview}" — give me a one-line recap of what we covered, then pick up from there.` });
+    if (picked.length >= 2) break;
+    const thread = detectThread(preview);
+    if (thread) add(threadChip(thread, topic, preview));
+  }
+
+  // 2. A subject the user typed in their own profile, when there is one.
+  const firstSubject = (subjects || "")
+    .split(",")
+    .map((x) => x.trim())
+    .find(Boolean);
+  if (firstSubject) {
+    add({ icon: <IconSparkle size={14} />, label: `Revise ${shortTopic(firstSubject)}`, q: `Quiz me on ${firstSubject} — one question at a time, exam style.` });
+  }
+
+  // 3. Time-of-day pool, rotated by seed.
+  for (const chip of seededShuffle(TIME_POOLS[part], seed)) add(chip);
+
+  // 4. Generic pool, rotated by a different seed, to fill to 4.
+  for (const chip of seededShuffle(GENERIC_POOL, seed + 7)) add(chip);
+
+  return picked.slice(0, 4);
+}
+
 export function EmptyStateHero({
   name,
   onPick,
   mode,
+  sessions,
+  subjects,
 }: {
   name: string;
   onPick: (q: string) => void;
   mode?: string;
+  sessions?: SessionSummary[];
+  subjects?: string;
 }) {
   const hour = new Date().getHours();
   const greeting = hour < 5 ? "Working late" : hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
 
-  const starters: { icon?: React.ReactNode; label: string; q: string }[] =
-    mode === "agent"
-      ? [
-          { label: "Build a Python expense tracker", q: "Build a simple expense tracker in Python with a CSV storage layer, add/update/list features and a demo run" },
-          { label: "Research + write a mini report", q: "Research the current state of solid-state batteries and write a one-page report with sources" },
-          { label: "Scrape & analyze a web page", q: "Open https://news.ycombinator.com and summarize the top 5 stories with links" },
-          { label: "Make a slide deck", q: "Make a 6-slide deck about the solar system with a '## Slide N:' structure I can export to PPTX" },
-        ]
-      : [
-          { icon: <IconSparkle size={14} />, label: "Explain a concept simply", q: "Explain how transformers work in simple words" },
-          { icon: <IconGlobe size={14} />, label: "Research with live sources", q: "What are this week's biggest AI breakthroughs?" },
-          { icon: <IconFile size={14} />, label: "Work with my PDFs", q: "Summarize the key points of the document I uploaded" },
-          { icon: <IconRefresh size={14} />, label: "Plan something big", q: "Help me plan a 30-day DSA prep schedule for placements" },
-        ];
+  // Rotation seed: day-of-year + home visits (localStorage, so it works
+  // for guests with no account). Read once per mount; the count is
+  // bumped in an effect below so the next visit gets a new seed.
+  const [seed] = useState(() => {
+    const now = new Date();
+    const dayOfYear = Math.floor((now.getTime() - new Date(now.getFullYear(), 0, 0).getTime()) / 86400000);
+    return dayOfYear * 1000 + readVisitCount();
+  });
+
+  useEffect(() => {
+    bumpVisitCount();
+  }, []);
+
+  const starters = useMemo(() => {
+    if (mode === "agent") return AGENT_STARTERS;
+    let attempt = seed;
+    let picked = pickStarters({ hour, sessions: sessions ?? [], subjects, seed: attempt });
+    // Never the same four twice in a row: compare the SET (order-free),
+    // so a mere reshuffle of the same four still counts as a repeat.
+    // If it matches the last set shown, re-roll with the next seed
+    // (a few tries, then accept).
+    if (typeof window !== "undefined") {
+      try {
+        const last = localStorage.getItem(LAST_CHIPS_KEY);
+        let guard = 0;
+        while (last && picked.map((c) => c.label).sort().join("|") === last && guard < 5) {
+          attempt += 1;
+          guard += 1;
+          picked = pickStarters({ hour, sessions: sessions ?? [], subjects, seed: attempt });
+        }
+      } catch {
+        /* private mode */
+      }
+    }
+    return picked;
+  }, [mode, hour, sessions, subjects, seed]);
+
+  useEffect(() => {
+    if (mode === "agent") return;
+    try {
+      localStorage.setItem(LAST_CHIPS_KEY, starters.map((c) => c.label).sort().join("|"));
+    } catch {
+      /* private mode */
+    }
+  }, [starters, mode]);
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 pb-24">

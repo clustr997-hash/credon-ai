@@ -41,7 +41,10 @@ export const metadata: Metadata = {
   icons: {
     icon: "/credon-logo.svg",
     shortcut: "/credon-logo.svg",
-    apple: "/credon-logo.svg",
+    // SVG best-effort: iOS ignores SVG touch icons, so iPhones fall back
+    // to a screenshot; a PNG can be uploaded via the GitHub web UI later.
+    // Android uses the manifest's SVG icon (see credon-avatar-icon.svg).
+    apple: "/credon-avatar-icon.svg",
   },
   openGraph: {
     title: "Credon AI",

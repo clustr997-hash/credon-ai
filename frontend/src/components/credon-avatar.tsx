@@ -24,7 +24,11 @@ import { useEffect, useId, useState } from "react";
  *   touch and sits at a little laptop, typing — its little arms bob on
  *   the keyboard and the keys flash.
  * - Acknowledgement: pass a changing `ackKey` (e.g. bump it when the user
- *   sends a message) and the avatar does a quick bounce/nod.
+ *   sends a message) and the avatar does a quick bounce/nod AND pops its
+ *   own reaction bubble — a little white pop with Credon's own C-mark and
+ *   a sparkle, drawn in the same SVG style (no emoji character, no
+ *   thumbs-up copied from anyone else). The bubble lives ~1.2s, then
+ *   fades; the working scene takes over underneath it cleanly.
  * - Changeable look: classic / sunglasses / headphones / cap, drawn as
  *   overlays on the character (lenses over the eyes, a cap on its head,
  *   a band + cups for headphones). The chosen look is saved in
@@ -115,7 +119,10 @@ export function CredonAvatar({
   working?: boolean;
   /** Overrides the saved look. When omitted, the saved look is used. */
   look?: CredonLook;
-  /** Bump this to trigger the acknowledgement bounce (e.g. on send). */
+  /** Bump this to trigger the acknowledgement: a quick bounce/nod plus
+   *  Credon's own reaction bubble (its C-mark with a sparkle) popping
+   *  above the character for ~1.2s. Re-mounts on every change, so rapid
+   *  double-sends re-trigger cleanly. */
   ackKey?: number;
   className?: string;
 }) {
@@ -141,7 +148,7 @@ export function CredonAvatar({
 
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center ${isWorking ? "credon-avatar-working" : "credon-avatar-idle"} ${className}`}
+      className={`relative inline-flex shrink-0 items-center justify-center ${isWorking ? "credon-avatar-working" : "credon-avatar-idle"} ${className}`}
       style={{ width: size, height: size }}
       role="img"
       aria-label="Credon"
@@ -311,6 +318,35 @@ export function CredonAvatar({
           )}
         </svg>
       </span>
+
+      {/* Credon's own reaction: a little pop bubble with its C-mark and a
+          sparkle, keyed to ackKey so every send re-pops it — even a rapid
+          double-send. It floats above the character while the bounce
+          plays, then fades on its own; the working scene (laptop) takes
+          over underneath without fighting it, and the look overlays
+          (cap/shades/headphones) stay on the character throughout. Pure
+          SVG + CSS — no emoji character, no thumbs-up. */}
+      {ackKey > 0 && (
+        <span
+          key={ackKey}
+          className="credon-avatar-react pointer-events-none absolute"
+          style={{ width: "38%", height: "38%", top: "-10%", right: "-12%" }}
+          aria-hidden
+        >
+          <svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            {/* tail pointing down-left at the character (drawn first so the
+                bubble circle covers its base) */}
+            <path d="M7.5 17.5 L5 21.5 L10.5 19.5 Z" fill="#FFFFFF" stroke="#E08158" strokeWidth="1" strokeLinejoin="round" />
+            <circle cx="12" cy="11" r="10" fill="#FFFFFF" stroke="#E08158" strokeWidth="1.4" />
+            {/* mini C-swirl — Credon's own mark, same shape as the face */}
+            <path d="M15.8 6.8 A 5.2 5.2 0 1 0 16.6 15.4" stroke="#E08158" strokeWidth="2.1" strokeLinecap="round" fill="none" />
+            <circle cx="12" cy="11" r="1.5" fill="#E08158" />
+            {/* tiny sparkle */}
+            <path d="M19 5.2 L19.6 6.2 L20.6 6.8 L19.6 7.4 L19 8.4 L18.4 7.4 L17.4 6.8 L18.4 6.2 Z" fill="#F5A623" />
+          </svg>
+        </span>
+      )}
+
       <style jsx>{`
         .credon-avatar-idle {
           animation: credon-avatar-idle-bob 4s ease-in-out infinite;
@@ -354,6 +390,10 @@ export function CredonAvatar({
         .credon-avatar-ack {
           animation: credon-avatar-ack-bounce 0.55s ease;
         }
+        .credon-avatar-react {
+          animation: credon-avatar-react-pop 1.2s ease-out both;
+          filter: drop-shadow(0 1px 2px rgba(58, 30, 16, 0.25));
+        }
         @keyframes credon-avatar-idle-bob {
           0%, 100% { transform: translateY(0); }
           50% { transform: translateY(-1.5px); }
@@ -384,6 +424,13 @@ export function CredonAvatar({
           35% { transform: translateY(-4px) scale(1.06); }
           70% { transform: translateY(0.5px) scale(0.99); }
           100% { transform: translateY(0) scale(1); }
+        }
+        @keyframes credon-avatar-react-pop {
+          0% { opacity: 0; transform: scale(0.3) translateY(5px); }
+          16% { opacity: 1; transform: scale(1.15) translateY(0); }
+          28% { transform: scale(1) translateY(-1px); }
+          72% { opacity: 1; transform: scale(1) translateY(-1px); }
+          100% { opacity: 0; transform: scale(0.9) translateY(-4px); }
         }
       `}</style>
     </span>
