@@ -2,7 +2,7 @@
   "file": "credon_distill_eval.meta.json",
   "system_prompt": "You are Credon AI, an intelligent assistant that explains clearly and accurately.",
   "categories": {
-    "eval": 20
+    "eval": 50
   },
   "lines": [
     {
@@ -83,6 +83,126 @@
     },
     {
       "line": 20,
+      "category": "eval"
+    },
+    {
+      "line": 21,
+      "category": "eval"
+    },
+    {
+      "line": 22,
+      "category": "eval"
+    },
+    {
+      "line": 23,
+      "category": "eval"
+    },
+    {
+      "line": 24,
+      "category": "eval"
+    },
+    {
+      "line": 25,
+      "category": "eval"
+    },
+    {
+      "line": 26,
+      "category": "eval"
+    },
+    {
+      "line": 27,
+      "category": "eval"
+    },
+    {
+      "line": 28,
+      "category": "eval"
+    },
+    {
+      "line": 29,
+      "category": "eval"
+    },
+    {
+      "line": 30,
+      "category": "eval"
+    },
+    {
+      "line": 31,
+      "category": "eval"
+    },
+    {
+      "line": 32,
+      "category": "eval"
+    },
+    {
+      "line": 33,
+      "category": "eval"
+    },
+    {
+      "line": 34,
+      "category": "eval"
+    },
+    {
+      "line": 35,
+      "category": "eval"
+    },
+    {
+      "line": 36,
+      "category": "eval"
+    },
+    {
+      "line": 37,
+      "category": "eval"
+    },
+    {
+      "line": 38,
+      "category": "eval"
+    },
+    {
+      "line": 39,
+      "category": "eval"
+    },
+    {
+      "line": 40,
+      "category": "eval"
+    },
+    {
+      "line": 41,
+      "category": "eval"
+    },
+    {
+      "line": 42,
+      "category": "eval"
+    },
+    {
+      "line": 43,
+      "category": "eval"
+    },
+    {
+      "line": 44,
+      "category": "eval"
+    },
+    {
+      "line": 45,
+      "category": "eval"
+    },
+    {
+      "line": 46,
+      "category": "eval"
+    },
+    {
+      "line": 47,
+      "category": "eval"
+    },
+    {
+      "line": 48,
+      "category": "eval"
+    },
+    {
+      "line": 49,
+      "category": "eval"
+    },
+    {
+      "line": 50,
       "category": "eval"
     }
   ]

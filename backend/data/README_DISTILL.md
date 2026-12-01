@@ -10,9 +10,9 @@ free Colab/Kaggle GPUs.
 
 | File | What it is |
 | --- | --- |
-| `credon_distill_pilot.jsonl` | Pilot training set. 50 examples (batch 1 of the 500-example pilot). |
+| `credon_distill_pilot.jsonl` | Pilot training set. 100 examples (batches 1–2 of the 500-example pilot). |
 | `credon_distill_pilot.meta.json` | Per-line category of the pilot file, plus the mix counts. |
-| `credon_distill_eval.jsonl` | Held-out blind-test set. 20 questions + reference answers. Never train on this file. |
+| `credon_distill_eval.jsonl` | Held-out blind-test set. 50 questions + reference answers. Never train on this file. |
 | `credon_distill_eval.meta.json` | Meta for the eval file. |
 | `../scripts/build_distill_dataset.py` | Validator (and record builder). The quality gate. |
 
@@ -33,14 +33,18 @@ exactly, so the training pipeline can consume the file directly:
 - `output`: Credon's answer, in Credon's voice.
 - `system`: identical in every example. Never vary it.
 
-## Mix (pilot batch 1: 50)
+## Mix (pilot batches 1–2: 100)
 
 | Category | Count | Share |
 | --- | --- | --- |
-| `concept` — DSA, DBMS, OS, CN, ML, maths, electronics, explained simply | 20 | 40% |
-| `study_plan` — concrete day-by-day plans | 12 | 24% |
-| `cited_research` — answers with real sources, including honest "I cannot verify" cases | 10 | 20% |
-| `hinglish` — natural Roman-script Hinglish, never translated English | 8 | 16% |
+| `concept` — DSA, DBMS, OS, CN, ML, maths, electronics, explained simply | 40 | 40% |
+| `study_plan` — concrete day-by-day plans | 24 | 24% |
+| `cited_research` — answers with real sources, including honest "I cannot verify" cases | 20 | 20% |
+| `hinglish` — natural Roman-script Hinglish, never translated English | 16 | 16% |
+
+Batch 2 (lines 51–100) added: computer networks (OSI, DNS, HTTP/HTTPS, subnetting, router vs switch), electronics (Ohm's law, transistor, AC/DC, logic gates, capacitor, diode), maths (derivative, integration, Bayes, matrices), more DSA/OS/ML (quicksort, BFS vs DFS, semaphores, bias-variance), and more "cannot verify" research cases (world population, next World Cup winner, exact star count).
+
+The eval file is now at the plan's 50 questions: 20 concepts, 10 study plans, 10 current facts, 5 Hinglish, 5 trick questions.
 
 ## Quality rules (non-negotiable)
 
@@ -57,12 +61,12 @@ exactly, so the training pipeline can consume the file directly:
 ```bash
 python backend/scripts/build_distill_dataset.py --check \
   backend/data/credon_distill_pilot.jsonl \
-  --meta backend/data/credon_distill_pilot.meta.json --expected 50
+  --meta backend/data/credon_distill_pilot.meta.json --expected 100
 
 python backend/scripts/build_distill_dataset.py --check \
   backend/data/credon_distill_eval.jsonl \
   --meta backend/data/credon_distill_eval.meta.json \
-  --other backend/data/credon_distill_pilot.jsonl --expected 20 --min-output 20
+  --other backend/data/credon_distill_pilot.jsonl --expected 50 --min-output 20
 ```
 
 The validator checks: valid JSON, all four fields present, the standard
@@ -80,18 +84,15 @@ encoding damage. It also checks the meta file's category counts.
 4. If a new example is a question that already exists in the eval file,
    rewrite the question or move it to eval — overlap is rejected.
 
-## Growing 50 to 500
+## Growing 100 to 500
 
-- Batch 2 (50 more): more concept coverage (CN, electronics, maths),
-  more Hinglish, and more cited-research answers including "not verified" cases.
-- Batches 3–10: repeat until 500. Keep the mix at 40/25/20/15.
+- Batches 3–10: repeat in batches of 50 until 500. Keep the mix at 40/25/20/15.
 - The plan's hand-written gold 100 set the ceiling: the best examples
   are written by Swapnil himself, in his own words. Teacher drafts are
   the floor, not the ceiling.
 - At 500, split 90% train / 10% held-out test before training.
-- Grow the eval file from 20 to the plan's 50 questions (20 concepts,
-  10 study plans, 10 current facts, 5 Hinglish, 5 trick questions) before
-  the pilot training run.
+- The eval file is complete at the plan's 50 questions (20 concepts,
+  10 study plans, 10 current facts, 5 Hinglish, 5 trick questions).
 
 ## Training run (later, not in this repo)
 
