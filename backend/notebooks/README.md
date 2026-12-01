@@ -130,3 +130,82 @@ later — it costs 5× the inference compute.
   only (nbformat valid, eval file loads, formatting/scoring helpers
   tested against the real eval file, all repo ids and URLs return 200).
   Model loading and generation run only on a Colab GPU.
+
+## v1 training run — `credon_qlora_v1.ipynb`
+
+Trains the real v1 model: the bake-off winner (default Qwen3-8B) on the
+full 500-example distillation set, same QLoRA recipe as the pilot. Run
+this **after the bake-off run finishes** — not at the same time on the
+same free account — or run it on Kaggle instead (30 free GPU-hours/week,
+more reliable than Colab's free tier).
+
+### How to run it
+
+Same steps as the pilot: upload the notebook to
+[colab.research.google.com](https://colab.research.google.com), pick
+**Runtime → Change runtime type → T4 GPU**, Run all, approve the Drive
+mount. If the bake-off picked a different base model, set `BASE_MODEL`
+in Cell 1 first (alternatives are listed there). Total time roughly
+**45–90 minutes** (install ~5–10 min, model load ~3–5 min, training
+~20–45 min, eval ~10–20 min).
+
+### What changed vs the pilot
+
+- 500 training examples (was 50); eval runs all 50 held-out questions
+  (was 20).
+- `BASE_MODEL` is a variable (default `Qwen/Qwen3-8B`). The two
+  multimodal bake-off alternatives (Qwen3.5-9B, Gemma 4 12B) need a
+  vision-model loader this notebook does not wire in — Cell 7 stops with
+  a clear error if you pick one. Granite 4.2 8B is a causal LM but its
+  Unsloth load is untested.
+- Eval generation cap 512 tokens (was 200 — the pilot truncated long
+  study plans); `<think>...</think>` blocks are stripped from eval
+  outputs (the pilot leaked empty ones).
+- Checkpoints every 50 steps (last 3 kept) in `credon-training/v1/
+  checkpoint-*`; resume by setting `RESUME_FROM_CHECKPOINT` in Cell 1
+  to a checkpoint path. The pilot had no checkpoint-resume.
+- Recipe unchanged: 4-bit + LoRA r=16 alpha=32, 3 epochs, lr 2e-4,
+  effective batch 8.
+
+### Outputs
+
+Google Drive under `MyDrive/credon-training/v1/`:
+
+- `adapter/` — the LoRA adapter + tokenizer (~100–200 MB)
+- `checkpoint-*/` — training checkpoints (last 3 kept)
+- `eval_results.json` — the fine-tuned model's answers to all 50
+  held-out questions, next to the references (plus a
+  `had_think_block` flag per answer)
+- `train_summary.json` — examples, epochs, final loss, base model,
+  adapter path
+
+### How to read the results
+
+Compare `eval_results.json` against the references by hand, as the
+pilot did (13/20 manual) — that reading is the real verdict, not any
+automatic score. Then export the adapter to GGUF (`q4_k_m`) for
+Ollama and serve it through the backend's existing Ollama route
+(`OLLAMA_MODEL`, `MODEL_RUNTIME_MODE=local`).
+
+### If something goes wrong
+
+- **Session disconnects:** reconnect and Run all again — but set
+  `RESUME_FROM_CHECKPOINT` in Cell 1 to the latest
+  `checkpoint-*` path first, so training resumes instead of
+  restarting.
+- **Cell 7 stops with the multimodal error:** the bake-off picked
+  Qwen3.5-9B or Gemma 4 12B. Either switch `BASE_MODEL` back to
+  `Qwen/Qwen3-8B` (or Granite, untested) or wait for a v1.1 with a
+  vision-model loader.
+- **"NO GPU" / install / dataset failures:** same as the pilot — see
+  above.
+
+### What is deliberately NOT in v1
+
+- Response-only loss masking: the recipe is kept identical to the
+  pilot's proven run. It is a candidate for v1.1, not a v1 change.
+- Hugging Face upload: the adapter lives in Drive for now.
+- GPU-dependent steps are unverified: the notebook was dry-run
+  validated only (nbformat valid, dataset loads 500 lines, formatting
+  matches the pilot, all URLs return 200). Model loading, training,
+  and eval run only on a Colab GPU.
