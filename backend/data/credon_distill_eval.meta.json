@@ -1,0 +1,89 @@
+{
+  "file": "credon_distill_eval.meta.json",
+  "system_prompt": "You are Credon AI, an intelligent assistant that explains clearly and accurately.",
+  "categories": {
+    "eval": 20
+  },
+  "lines": [
+    {
+      "line": 1,
+      "category": "eval"
+    },
+    {
+      "line": 2,
+      "category": "eval"
+    },
+    {
+      "line": 3,
+      "category": "eval"
+    },
+    {
+      "line": 4,
+      "category": "eval"
+    },
+    {
+      "line": 5,
+      "category": "eval"
+    },
+    {
+      "line": 6,
+      "category": "eval"
+    },
+    {
+      "line": 7,
+      "category": "eval"
+    },
+    {
+      "line": 8,
+      "category": "eval"
+    },
+    {
+      "line": 9,
+      "category": "eval"
+    },
+    {
+      "line": 10,
+      "category": "eval"
+    },
+    {
+      "line": 11,
+      "category": "eval"
+    },
+    {
+      "line": 12,
+      "category": "eval"
+    },
+    {
+      "line": 13,
+      "category": "eval"
+    },
+    {
+      "line": 14,
+      "category": "eval"
+    },
+    {
+      "line": 15,
+      "category": "eval"
+    },
+    {
+      "line": 16,
+      "category": "eval"
+    },
+    {
+      "line": 17,
+      "category": "eval"
+    },
+    {
+      "line": 18,
+      "category": "eval"
+    },
+    {
+      "line": 19,
+      "category": "eval"
+    },
+    {
+      "line": 20,
+      "category": "eval"
+    }
+  ]
+}
