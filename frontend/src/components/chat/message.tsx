@@ -176,6 +176,83 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
   );
 }
 
+function formatFileSize(bytes?: number): string | null {
+  if (bytes == null || Number.isNaN(bytes)) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+type MessageAttachment = NonNullable<Message["attachments"]>[number];
+
+/* ── user-message attachment ──
+   Images render as a real thumbnail from the attachment's object URL
+   (workspace.tsx creates one for every attachment) with the file name
+   (+ size when present) beneath; tap opens the full-size preview modal.
+   PDFs keep the previous chip behaviour. An image with no usable URL, or
+   one that fails to load, gets an honest "couldn't load" state — never a
+   dead chip that looks tappable but shows nothing. */
+function AttachmentThumb({
+  file,
+  onPreview,
+}: {
+  file: MessageAttachment;
+  onPreview?: (attachment: { type: "image" | "pdf"; name: string; url?: string; text?: string }) => void;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  // Size is not part of the Message attachment type yet (workspace.tsx does
+  // not pass it through) — shown when present, name-only until then.
+  const size = formatFileSize((file as { size?: number }).size);
+
+  if (file.type === "pdf") {
+    return (
+      <button
+        onClick={() => onPreview?.(file)}
+        className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition-colors hover:border-[var(--border-strong)]"
+        style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-dim)" }}
+      >
+        <IconFile size={12} />
+        {file.name}
+      </button>
+    );
+  }
+
+  if (!file.url || imgFailed) {
+    return (
+      <div
+        className="flex max-w-[220px] items-center gap-2 rounded-xl border px-3 py-2.5 text-left text-[12px] leading-snug"
+        style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-dim)" }}
+      >
+        <span className="shrink-0">
+          <IconImageFallback />
+        </span>
+        <span>
+          Couldn&apos;t load this image
+          <span className="block truncate text-[11px]" style={{ color: "var(--text-faint)" }}>
+            {file.name}
+          </span>
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      onClick={() => onPreview?.(file)}
+      title={`${file.name} — tap to view full size`}
+      className="block max-w-[220px] overflow-hidden rounded-xl border text-left transition-colors hover:border-[var(--border-strong)]"
+      style={{ borderColor: "var(--border)", background: "var(--surface)" }}
+    >
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={file.url} alt={file.name} onError={() => setImgFailed(true)} className="max-h-44 w-full object-cover" />
+      <span className="block truncate px-2 py-1.5 text-[11.5px]" style={{ color: "var(--text-dim)" }}>
+        {file.name}
+        {size ? <span style={{ color: "var(--text-faint)" }}> · {size}</span> : null}
+      </span>
+    </button>
+  );
+}
+
 export function ChatMessage({
   message,
   index,
@@ -289,15 +366,7 @@ export function ChatMessage({
           {message.attachments && message.attachments.length > 0 && (
             <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
               {message.attachments.map((file, i) => (
-                <button
-                  key={i}
-                  onClick={() => onPreviewAttachment?.(file)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition-colors hover:border-[var(--border-strong)]"
-                  style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-dim)" }}
-                >
-                  {file.type === "image" ? <IconImageFallback /> : <IconFile size={12} />}
-                  {file.name}
-                </button>
+                <AttachmentThumb key={i} file={file} onPreview={onPreviewAttachment} />
               ))}
             </div>
           )}
@@ -409,7 +478,13 @@ export function ChatMessage({
         </div>
       )}
 
-      {!message.streaming && (
+      {/* The row renders as soon as the message has ANY text — including
+          while it is still streaming — so it is visible under every Credon
+          answer on a phone with no tap needed. Copy / Share / Read aloud
+          work on the text so far; Regenerate stays disabled until the
+          answer finishes so it can never fire mid-stream. Feedback only
+          exists after completion (workspace passes onFeedback then). */}
+      {message.text ? (
         <div className="mt-2 flex items-center gap-1">
           <div className="msg-action-row flex items-center gap-0.5">
             <ActionBtn label={copied ? "Copied" : "Copy"} onClick={copyText}>
@@ -427,6 +502,11 @@ export function ChatMessage({
             )}
             {index > 0 && onRegenerate && (
               <ActionBtn label="Regenerate" onClick={onRegenerate}>
+                <IconRefresh size={15} />
+              </ActionBtn>
+            )}
+            {index > 0 && !onRegenerate && message.streaming && (
+              <ActionBtn label="Regenerate — available when the answer finishes" disabled>
                 <IconRefresh size={15} />
               </ActionBtn>
             )}
@@ -452,7 +532,7 @@ export function ChatMessage({
               </>
             )}
           </div>
-          {chip && (
+          {chip && !message.streaming && (
             <span
               className="ml-1 hidden font-mono text-[10.5px] tracking-wide opacity-60 transition-opacity group-hover:opacity-100 sm:inline"
               style={{ color: "var(--text-faint)" }}
@@ -461,7 +541,7 @@ export function ChatMessage({
             </span>
           )}
         </div>
-      )}
+      ) : null}
 
       {showReasons && onFeedback && (
         <div className="anim-scale-in mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-xl border p-2" style={{ borderColor: "var(--border-strong)", background: "var(--surface-2)" }}>
@@ -501,18 +581,21 @@ function ActionBtn({
   label,
   onClick,
   active,
+  disabled,
 }: {
   children: React.ReactNode;
   label: string;
-  onClick: () => void;
+  onClick?: () => void;
   active?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <button
       onClick={onClick}
       title={label}
       aria-label={label}
-      className="msg-action-btn flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/5 active:bg-white/[0.08]"
+      disabled={disabled}
+      className="msg-action-btn flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/5 active:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
       style={{ color: active ? "var(--accent-text)" : "var(--text-faint)" }}
     >
       {children}

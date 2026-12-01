@@ -52,6 +52,80 @@
           }
         ]
       }
+    ],
+    "rewrites": [
+      {
+        "source": "/app",
+        "destination": "/app.html"
+      },
+      {
+        "source": "/privacy",
+        "destination": "/privacy.html"
+      },
+      {
+        "source": "/terms",
+        "destination": "/terms.html"
+      },
+      {
+        "source": "/login",
+        "destination": "/login.html"
+      },
+      {
+        "source": "/help",
+        "destination": "/help.html"
+      },
+      {
+        "source": "/status",
+        "destination": "/status.html"
+      },
+      {
+        "source": "/changelog",
+        "destination": "/changelog.html"
+      },
+      {
+        "source": "/register",
+        "destination": "/register.html"
+      },
+      {
+        "source": "/pcl-live",
+        "destination": "/pcl-live.html"
+      },
+      {
+        "source": "/app/",
+        "destination": "/app.html"
+      },
+      {
+        "source": "/privacy/",
+        "destination": "/privacy.html"
+      },
+      {
+        "source": "/terms/",
+        "destination": "/terms.html"
+      },
+      {
+        "source": "/login/",
+        "destination": "/login.html"
+      },
+      {
+        "source": "/help/",
+        "destination": "/help.html"
+      },
+      {
+        "source": "/status/",
+        "destination": "/status.html"
+      },
+      {
+        "source": "/changelog/",
+        "destination": "/changelog.html"
+      },
+      {
+        "source": "/register/",
+        "destination": "/register.html"
+      },
+      {
+        "source": "/pcl-live/",
+        "destination": "/pcl-live.html"
+      }
     ]
   }
 }

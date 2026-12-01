@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Inter, Instrument_Serif, JetBrains_Mono } from "next/font/google";
 import "katex/dist/katex.min.css";
 import "./globals.css";
+import { AppVersionCheck } from "@/components/app-version-check";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -59,7 +60,10 @@ export default function RootLayout({
       data-theme="dark"
       suppressHydrationWarning
     >
-      <body className="antialiased">{children}</body>
+      <body className="antialiased">
+        {children}
+        <AppVersionCheck />
+      </body>
     </html>
   );
 }
