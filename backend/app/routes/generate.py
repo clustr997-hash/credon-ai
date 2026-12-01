@@ -351,6 +351,34 @@ async def export_answer_pdf(body: AnswerPdfRequest):
     )
 
 
+def _transcript_source_lines(item: dict) -> list[str]:
+    """Source lines for one stored assistant message, with real titles
+    and URLs. The old export relied on the answer text's inline source
+    list, which is how transcripts ended up with bare 'Source' entries
+    and no URLs. Sources without a URL are skipped, never labelled
+    'Source'."""
+    from urllib.parse import urlparse
+
+    raw = item.get("sources")
+    if not isinstance(raw, list):
+        return []
+    lines: list[str] = []
+    for src in raw:
+        if not isinstance(src, dict):
+            continue
+        url = str(src.get("url") or "").strip()
+        if not url:
+            continue
+        title = str(src.get("title") or "").strip()
+        if not title or title.lower() in {"source", "untitled"}:
+            host = urlparse(url).hostname or ""
+            title = host.removeprefix("www.") or "Web source"
+        lines.append(f"- {title}: {url}")
+    if not lines:
+        return []
+    return ["Sources:"] + lines
+
+
 @router.post("/generate/export/chat-pdf")
 async def export_chat_pdf(body: ChatPdfRequest):
     """Export a full chat session transcript as one PDF."""
@@ -367,6 +395,7 @@ async def export_chat_pdf(body: ChatPdfRequest):
             continue
         question = pending_question or "Previous prompt"
         lines.append(f"Question\n{question}\n\nAnswer\n{text}\n")
+        lines.extend(_transcript_source_lines(item))
         pending_question = ""
     content = "\n---\n".join(lines) if lines else "No question/answer messages available in this session."
 
@@ -405,6 +434,7 @@ async def export_all_chats_pdf(body: AllChatsPdfRequest):
                 pending_question = text
                 continue
             blocks.append(f"Question\n{pending_question or 'Previous prompt'}\n\nAnswer\n{text}")
+            blocks.extend(_transcript_source_lines(item))
             pending_question = ""
         blocks.append("")
 

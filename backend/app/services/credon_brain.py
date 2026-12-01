@@ -27,6 +27,8 @@ from typing import Any, cast
 from difflib import SequenceMatcher
 from threading import RLock
 
+from urllib.parse import urlparse
+
 # ── Paths ────────────────────────────────────────────────────────
 
 _DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -432,6 +434,12 @@ def learn_from_conversation(question: str, answer: str, confidence: str = "mediu
     if any(marker in q for marker in blocked_question_markers):
         return
 
+    # Person profiles go stale fast (clubs, roles, stats change) — never
+    # learn them as permanent answers. "Who is Ronaldo" must always be
+    # answered from fresh web sources, never from a saved old answer.
+    if re.match(r"who (is|was|are|were)\b", q):
+        return
+
     if len(q.split()) <= 2 and q not in {"who am i", "what is my name"}:
         return
 
@@ -743,12 +751,197 @@ def credon_answer(
     return None
 
 
+# ── Coherent source synthesis ────────────────────────────────────
+# The old synthesis pasted the first sentence of every retrieved
+# snippet into one answer. With mixed search results that blended two
+# meanings of one word (AI "transformers" vs electrical transformers),
+# quoted fragmentary snippets verbatim (stale Ronaldo stats cut off
+# mid-sentence), and listed junk sources (a Facebook welcome page) as
+# key points. These helpers keep only coherent, complete, on-topic
+# sentences from real sources — and return None when nothing usable
+# exists, so callers answer honestly instead of pasting fragments.
+
+_JUNK_SOURCE_DOMAINS = (
+    "facebook.com", "instagram.com", "x.com", "twitter.com",
+    "linkedin.com", "tiktok.com",
+)
+
+
+def _source_display_title(source: dict[str, Any]) -> str:
+    """Real title, or a domain-derived label. Never the bare word 'Source'."""
+    title = str(source.get("title") or "").strip()
+    if title and title.lower() not in {"source", "untitled"}:
+        return title
+    url = str(source.get("url") or "").strip()
+    host = urlparse(url).hostname or ""
+    return host.removeprefix("www.") or "Web source"
+
+
+def _is_junk_source(source: dict[str, Any]) -> bool:
+    """Social-profile pages and boilerplate welcomes are not sources."""
+    url = str(source.get("url") or "").lower()
+    host = urlparse(url).hostname or ""
+    if any(host == d or host.endswith("." + d) for d in _JUNK_SOURCE_DOMAINS):
+        return True
+    snippet = (source.get("snippet") or "").strip().lower()
+    if re.match(r"welcome to the (official )?[^.]{0,80}(page|profile|account|channel)", snippet):
+        return True
+    return False
+
+
+def _complete_sentences(text: str) -> list[str]:
+    """Sentences that actually finish: end with . ! ? , are long enough,
+    and are not cut off mid-thought ('...', '·', trailing commas).
+    Infobox-style stat fragments joined by middots are never sentences."""
+    out: list[str] = []
+    for piece in re.split(r"(?<=[.!?])\s+", text.strip()):
+        s = piece.strip()
+        if len(s) < 25:
+            continue
+        if s.endswith(("...", "…", "·", ",", ":", ";", "-", "–", "—")):
+            continue
+        if not s.endswith((".", "!", "?")):
+            continue
+        if s.count("·") >= 3:
+            continue
+        out.append(s)
+    return out
+
+
+def _stem(word: str) -> str:
+    """Naive plural stem so 'transformers' matches 'transformer' and
+    'works' matches 'work' when comparing query and source terms."""
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _source_relevance(query: str, source: dict[str, Any]) -> float:
+    """Share of the query's key terms present in the source title/snippet
+    (plural-tolerant: 'transformers' matches 'transformer')."""
+    q_stems = {_stem(w) for w in _key_terms(query)}
+    if not q_stems:
+        return 0.0
+    text_stems = {
+        _stem(w)
+        for w in _key_terms(f"{source.get('title', '')} {source.get('snippet', '')}")
+    }
+    return len(q_stems & text_stems) / len(q_stems)
+
+
+def _coherent_points(query: str, sources: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick ONE coherent topic from mixed sources.
+
+    Returns {"main", "supporting", "used", "ambiguity_note", "has_stats"}
+    or None when no usable complete sentence exists — callers must then
+    answer honestly instead of pasting fragments.
+    """
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for s in sources:
+        if _is_junk_source(s):
+            continue
+        snippet = (s.get("snippet") or "").strip()
+        if not snippet or not str(s.get("url") or "").strip():
+            continue
+        scored.append((_source_relevance(query, s), s))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score = scored[0][0]
+    if best_score <= 0:
+        return None
+    # Keep sources at least half as relevant as the best one.
+    kept = [(sc, s) for sc, s in scored if sc >= max(0.15, best_score * 0.5)]
+    dropped = [s for sc, s in scored if sc < max(0.15, best_score * 0.5)]
+
+    # Main point: first complete sentence of the best source that has one.
+    main = ""
+    main_source: dict[str, Any] | None = None
+    for _, s in kept:
+        sentences = _complete_sentences(str(s.get("snippet") or ""))
+        if sentences:
+            main = sentences[0]
+            main_source = s
+            break
+    if not main or main_source is None:
+        return None
+
+    main_terms = {
+        _stem(w) for w in re.findall(r"[a-zA-Z]{4,}", main.lower())
+        if w not in _STOPWORDS
+    }
+    query_stems = {_stem(w) for w in _key_terms(query)}
+
+    # Supporting points: complete sentences from other kept sources that
+    # share a content word with the main point (not just the query word).
+    # A sentence about a different meaning of the same word shares nothing
+    # with the main point and is dropped — never blended in.
+    supporting: list[str] = []
+    used: list[dict[str, Any]] = [main_source]
+    for _, s in kept:
+        if s is main_source or len(supporting) >= 2:
+            continue
+        for sentence in _complete_sentences(str(s.get("snippet") or "")):
+            s_terms = {
+                _stem(w) for w in re.findall(r"[a-zA-Z]{4,}", sentence.lower())
+                if w not in _STOPWORDS
+            }
+            shared = (s_terms & main_terms) - query_stems
+            if not shared:
+                continue
+            if _similarity(sentence, main) > 0.85:
+                continue
+            supporting.append(sentence)
+            used.append(s)
+            break
+
+    # Ambiguity: a source that is still relevant to the query but shares
+    # nothing with the chosen topic is probably the OTHER meaning of the
+    # same word (e.g. electrical transformers vs AI transformers). That
+    # includes relevant sources that were kept but contributed no sentence.
+    ambiguity_note: str | None = None
+    unused = [s for _, s in kept if s not in used] + dropped
+    for s in unused:
+        if _source_relevance(query, s) < best_score * 0.5:
+            continue
+        dropped_title = _source_display_title(s)
+        dropped_terms = {
+            _stem(w)
+            for w in _key_terms(f"{s.get('title', '')} {s.get('snippet', '')}")
+        }
+        if (dropped_terms & main_terms) - query_stems:
+            continue
+        term = max(_key_terms(query), key=len) if _key_terms(query) else "this"
+        ambiguity_note = (
+            f"Note: '{term}' has more than one meaning — this answer covers "
+            f"the one in the sources above. If you meant something else "
+            f"(for example: {dropped_title[:90]}), ask about that specifically."
+        )
+        break
+
+    has_stats = bool(re.search(r"\d", main + " " + " ".join(supporting)))
+    return {
+        "main": main,
+        "supporting": supporting,
+        "used": used,
+        "ambiguity_note": ambiguity_note,
+        "has_stats": has_stats,
+    }
+
+
 def _answer_from_sources_improved(
     query: str,
     sources: list[dict[str, Any]],
     target_language: str,
 ) -> str:
-    """Better source synthesis - clearer and more direct."""
+    """Coherence-checked source synthesis.
+
+    Returns "" when the sources cannot support a coherent answer (mixed
+    meanings, fragments only, junk only) — callers must then fall through
+    to the honest 'couldn't verify' answer instead of pasting fragments.
+    """
     if not sources:
         if target_language == "hinglish":
             return (
@@ -760,50 +953,51 @@ def _answer_from_sources_improved(
             "Try enabling web search or making your question more specific."
         )
 
-    # Extract best points from sources
-    main_point = ""
-    supporting_points: list[str] = []
+    points = _coherent_points(query, sources)
+    if not points:
+        return ""
 
-    for s in sources[:4]:
-        snippet = (s.get("snippet") or "").strip()
-        if not snippet:
-            continue
+    main_point = points["main"]
+    supporting = points["supporting"]
+    used = points["used"]
+    support_text = "\n".join(f"- {p}" for p in supporting)
+    sources_block = "\n".join(
+        f"- [{_source_display_title(s)}]({s['url']})" for s in used[:3]
+    )
+    freshness_note = ""
+    if points["has_stats"]:
+        freshness_note = (
+            "\n\nFigures above come from the sources listed below and can go "
+            "out of date — open a source to check the latest numbers."
+            if target_language != "hinglish"
+            else "\n\nUpar diye gaye figures neeche wale sources se hain aur purane ho sakte hain — latest numbers ke liye source kholo."
+        )
+    ambiguity_block = (
+        f"\n\n{points['ambiguity_note']}" if points["ambiguity_note"] else ""
+    )
 
-        # Take first strong sentence as main point
-        sentences = re.split(r'(?<=[.!?])\s+', snippet)
-        clean_sentences = [sent.strip() for sent in sentences if len(sent.strip()) > 20]
-
-        if not main_point and clean_sentences:
-            main_point = clean_sentences[0]
-        elif clean_sentences:
-            supporting_points.append(clean_sentences[0])
-
-    if not main_point:
-        main_point = "Based on available sources"
-
-    # Build answer based on language
     if target_language == "hinglish":
-        support_text = "\n".join(f"- {p}" for p in supporting_points[:2])
         return (
             f"**{query}** ke baare mein:\n\n"
             f"{main_point}\n\n"
-            f"**Main points:**\n{support_text}\n\n"
-            f"**Sources:**\n" +
-            "\n".join(f"- [{s['title']}]({s['url']})" for s in sources[:3]) +
-            "\n\n**Aap yeh bhi pooch sakte ho:**\n"
+            + (f"**Main points:**\n{support_text}\n\n" if support_text else "")
+            + f"**Sources:**\n{sources_block}"
+            + freshness_note
+            + ambiguity_block
+            + "\n\n**Aap yeh bhi pooch sakte ho:**\n"
             "- Isko aur detail mein samjhao?\n"
             "- Koi example do?\n"
             "- Related topics kya hain?"
         )
 
-    support_text = "\n".join(f"- {p}" for p in supporting_points[:2])
     return (
         f"**{query}**\n\n"
         f"{main_point}\n\n"
-        f"**Key points:**\n{support_text}\n\n"
-        f"**Sources:**\n" +
-        "\n".join(f"- [{s['title']}]({s['url']})" for s in sources[:3]) +
-        "\n\n**You might also want to know:**\n"
+        + (f"**Key points:**\n{support_text}\n\n" if support_text else "")
+        + f"**Sources:**\n{sources_block}"
+        + freshness_note
+        + ambiguity_block
+        + "\n\n**You might also want to know:**\n"
         "- Can you explain this in more detail?\n"
         "- Can you give an example?\n"
         "- What are related topics?"

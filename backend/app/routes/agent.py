@@ -29,7 +29,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.services.models import generate_sync
+from app.services.models import generate_agent_sync
 from app.services.retrieval_v2 import retrieve_sources
 from app.services.browse import read_page, search_arxiv, youtube_transcript
 from app.services import github_svc
@@ -288,6 +288,106 @@ def _exam_prep_plan(goal: str) -> list[dict[str, Any]]:
     ]
 
 
+def _is_agent_failure(text: str) -> bool:
+    """True when a model call produced nothing usable for the agent."""
+    t = (text or "").strip()
+    return (
+        not t
+        or "I wasn't able to find a strong answer" in t
+        or "Work log:" in t
+        # The agent's own honest failure messages (returned by
+        # _agent_final_answer) must also count as failure, or the PDF
+        # step would waste a model call trying to extract a quiz from them.
+        or t.startswith("I couldn't generate")
+    )
+
+
+_AGENT_EXAM_FAILURE_MSG = (
+    "I couldn't generate the cheat-sheet and quiz from the sources I found "
+    "— please try again."
+)
+_AGENT_GENERAL_FAILURE_MSG = (
+    "I couldn't generate a final answer from the research I found "
+    "— please try again."
+)
+
+
+def _exam_final_prompt(goal: str, collected: list[str]) -> str:
+    """Short final prompt for exam-prep: research + draft only, no 9000-char work log.
+
+    The old final call sent the entire work log (research + analysis +
+    code-step logs). On the slow reasoning model that regularly timed out,
+    and even on the fast model it buries the cheat-sheet/quiz draft in
+    noise. Send only the two sections that matter, trimmed.
+    """
+    research: list[str] = []
+    analysis: list[str] = []
+    for entry in collected:
+        if entry.startswith("### Research:"):
+            research.append(entry[len("### Research:"):].strip())
+        elif entry.startswith("### Analysis:"):
+            analysis.append(entry[len("### Analysis:"):].strip())
+    parts: list[str] = []
+    if research:
+        parts.append("Research findings:\n" + "\n\n".join(research)[:2000])
+    if analysis:
+        parts.append("Draft cheat-sheet and quiz:\n" + "\n\n".join(analysis)[:2500])
+    findings = "\n\n".join(parts) or "No research findings were collected."
+    return (
+        f"Goal: {goal}\n\n{findings}\n\n"
+        "Using ONLY the findings above, write exactly two sections:\n"
+        "## Cheat Sheet\n8-12 bullet points covering the key ideas.\n"
+        "## Quiz\nExactly 10 numbered questions, each followed by its answer "
+        "on the next line starting 'Answer:'."
+    )
+
+
+def _agent_final_answer(req: AgentRunRequest, collected: list[str], final_system: str) -> str:
+    """Compose the agent's final answer, split from the raw work log.
+
+    First try: a short prompt (exam-prep: research + draft only; general:
+    work log trimmed to 4000 chars). On failure, retry once with an even
+    shorter goal-only prompt. If that also fails, return an honest short
+    message — never the raw work log echoed back, and never a Brain
+    canned/fallback answer.
+    """
+    is_exam = _is_exam_prep(req.goal)
+    if is_exam:
+        prompt = _exam_final_prompt(req.goal, collected)
+        short_prompt = (
+            f"Goal: {req.goal}\n\n"
+            "Write a cheat-sheet and quiz for this exam topic from your own "
+            "knowledge of the subject. Format exactly as:\n"
+            "## Cheat Sheet\n8-12 bullet points.\n"
+            "## Quiz\nExactly 10 numbered questions, each followed by its "
+            "answer on the next line starting 'Answer:'."
+        )
+    else:
+        prompt = (
+            f"Goal: {req.goal}\n\nWork log:\n{chr(10).join(collected)[-4000:]}\n\n"
+            "Synthesize the complete final answer. Clean markdown, short headers, key numbers and code outputs included. "
+            "If slides were requested, structure the answer with '## Slide N:' sections. "
+            "Do not mention internal steps; deliver a polished result."
+        )
+        short_prompt = (
+            f"Goal: {req.goal}\n\n"
+            "Answer this goal directly in clean markdown. "
+            "If you cannot answer it, say so briefly."
+        )
+    text = generate_agent_sync([
+        {"role": "system", "content": final_system},
+        {"role": "user", "content": prompt},
+    ])
+    if _is_agent_failure(text):
+        text = generate_agent_sync([
+            {"role": "system", "content": final_system},
+            {"role": "user", "content": short_prompt},
+        ])
+    if _is_agent_failure(text):
+        return _AGENT_EXAM_FAILURE_MSG if is_exam else _AGENT_GENERAL_FAILURE_MSG
+    return text
+
+
 def _extract_exam_structured(text: str) -> tuple[list[str], list[dict[str, str]]]:
     """Extract (cheat-sheet points, quiz Q&As) from agent output.
 
@@ -348,6 +448,11 @@ def _make_exam_pdfs(
     Returns (file infos, note). Never raises: on any failure it returns
     ([], <reason>) and the markdown report still stands.
     """
+    if _is_agent_failure(final_answer):
+        # The model produced nothing usable — there is no report to extract
+        # from, and a second model call over the failure message would only
+        # return the same fallback. Do not waste the call.
+        return [], "model did not produce a cheat-sheet/quiz to build PDFs from"
     try:
         from app.services.doc_generator import generate_cheat_sheet_pdf, generate_pyq_pdf
     except Exception as exc:  # noqa: BLE001
@@ -356,6 +461,9 @@ def _make_exam_pdfs(
     points, quiz = _extract_exam_structured(final_answer)
     if len(points) < 3 or len(quiz) < 5:
         # Second chance: one structured extraction call over the report.
+        # The report may be markdown sections (## Cheat Sheet / ## Quiz)
+        # rather than JSON — _extract_exam_structured already parses those,
+        # so this call only runs when even that found too little.
         struct_prompt = (
             "You are extracting structured exam-prep data. Use ONLY the report below.\n"
             f"Goal: {req.goal}\n\nReport:\n{final_answer[:6000]}\n\n"
@@ -364,7 +472,7 @@ def _make_exam_pdfs(
             '"quiz": [{"question": "...", "answer": "..."}]} with exactly 10 quiz items.'
         )
         try:
-            parsed = _extract_json(generate_sync([{"role": "user", "content": struct_prompt}]) or "")
+            parsed = _extract_json(generate_agent_sync([{"role": "user", "content": struct_prompt}]) or "")
             if isinstance(parsed, dict):
                 points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()][:15]
                 quiz = [
@@ -421,7 +529,7 @@ def _build_plan(goal: str, max_steps: int, context: str, ws: Path, is_follow_up:
         return _exam_prep_plan(goal)
     ws_block = _workspace_brief(ws)
     prompt = _PLAN_PROMPT.format(n=max_steps, goal=goal, context_block=context[:1500], ws_block=ws_block)
-    raw = generate_sync([{"role": "user", "content": prompt}])
+    raw = generate_agent_sync([{"role": "user", "content": prompt}])
     parsed = _extract_json(raw)
     steps = parsed.get("steps") if isinstance(parsed, dict) else None
     if not isinstance(steps, list) or not steps:
@@ -622,31 +730,25 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                 f"Findings so far:\n{chr(10).join(collected)[-4500:]}\n\n"
                 "Write a focused analysis for this sub-task. Specific, concise, max 250 words."
             )
-            analysis = generate_sync([{"role": "user", "content": synth_prompt}])
+            analysis = generate_agent_sync([{"role": "user", "content": synth_prompt}])
+            if _is_agent_failure(analysis):
+                # Do not collect the fallback text as if it were analysis —
+                # it would pollute the final prompt with a work-log echo.
+                analysis = ""
             collected.append(f"### Analysis: {step['title']}\n{analysis}")
             terminal += ["", analysis[:1000]]
 
         yield _sse({"type": "step_done", "step_id": sid, "ok": True, "terminal": terminal[-40:]})
 
     yield _sse({"type": "status", "stage": "composing", "message": "Composing final report..."})
-    files_block = "\n".join(f"- {f['path']}" for f in created_files) or "(none)"
-    final_prompt = (
-        f"Goal: {req.goal}\n\nWork log:\n{chr(10).join(collected)[-9000:]}\n\nFiles created:\n{files_block}\n\n"
-        "Synthesize the complete final answer. Clean markdown, short headers, key numbers and code outputs included. "
-        "If slides were requested, structure the answer with '## Slide N:' sections. "
-        "Do not mention internal steps; deliver a polished result."
-    )
     final_system = (
-        "You are Credon Agent's final writer. Use ONLY the work log below as your source. "
-        "Stay strictly on the stated goal — do not introduce unrelated topics, even if they appear in the work log. "
+        "You are Credon Agent's final writer. Use ONLY the findings below as your source. "
+        "Stay strictly on the stated goal — do not introduce unrelated topics, even if they appear in the findings. "
         "If the goal asks for a cheat-sheet and a quiz, produce exactly those sections: "
         "'## Cheat Sheet' with 8-12 bullet points, then '## Quiz' with exactly 10 numbered questions, "
         "each followed by its answer on the next line starting 'Answer:'."
     )
-    final_answer = generate_sync([
-        {"role": "system", "content": final_system},
-        {"role": "user", "content": final_prompt},
-    ])
+    final_answer = _agent_final_answer(req, collected, final_system)
 
     if _is_exam_prep(req.goal):
         pdf_infos, pdf_note = _make_exam_pdfs(req, final_answer, tools, ws)

@@ -162,6 +162,18 @@ def _deepseek_default_model() -> str:
     return os.getenv("DEEPSEEK_MODEL", "deepseek-reasoner").strip() or "deepseek-reasoner"
 
 
+# Agent synthesis model: the fast, non-reasoning DeepSeek model.
+# deepseek-reasoner thinks out loud before answering, so on the agent's
+# long prompts (work logs of several thousand chars) it regularly takes
+# far longer than the 35s cloud timeout — the call then returns empty and
+# the agent falls through to the Brain fallback, which is how exam-prep
+# runs ended up with no cheat-sheet, no quiz and no PDFs. Agent prompts
+# are synthesis, not deep reasoning, so deepseek-chat is the right model
+# for them: faster, and it answers instead of timing out.
+AGENT_MODEL = "deepseek-chat"
+AGENT_TIMEOUT_SEC = 90
+
+
 def _groq_default_model() -> str:
     model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
     return model if model.startswith("groq:") else f"groq:{model}"
@@ -325,7 +337,11 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     an answer. We NEVER return a fuzzy-matched canned knowledge-base
     answer for a factual question.
     """
-    from .credon_brain import credon_answer, _answer_from_sources_improved
+    from .credon_brain import (
+        credon_answer,
+        _answer_from_sources_improved,
+        _source_display_title,
+    )
 
     user_msg = ""
     for m in messages:
@@ -347,6 +363,10 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         or "Work log:" in user_msg
         or "Synthesize" in user_msg
     )
+    # Never echo a long prompt back as the answer's heading: the honest
+    # fallback used to return "**{whole 9000-char work log}**", which the
+    # agent then delivered as its final answer. Cap the echo at 200 chars.
+    short_question = question[:200]
 
     # 1. Deterministic short answers only (greeting / simple maths).
     if not is_agent_synthesis and _is_deterministic_short(question):
@@ -371,17 +391,27 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         if current_source:
             source_lines.append("\n".join(current_source))
 
-        # Build structured sources for Brain
+        # Build structured sources for Brain. The source block format
+        # from _build_messages is "Source N: {title}\nURL: {url}\nContent:
+        # {snippet}" — the old regex looked for "Title:" which never
+        # matches, so every source was labelled the literal word "Source"
+        # (that is the bare "Source" list in exported chat PDFs).
         parsed_sources: list[dict[str, str]] = []
         for src in source_lines[:4]:
-            title_match = re.search(r"Title:\s*(.+)", src)
+            title_match = re.search(r"^Source \d+:\s*(.+)", src, re.MULTILINE)
             url_match = re.search(r"URL:\s*(.+)", src)
             content_match = re.search(r"Content:\s*(.+)", src, re.DOTALL)
-            parsed_sources.append({
-                "title": title_match.group(1).strip() if title_match else "Source",
+            entry = {
+                "title": title_match.group(1).strip() if title_match else "",
                 "url": url_match.group(1).strip() if url_match else "",
                 "snippet": content_match.group(1).strip()[:400] if content_match else "",
-            })
+            }
+            # Drop sources with no URL or no content — they cannot be
+            # cited or quoted, and labelling them "Source" is what made
+            # past answers unverifiable.
+            if entry["url"] and entry["snippet"]:
+                entry["title"] = _source_display_title(entry)
+                parsed_sources.append(entry)
 
         if not is_agent_synthesis and parsed_sources:
             synthesised = _answer_from_sources_improved(question, parsed_sources, "en")
@@ -389,38 +419,42 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
                 return synthesised
 
     # 3. DuckDuckGo web fallback when local/cloud generation and Credon Brain do not have enough context.
-    try:
-        from .retrieval_v2 import retrieve_sources
+    # Never for agent synthesis: the "question" is a multi-thousand-char
+    # work log, not a search query — querying with it wastes a slow web
+    # call and can only return off-topic snippets. Fall through to the
+    # honest fallback below instead.
+    if not is_agent_synthesis:
+        try:
+            from .retrieval_v2 import retrieve_sources
 
-        web_sources = retrieve_sources(question, max_results=4)
-    except Exception:
-        web_sources = []
-    if web_sources:
-        if not is_agent_synthesis:
+            web_sources = retrieve_sources(question, max_results=4)
+        except Exception:
+            web_sources = []
+        if web_sources:
             synthesised = _answer_from_sources_improved(question, web_sources, "en")
             if synthesised:
                 return synthesised
-        source_points = "\n".join(
-            f"- **{src.get('title') or 'Source'}**: {(src.get('snippet') or '').strip()[:220]}"
-            for src in web_sources[:3]
-            if (src.get('snippet') or '').strip()
-        )
-        if source_points:
-            source_links = "\n".join(
-                f"- [{src.get('title') or 'Source'}]({src.get('url')})"
+            source_points = "\n".join(
+                f"- **{_source_display_title(src)}**: {(src.get('snippet') or '').strip()[:220]}"
                 for src in web_sources[:3]
-                if src.get('url')
+                if (src.get('snippet') or '').strip() and src.get('url')
             )
-            return (
-                f"**{question}**\n\n"
-                "I found relevant web context and summarized the strongest points below:\n\n"
-                f"{source_points}\n\n"
-                f"**Sources:**\n{source_links}"
-            )
+            if source_points:
+                source_links = "\n".join(
+                    f"- [{_source_display_title(src)}]({src.get('url')})"
+                    for src in web_sources[:3]
+                    if src.get('url')
+                )
+                return (
+                    f"**{short_question}**\n\n"
+                    "I found relevant web context and summarized the strongest points below:\n\n"
+                    f"{source_points}\n\n"
+                    f"**Sources:**\n{source_links}"
+                )
 
     # 4. Honest fallback — NEVER says "building understanding" / "try enabling web search" / "continuously learning"
     return (
-        f"**{question}**\n\n"
+        f"**{short_question}**\n\n"
         f"I wasn't able to find a strong answer for this right now. "
         f"Here's what might help:\n\n"
         f"- Rephrase your question with more specific details\n"
@@ -501,13 +535,14 @@ def generate_stream(
 def generate_sync(
     messages: list[dict[str, str]],
     model: str | None = None,
+    timeout: int = 35,
 ) -> str:
     """Synchronous generation with deterministic fallback: selected → cloud → local → Brain."""
     chosen = normalize_model_id(model) if model else default_model()
     mode = _runtime_mode()
 
     for candidate in _cloud_retry_candidates(chosen):
-        cloud_text = _generate_cloud_sync(messages, candidate)
+        cloud_text = _generate_cloud_sync(messages, candidate, timeout=timeout)
         if cloud_text:
             return cloud_text
 
@@ -534,11 +569,32 @@ def generate_sync(
             print(f"[Credon] Model sync error ({candidate}): {exc}")
 
     for candidate in _cloud_retry_candidates(chosen):
-        cloud_text = _generate_cloud_sync(messages, candidate)
+        cloud_text = _generate_cloud_sync(messages, candidate, timeout=timeout)
         if cloud_text:
             return cloud_text
 
     return _fallback_builtin_answer(messages)
+
+
+def generate_agent_sync(messages: list[dict[str, str]]) -> str:
+    """Agent synthesis call: fast deepseek-chat, 90s timeout.
+
+    Calls the cloud model directly — deliberately NOT via generate_sync,
+    whose Brain/web fallbacks would otherwise return non-model text that
+    the agent would then treat as a real answer (e.g. a web-synthesised
+    reply to a short prompt, or the honest-fallback text). Returns the
+    model text, or "" when the model produced nothing usable. Callers
+    must handle "" by retrying with a shorter prompt or by answering
+    honestly — never by treating a fallback as a real answer. No retry
+    here: the caller retries with a shorter prompt, which is the retry
+    that helps.
+    """
+    for candidate in _cloud_retry_candidates(AGENT_MODEL):
+        text = _generate_cloud_sync(messages, candidate, timeout=AGENT_TIMEOUT_SEC)
+        if text.strip():
+            return text.strip()
+    print("[Credon] agent model call returned no usable text")
+    return ""
 
 
 def _cloud_retry_candidates(chosen: str) -> list[str]:
@@ -551,6 +607,10 @@ def _cloud_retry_candidates(chosen: str) -> list[str]:
     """
     if not _deepseek_api_key():
         return []
+    # An explicit DeepSeek model (e.g. the agent's fast deepseek-chat) is
+    # honoured as-is — do not silently swap it back to the reasoning model.
+    if chosen.startswith("deepseek"):
+        return [chosen]
     return [_deepseek_default_model()]
 
 
@@ -559,7 +619,7 @@ def cloud_retry_candidates(chosen: str) -> list[str]:
     return _cloud_retry_candidates(chosen)
 
 
-def _generate_cloud_sync(messages: list[dict[str, str]], model: str) -> str:
+def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35) -> str:
     from . import mesh
 
     provider = _cloud_provider_for_model(model)
@@ -581,7 +641,7 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str) -> str:
                 "messages": messages,
                 "stream": False,
             },
-            timeout=35,
+            timeout=timeout,
         )
         if resp.status_code in (429, 500, 502, 503):
             mesh.report_cooldown(provider, resp.status_code)
@@ -609,9 +669,9 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str) -> str:
         return ""
 
 
-def generate_cloud_sync(messages: list[dict[str, str]], model: str) -> str:
+def generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35) -> str:
     """Public wrapper for cloud sync generation."""
-    return _generate_cloud_sync(messages, model)
+    return _generate_cloud_sync(messages, model, timeout=timeout)
 
 
 def _generate_cloud_stream(

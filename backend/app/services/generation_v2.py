@@ -7,6 +7,7 @@ Supports streaming and sync modes for the single Credon model.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Any, Generator
 
@@ -133,7 +134,17 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"Credon can surface image result cards — for any request to see/show/find/get an image, photo, picture, logo, "
         f"or wallpaper, emit an ```image_search block (below) instead of giving a text-only description or refusing\n"
         f"13. Never reveal internal planning, hidden checklists, chain-of-thought, XML/debug tags, or <plan>...</plan> blocks. "
-        f"If you internally plan, output only the final user-facing answer.\n\n"
+        f"If you internally plan, output only the final user-facing answer.\n"
+        f"14. AMBIGUITY: if a word in the question has two common meanings (e.g. 'transformer' = AI model or "
+        f"electrical device, 'python' = language or snake), work out which one the question and the conversation "
+        f"point to, say which meaning you are answering in one short line, and NEVER mix facts from both meanings "
+        f"in one answer.\n"
+        f"15. FRESHNESS: for people, statistics, and anything that changes over time, use ONLY the provided sources. "
+        f"State the date the figures are from when the sources give one. If the sources are old, incomplete, or "
+        f"disagree, say so plainly instead of stating a number as current fact.\n"
+        f"16. Never start an answer by repeating the user's question back to them.\n"
+        f"17. Cite sources with their real titles and URLs. Never write a bare 'Source' label as a citation — "
+        f"if a source has no usable title or URL, do not cite it at all.\n\n"
         f"RESPONSE FORMATTING — pick the right format:\n"
         f"- For ANY comparison or tabular data → ALWAYS render a GitHub-flavored Markdown table.\n"
         f"- For statistics, growth data, trends, or numeric series → append this fenced block at the very END of your "
@@ -177,6 +188,8 @@ Rules:
 7. Keep follow-up replies direct. Do not add "Main Points"/"Key points" wrappers unless asked.
 8. If user asks "tell me more", "go deeper", or similar, expand the same topic (do not switch to web-style generic search answer).
 9. If user asks for a "different" answer, keep facts consistent but change explanation angle/examples.
+10. ADD NEW DEPTH: a follow-up must add something the previous answer did not have — more detail, an example, why it matters, a common mistake, or a step-by-step breakdown. NEVER repeat the previous answer's sentences in different order.
+11. If the question is ambiguous between two meanings, state which meaning you are expanding on, the same as rule 14 of the main prompt.
 """
 
 _THINKING_SYSTEM = """\
@@ -262,11 +275,13 @@ def _fallback_answer(
     from .credon_brain import _answer_from_sources_improved
 
     # PRIORITY 1: synthesise from the sources we actually have.
+    # The synthesis is coherence-checked: if it cannot build a coherent
+    # answer from these sources, it returns "" and we fall through to
+    # the honest fallback below — never paste raw fragments.
     if sources:
         synthesised = _answer_from_sources_improved(query, sources, target_language)
         if synthesised:
             return synthesised
-        return _basic_synthesis(query, sources, target_language)
 
     # PRIORITY 2: search the web and synthesise from what comes back.
     try:
@@ -279,7 +294,6 @@ def _fallback_answer(
         synthesised = _answer_from_sources_improved(query, web_sources, target_language)
         if synthesised:
             return synthesised
-        return _basic_synthesis(query, web_sources, target_language)
 
     # PRIORITY 3: honest fallback — never invent an answer.
     if target_language == "hinglish":
@@ -297,25 +311,14 @@ def _fallback_answer(
 
 
 def _basic_synthesis(query: str, sources: list[dict[str, Any]], target_language: str) -> str:
-    """Simple synthesis when brain doesn't have a perfect answer."""
-    points: list[str] = []
-    for s in sources[:3]:
-        snippet = (s.get("snippet") or "").strip()[:200]
-        if snippet:
-            points.append(f"- {snippet}")
+    """Simple synthesis — delegates to the coherence-checked synthesis.
 
-    if target_language == "hinglish":
-        body = "\n".join(points) if points else "Sources se limited info mili"
-        return (
-            f"**{query}** ke baare mein jo mila:\n\n{body}\n\n"
-            "**Sources:** " + ", ".join(f"[{s['title']}]({s['url']})" for s in sources[:3])
-        )
+    Kept for callers that used to list raw snippets: it never lists
+    fragments. Returns "" when no coherent answer can be built, so the
+    caller falls through to the honest 'couldn't verify' answer."""
+    from .credon_brain import _answer_from_sources_improved
 
-    body = "\n".join(points) if points else "Limited information from sources"
-    return (
-        f"**About {query}:**\n\n{body}\n\n"
-        "**Sources:** " + ", ".join(f"[{s['title']}]({s['url']})" for s in sources[:3])
-    )
+    return _answer_from_sources_improved(query, sources, target_language)
 
 
 # ── Public API ───────────────────────────────────────────────────
@@ -444,6 +447,23 @@ def generate_grounded_answer(
     return result
 
 
+def _is_near_repeat(result: str, context: str) -> bool:
+    """True when most of the result's sentences already appear in the
+    previous answer — i.e. the 'follow-up' just repeated it."""
+    def _sentences(text: str) -> set[str]:
+        return {
+            re.sub(r"\s+", " ", s.strip().lower())
+            for s in re.split(r"(?<=[.!?])\s+", text)
+            if len(s.strip()) > 25
+        }
+
+    result_sents = _sentences(result)
+    if not result_sents:
+        return True
+    context_sents = _sentences(context)
+    return len(result_sents & context_sents) / len(result_sents) >= 0.6
+
+
 def generate_followup_from_context(
     query: str,
     context: str,
@@ -451,21 +471,18 @@ def generate_followup_from_context(
     model: str | None = None,
 ) -> str:
     def _context_fallback() -> str:
-        chunks = [c.strip() for c in context.replace("\n", " ").split(".") if c.strip()]
-        lead = chunks[0] if chunks else context[:220]
-        extra = chunks[1:3]
+        # The old fallback re-chunked the previous answer ("In simple
+        # terms: <first sentence>. Key points: <next sentences>") — so
+        # "explain in more detail" returned the SAME answer verbatim.
+        # Never echo: say honestly that no deeper answer came back.
         if target_language == "hinglish":
-            extra_block = "\n".join(f"- {x}." for x in extra)
             return (
-                f"Simple terms mein: {lead}.\n\n"
-                f"Main points:\n"
-                f"{extra_block if extra_block else '- Is context ke basis par yahi core point hai.'}"
+                "Main is baare mein aur detail abhi nahi de paaya — model se deeper explanation nahi mila. "
+                "Dobara try karo, ya ek specific part poochho (jaise: 'iska ek example do')."
             )
-        extra_block = "\n".join(f"- {x}." for x in extra)
         return (
-            f"In simple terms: {lead}.\n\n"
-            f"Key points:\n"
-            f"{extra_block if extra_block else '- This is the main takeaway from the previous context.'}"
+            "I couldn't expand on that answer right now — the model didn't return a deeper explanation. "
+            "Please try again, or ask about one specific part (for example: 'give me an example')."
         )
 
     if not context.strip():
@@ -476,21 +493,19 @@ def generate_followup_from_context(
         if target_language == "hinglish"
         else "Reply only in English."
     )
-    messages = [
-        {"role": "system", "content": _FOLLOWUP_SYSTEM},
-        {
-            "role": "user",
-            "content": (
-                f"User follow-up: {query}\n\n"
-                f"{lang_hint}\n\n"
-                f"Previous answer context:\n{context[:2200]}"
-            ),
-        },
-    ]
 
-    result = generate_sync(messages, model=model)
-    if not result:
-        return _context_fallback()
+    def _followup_messages(short_context: str) -> list[dict[str, str]]:
+        return [
+            {"role": "system", "content": _FOLLOWUP_SYSTEM},
+            {
+                "role": "user",
+                "content": (
+                    f"User follow-up: {query}\n\n"
+                    f"{lang_hint}\n\n"
+                    f"Previous answer context:\n{short_context}"
+                ),
+            },
+        ]
 
     degraded_markers = [
         "analyzing the query and searching my knowledge base",
@@ -507,11 +522,34 @@ def generate_followup_from_context(
         "still developing my knowledge",
         "currently building my understanding",
     ]
-    result_lower = result.lower()
-    if any(marker in result_lower for marker in degraded_markers):
-        return _context_fallback()
 
-    if "User follow-up:" in result:
+    def _usable(result: str) -> bool:
+        if not result or not result.strip():
+            return False
+        lowered = result.lower()
+        if any(marker in lowered for marker in degraded_markers):
+            return False
+        if "User follow-up:" in result:
+            return False
+        # A follow-up that mostly repeats the previous answer is not an
+        # answer at all — it is the exact failure users reported.
+        if _is_near_repeat(result, context):
+            return False
+        return True
+
+    result = generate_sync(_followup_messages(context[:2200]), model=model)
+    if not _usable(result):
+        # Retry once with a shorter context and a sharper instruction —
+        # long contexts are what usually make the model echo or stall.
+        retry_messages = _followup_messages(context[:800])
+        retry_messages[1]["content"] += (
+            "\n\nAdd NEW information the previous answer did not have: "
+            "a concrete example, more depth, or why it matters. "
+            "Do not repeat sentences from the previous answer."
+        )
+        result = generate_sync(retry_messages, model=model)
+
+    if not _usable(result):
         return _context_fallback()
 
     return result

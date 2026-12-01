@@ -104,13 +104,35 @@ export const API = resolveApiBase();
 const RENDER_API = "https://credon-ai-backend.onrender.com";
 
 /**
- * Probe candidate backends once and remember the live one.
+ * Probe candidate backends and remember the live one.
  * Order: configured/local → Render. Cached for the session.
+ *
+ * Render's free tier cold-starts in 30–60s, so a single short probe
+ * almost always fails on first visit. Each candidate is retried up to
+ * 3 times with backoff before it is declared unreachable.
+ * `lastProbeOk` records whether the most recent probe actually got a
+ * 200 from /health — getLiveApiBase still falls back to the configured
+ * base when the probe fails, so callers must check backendProbeOk()
+ * to know whether the engine is really awake.
  */
 let liveApiBase: string | null = null;
 let probePromise: Promise<string> | null = null;
+let lastProbeOk = false;
 
-async function probe(base: string, timeoutMs = 1600): Promise<boolean> {
+export function backendProbeOk(): boolean {
+  return lastProbeOk;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Clear the cached probe result so the next call re-probes from scratch. */
+export function resetBackendProbe(): void {
+  liveApiBase = null;
+  probePromise = null;
+  lastProbeOk = false;
+}
+
+async function probe(base: string, timeoutMs = 10000): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -129,12 +151,23 @@ export function getLiveApiBase(): Promise<string> {
     probePromise = (async () => {
       const candidates = [API];
       if (API !== RENDER_API) candidates.push(RENDER_API);
+      // Bound the whole probe: with two candidates a hanging /health
+      // could otherwise eat over a minute before we can show anything.
+      const deadline = Date.now() + 40000;
       for (const candidate of candidates) {
-        if (await probe(candidate)) {
-          liveApiBase = candidate;
-          return candidate;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          // Don't start a 10s probe that would run past the deadline.
+          if (Date.now() + 10000 > deadline) break;
+          if (attempt > 0) await sleep(attempt === 1 ? 2000 : 5000);
+          if (await probe(candidate)) {
+            lastProbeOk = true;
+            liveApiBase = candidate;
+            return candidate;
+          }
         }
+        if (Date.now() > deadline) break;
       }
+      lastProbeOk = false;
       liveApiBase = API; // fall through; direct engine takes over
       return liveApiBase;
     })();

@@ -109,6 +109,7 @@ function SourcesPanel({ sources }: { sources: Source[] }) {
         href={source.url}
         target="_blank"
         rel="noopener noreferrer"
+        title={source.title || domain}
         className="flex items-start gap-3 rounded-lg px-2.5 py-2 transition-colors hover:bg-white/[0.03]"
       >
         <span className="mt-0.5 text-[var(--text-dim)]">

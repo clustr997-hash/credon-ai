@@ -5,10 +5,12 @@ import { useRouter } from "next/navigation";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import { firebaseAuth } from "@/lib/firebase-client";
 import {
+  backendProbeOk,
   backendReachable,
   getLiveApiBase,
   markBackendUnreachable,
   newSessionId,
+  resetBackendProbe,
   streamSSE,
   type AgentStep,
   type Message,
@@ -42,7 +44,8 @@ import { AgentPanel, ScheduleDialog } from "./agent-panel";
 import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
-import { CredonAvatar } from "@/components/credon-avatar";
+import { CredonAvatar, credonStatusText, loadCredonLook, saveCredonLook, type CredonLook } from "@/components/credon-avatar";
+import { AvatarPanel, type AvatarActivityItem } from "./avatar-panel";
 import { DownloadsModal } from "@/components/modals/downloads-modal";
 import { ProfileModal, type MemoryProfile } from "@/components/modals/profile-modal";
 import { KnowledgeModal } from "@/components/modals/knowledge-modal";
@@ -113,6 +116,11 @@ export function Workspace() {
   const [memory, setMemory] = useState<MemoryProfile>({ name: "", role: "", subjects: "", language: "", notes: "" });
   const [agentFiles, setAgentFiles] = useState<WorkspaceFile[]>([]);
 
+  /* ── avatar ── */
+  const [avatarPanelOpen, setAvatarPanelOpen] = useState(false);
+  const [avatarLook, setAvatarLook] = useState<CredonLook>("classic");
+  const [avatarAckKey, setAvatarAckKey] = useState(0);
+
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const notify = useCallback((msg: string) => {
@@ -124,6 +132,7 @@ export function Workspace() {
   useEffect(() => {
     setCollapsed(localStorage.getItem("credon-sidebar") === "1");
     setVoiceReplies(localStorage.getItem("credon-voice") === "1");
+    setAvatarLook(loadCredonLook());
     setMemory(loadJson("credon-memory", memory));
 
     const guest = localStorage.getItem("credon-guest") === "1";
@@ -353,11 +362,42 @@ export function Workspace() {
     return `![${prompt.slice(0, 60)}](${url})\n\n*Generated with Credon image — prompt: “${prompt}”*`;
   }
 
+  /* ── avatar: change Credon's look (from the panel, or by typing it) ── */
+  function applyAvatarLook(next: CredonLook) {
+    setAvatarLook(next);
+    saveCredonLook(next);
+    notify(
+      next === "classic"
+        ? "Credon is back to the classic look"
+        : `Credon is now wearing ${next === "shades" ? "sunglasses" : next}`
+    );
+  }
+
+  function tryAvatarLookCommand(text: string): boolean {
+    const lower = text.toLowerCase();
+    const wear = lower.match(/\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(sunglasses|headphones|cap)\b/);
+    if (wear) {
+      applyAvatarLook(wear[1] === "sunglasses" ? "shades" : wear[1] === "headphones" ? "headphones" : "cap");
+      return true;
+    }
+    if (/\b(?:normal|default|classic)\s+look\b/.test(lower) || /\btake\s+(?:them|it|those)\s+off\b/.test(lower)) {
+      applyAvatarLook("classic");
+      return true;
+    }
+    return false;
+  }
+
   /* ── send ── */
   async function send(rawText?: string, opts: { feedbackNote?: string } = {}) {
     const text = (rawText ?? query).trim();
     if (!text || streaming || !authReady) return;
     stopSpeaking();
+
+    /* avatar look command — "wear sunglasses" etc. changes the look, no model call */
+    if (tryAvatarLookCommand(text)) {
+      setQuery("");
+      return;
+    }
 
     /* link awareness: pasted URL → Credon reads the page first */
     const urlMatch = text.match(/https?:\/\/[^\s)]+/);
@@ -423,6 +463,7 @@ export function Workspace() {
     setMessages((prev) => [...prev, userMessage, assistantMessage]);
     setQuery("");
     setStreaming(true);
+    setAvatarAckKey((k) => k + 1); // avatar nods when a message is sent
     setStage(mode === "agent" ? "planning" : "searching");
 
     const controller = new AbortController();
@@ -471,7 +512,15 @@ export function Workspace() {
     }
   }
 
-  /* ── chat pipeline: engine → direct fallback ── */
+  /* ── chat pipeline: engine → retry → direct fallback ──
+   * One engine failure is NOT proof the backend is dead: Render's free
+   * tier cold-starts in 30–60s and deploys restart it, so a first request
+   * can fail while the engine is just waking up. Never permanently mark
+   * the backend unreachable after one failure — re-probe and try once
+   * more. Only if the retry also fails do we fall through, and only to
+   * the in-browser mesh when it actually exists (it never does in the
+   * production Firebase build, which ships no provider keys). Otherwise
+   * show an honest waking-up message with a working Regenerate path. */
   async function runChat(
     text: string,
     pdfContext: string,
@@ -482,16 +531,53 @@ export function Workspace() {
   ) {
     const finalText = feedbackNote ? `${text}\n\n(Improve the previous answer — criticism: ${feedbackNote})` : text;
 
+    // A previous failure marked the engine unreachable — re-probe before
+    // giving up. The backend may have woken up since (cold start / deploy).
+    let triedReprobe = false;
+    if (!backendReachable()) {
+      patch({ thinking: "Waking up the Credon engine — first reply can take up to a minute…" });
+      resetBackendProbe();
+      await getLiveApiBase();
+      triedReprobe = true;
+    }
+
     if (backendReachable()) {
       try {
         await engineChat(finalText, pdfContext, signal, patch);
         return;
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") throw error;
+        if (!triedReprobe) {
+          // One failure is not proof the backend is dead. Retry once.
+          // Re-probe first only when the engine was known-up (a deploy
+          // or broken stream); when the probe never succeeded, the POST
+          // itself is the wake-up call, so just re-attempt it.
+          patch({ thinking: "The engine didn't answer — retrying…" });
+          if (backendProbeOk()) {
+            resetBackendProbe();
+            await getLiveApiBase();
+          }
+          try {
+            await engineChat(finalText, pdfContext, signal, patch);
+            return;
+          } catch (retryError) {
+            if (retryError instanceof DOMException && retryError.name === "AbortError") throw retryError;
+          }
+        }
         markBackendUnreachable();
       }
     }
-    await directChat(finalText, pdfContext, attached, signal, patch);
+
+    if (directAvailable()) {
+      await directChat(finalText, pdfContext, attached, signal, patch);
+      return;
+    }
+    patch({
+      streaming: false,
+      thinking: "",
+      error: true,
+      text: "The Credon engine is waking up — it can take up to a minute on the free tier. Tap Regenerate to try again.",
+    });
   }
 
   async function engineChat(text: string, pdfContext: string, signal: AbortSignal, patch: (p: Partial<Message>) => void) {
@@ -556,7 +642,16 @@ export function Workspace() {
     patch: (p: Partial<Message>) => void
   ) {
     if (!directAvailable()) {
-      patch({ streaming: false, error: true, text: "Credon can't reach any model right now. Check your connection or start the Credon engine." });
+      // The in-browser mesh only exists when provider keys are shipped
+      // with the build. The production Firebase build ships none, so
+      // there is no fallback here — say so honestly instead of the
+      // old dead-end error message.
+      patch({
+        streaming: false,
+        thinking: "",
+        error: true,
+        text: "The Credon engine is waking up — it can take up to a minute on the free tier. Tap Regenerate to try again.",
+      });
       return;
     }
 
@@ -645,16 +740,35 @@ export function Workspace() {
       .filter(Boolean)
       .join(" | ");
 
+    // A previous failure marked the engine unreachable — re-probe before
+    // giving up. The backend may have woken up since (cold start / deploy).
+    if (!backendReachable()) {
+      resetBackendProbe();
+      await getLiveApiBase();
+    }
+
     if (backendReachable()) {
       try {
         await engineAgent(goal, contextBits, signal, patch);
         return;
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") throw error;
+        // Same rule as chat: one failure is not proof the backend is
+        // dead. Re-probe and try once more before declaring it unreachable.
+        if (backendProbeOk()) {
+          resetBackendProbe();
+          await getLiveApiBase();
+        }
+        try {
+          await engineAgent(goal, contextBits, signal, patch);
+          return;
+        } catch (retryError) {
+          if (retryError instanceof DOMException && retryError.name === "AbortError") throw retryError;
+        }
         markBackendUnreachable();
       }
     }
-    patch({ streaming: false, error: true, text: "Agent mode requires the authenticated server-side capability runtime. The backend is unreachable, so no reasoning-only fallback was used." });
+    patch({ streaming: false, error: true, text: "Agent mode needs the Credon engine. It is waking up — it can take up to a minute on the free tier. Tap Regenerate to try again." });
   }
 
   async function engineAgent(goal: string, context: string, signal: AbortSignal, patch: (p: Partial<Message>) => void) {
@@ -1080,6 +1194,31 @@ export function Workspace() {
 
   const lastMessage = messages[messages.length - 1];
 
+  /* ── avatar panel: only real activity from this session ── */
+  const answeredCount = messages.filter((m) => m.role === "assistant" && m.text).length;
+  const avatarActivity: AvatarActivityItem[] = [
+    ...(streaming && stage
+      ? [{ label: credonStatusText(stage, true), detail: "In progress" }]
+      : []),
+    ...(agentFiles.length
+      ? [
+          {
+            label: `Made ${agentFiles.length} file${agentFiles.length > 1 ? "s" : ""} with Agent mode`,
+            detail: agentFiles
+              .map((f) => f.path.split("/").pop() || f.path)
+              .slice(0, 3)
+              .join(", "),
+          },
+        ]
+      : []),
+    ...(answeredCount
+      ? [{ label: `Answered ${answeredCount} message${answeredCount > 1 ? "s" : ""}`, detail: "This chat" }]
+      : []),
+    ...(sessions.length
+      ? [{ label: `${sessions.length} saved chat${sessions.length > 1 ? "s" : ""}`, detail: "In history" }]
+      : []),
+  ];
+
   return (
     <div className="flex h-dvh overflow-hidden" style={{ background: "var(--bg)" }}>
       <Sidebar
@@ -1144,26 +1283,35 @@ export function Workspace() {
               <path d="M4 6h16M4 12h16M4 18h16" />
             </svg>
           </button>
-          <CredonAvatar size={26} thinking={streaming} />
-          <span className="truncate text-[13.5px] font-semibold" style={{ color: "var(--text)" }}>
-            Credon
-          </span>
-          <span className="truncate text-[13.5px] font-medium" style={{ color: "var(--text-dim)" }}>
+          <button
+            onClick={() => setAvatarPanelOpen(true)}
+            aria-label="Credon — view activity and change look"
+            title="Credon — activity & look"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-white/[0.05]"
+          >
+            <CredonAvatar size={30} thinking={streaming} look={avatarLook} ackKey={avatarAckKey} />
+          </button>
+          <div className="flex min-w-0 flex-col leading-tight">
+            <span className="truncate text-[13.5px] font-semibold" style={{ color: "var(--text)" }}>
+              Credon
+            </span>
+            <span
+              className="truncate text-[11.5px]"
+              style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
+            >
+              {credonStatusText(stage, streaming)}
+            </span>
+          </div>
+          <span className="hidden truncate text-[13.5px] font-medium sm:block" style={{ color: "var(--text-dim)" }}>
             {sessions.find((s) => s.session_id === currentSession)?.preview?.slice(0, 48) || (messages.length ? "Current chat" : "New chat")}
           </span>
-          {!backendReachable() && (
+          {!backendReachable() && directAvailable() && (
             <span className="hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "var(--surface-2)", color: "var(--text-faint)" }} title="Credon engine offline — answering via the model network">
               <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
               on-device routing
             </span>
           )}
           <div className="ml-auto flex items-center gap-1.5">
-            {streaming && (
-              <span className="mr-1 hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "var(--accent-softer)", color: "var(--accent-text)" }}>
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
-                working…
-              </span>
-            )}
             <HeaderBtn label="Knowledge library" onClick={() => setKnowledgeOpen(true)}><IconBookSvg /></HeaderBtn>
             <HeaderBtn label="Export center" onClick={() => setDownloadsOpen(true)}><IconDownloadSvg /></HeaderBtn>
             <HeaderBtn label="Settings" onClick={() => setSettingsOpen(true)}><IconGearSvg /></HeaderBtn>
@@ -1297,6 +1445,20 @@ export function Workspace() {
         onNotify={notify}
       />
       <PreviewModal target={previewTarget} onClose={() => setPreviewTarget(null)} />
+      <AvatarPanel
+        open={avatarPanelOpen}
+        onClose={() => setAvatarPanelOpen(false)}
+        look={avatarLook}
+        onSelectLook={applyAvatarLook}
+        status={credonStatusText(stage, streaming)}
+        working={streaming}
+        activity={avatarActivity}
+        engineOnline={backendReachable()}
+        onOpenTasks={() => {
+          setAvatarPanelOpen(false);
+          setTasksOpen(true);
+        }}
+      />
 
       {/* toast */}
       {toast && (
