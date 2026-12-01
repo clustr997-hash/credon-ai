@@ -74,3 +74,59 @@ produce a good model. The real pilot is 500 examples.
 - Checkpoint-resume: see above.
 - Hugging Face upload: the adapter lives in Drive for now. Pushing to a
   Hub repo needs a write token — add it when the model is worth keeping.
+
+## Base-model bake-off — `credon_base_bakeoff.ipynb`
+
+Decides **which base model v1 fine-tunes on**, and whether test-time
+compute helps. Inference only — no training in this notebook. It runs a
+zero-shot baseline of 4 candidate base models on the 50 held-out eval
+questions (same ChatML formatting as the pilot), then tests test-time
+compute on Qwen3-8B (standard greedy vs best-of-5 majority vote vs
+longer 512-token generation).
+
+Candidates (repo ids verified live against the Hugging Face API on
+2026-12-01, all HTTP 200):
+
+| Model | Repo | Notes |
+|---|---|---|
+| Qwen3-8B (current base) | `Qwen/Qwen3-8B` | Qwen3 ChatML via Unsloth — identical to the pilot |
+| Qwen3.5-9B | `Qwen/Qwen3.5-9B` | Vision-language model, text-only here; own template |
+| Gemma 4 12B | `google/gemma-4-12B` | Unified multimodal, text-only here; **no chat template ships with the base model** — the notebook supplies Gemma's turn format |
+| IBM Granite 4.2 8B | `ibm-granite/granite-4.2-8b` | Causal LM; own template |
+
+All four load in 4-bit (NF4, bf16 compute) through transformers +
+bitsandbytes — Unsloth ships no pre-quantized 4-bit weights for the
+three newer models, so one uniform loader keeps the comparison fair.
+Models run one at a time and are unloaded between runs, so a free
+Colab T4 (16 GB) is enough.
+
+### How to run it
+
+Same steps as the pilot: upload the notebook to
+[colab.research.google.com](https://colab.research.google.com), pick
+**Runtime → Change runtime type → T4 GPU**, Run all, approve the Drive
+mount. Total time roughly **60–90 minutes** (install ~5–10 min,
+4 baselines ~5–8 min each, best-of-5 ~15–25 min, long generation
+~5–8 min). Results are saved per model as each finishes, so a dropped
+session loses nothing — re-run and finished models are skipped.
+
+### How to read the results
+
+Outputs land in Google Drive under `MyDrive/credon-training/bakeoff/`:
+`bakeoff_results.json` (all scores + every answer), one
+`baseline_<model>.json` per model, `ttc_qwen3_8b.json`. Scores are
+token-overlap F1 against the reference — a rough automatic proxy, not
+the truth (a correct answer in different words scores low). The real
+verdict is reading the saved answers by hand, as the pilot did. A model
+wins if it scores clearly higher **and** its answers read better. If
+best-of-5 clearly helps (delta > ~0.05), consider adding it to serving
+later — it costs 5× the inference compute.
+
+### What is deliberately NOT in this bake-off
+
+- Fine-tuning: the winner is chosen first, then v1 trains on 500
+  examples with the pilot notebook's recipe.
+- GPU-dependent steps are unverified: the notebook was dry-run validated
+  only (nbformat valid, eval file loads, formatting/scoring helpers
+  tested against the real eval file, all repo ids and URLs return 200).
+  Model loading and generation run only on a Colab GPU.
