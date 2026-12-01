@@ -213,6 +213,24 @@
             "value": "no-store, no-cache, must-revalidate, max-age=0"
           }
         ]
+      },
+      {
+        "source": "/about",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-store, no-cache, must-revalidate, max-age=0"
+          }
+        ]
+      },
+      {
+        "source": "/about/",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-store, no-cache, must-revalidate, max-age=0"
+          }
+        ]
       }
     ],
     "rewrites": [
@@ -287,6 +305,14 @@
       {
         "source": "/pcl-live/",
         "destination": "/pcl-live.html"
+      },
+      {
+        "source": "/about",
+        "destination": "/about.html"
+      },
+      {
+        "source": "/about/",
+        "destination": "/about.html"
       }
     ]
   }
