@@ -25,7 +25,7 @@ export default function TermsPage() {
       <p>
         Answers are generated and can be wrong — sometimes confidently wrong. Verify important
         information — medical, legal, financial, or academic — before acting on it. Credon shows
-        sources and a confidence label so you can check its work, and it will say so when it
+        sources so you can check its work, and it will say so when it
         can&apos;t verify something instead of guessing. Nothing Credon says is professional advice.
       </p>
       <h2>4. Agent mode &amp; sandbox</h2>

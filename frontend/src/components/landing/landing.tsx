@@ -206,7 +206,7 @@ export default function LandingPage() {
                 { p: "│", t: "QuantumScape shipping B-samples to VW", c: "text-white/70" },
                 { p: "◆", t: "report + citations ready", c: "text-[#f0956c]" },
               ]}
-              footer="Every claim linked. Confidence scored. Exportable as PDF."
+              footer="Every claim linked. Honest when unsure. Exportable as PDF."
             />
           </Reveal>
           <Reveal delay="d-1">

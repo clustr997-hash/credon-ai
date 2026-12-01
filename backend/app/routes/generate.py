@@ -394,13 +394,22 @@ async def export_chat_pdf(body: ChatPdfRequest):
             pending_question = text
             continue
         question = pending_question or "Previous prompt"
-        lines.append(f"Question\n{question}\n\nAnswer\n{text}\n")
-        lines.extend(_transcript_source_lines(item))
+        # The "Sources:" line and its "- Title: URL" lines must stay in
+        # the SAME block as the answer: the blocks below are joined with
+        # a "---" rule, and a rule between "Sources:" and its citations
+        # ends the sources block in the renderer, so the citations
+        # would fall back to plain bullets instead of numbered [n]
+        # entries with clickable URLs.
+        block = f"Question\n{question}\n\nAnswer\n{text}\n"
+        block += "\n".join(_transcript_source_lines(item))
+        lines.append(block)
         pending_question = ""
     content = "\n---\n".join(lines) if lines else "No question/answer messages available in this session."
 
     pdf_bytes = generate_notes_pdf(
-        title=f"Credon Chat - {body.session_id}",
+        # No session id in the document: a raw UUID is not something a
+        # user should ever see printed in their own chat export.
+        title="Credon Chat",
         content=content,
         subject="chat transcript",
         metadata={"generated": datetime.now().strftime("%B %d, %Y")},
@@ -418,12 +427,18 @@ async def export_all_chats_pdf(body: AllChatsPdfRequest):
     """Export all chats for a user into one consolidated PDF."""
     sessions = list_sessions(body.user_id)
     blocks: list[str] = []
+    # Sessions are numbered, never identified by raw UUID: a session id
+    # is an internal key, not something to print in a user-facing
+    # document. Only sessions that actually have a transcript get a
+    # number, so the headings run Chat 1, Chat 2, ... with no gaps.
+    chat_no = 0
     for session in sessions[:40]:
         session_id = str(session.get("session_id", ""))
         transcript = get_transcript(body.user_id, session_id)
         if not transcript:
             continue
-        blocks.append(f"## Session: {session_id}")
+        chat_no += 1
+        blocks.append(f"## Chat {chat_no}")
         pending_question = ""
         for item in transcript:
             role = str(item.get("role", "assistant")).lower()

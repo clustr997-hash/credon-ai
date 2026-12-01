@@ -18,10 +18,10 @@ Helvetica.
 
 Hierarchy (was flat before — title, question, answer and sources all
 looked the same weight/size):
-  * brand bar + document title (bold, 18pt)
+  * brand bar + document title (bold, 22pt)
   * ``#`` / ``##`` / ``###`` headings (16 / 13.5 / 12pt bold)
-  * ``Question`` / ``Answer`` labels (small bold caps, accent colour)
-  * body 11pt, bullets/numbered lists indented, blockquotes italic
+  * ``Question`` / ``Answer`` labels (small bold caps, 11pt, accent colour)
+  * question paragraph bold 12.5pt, body 11pt, bullets/numbered lists indented, blockquotes italic
   * ``Sources:`` citations as numbered ``[n] Title`` lines with the
     real URL underneath as a clickable link — never a bare "Source"
 
@@ -330,7 +330,7 @@ def _brand_header(pdf: Any) -> None:
 
 
 def _title_block(pdf: Any, title: str, meta: str = "") -> None:
-    pdf.set_font(FONT_FAMILY, "B", 18)
+    pdf.set_font(FONT_FAMILY, "B", 22)
     _cell_line(pdf, 0, 12, _safe_text(title), align="C")
     if meta:
         pdf.ln(2)
@@ -421,7 +421,7 @@ def _render_content(pdf: Any, content: str) -> None:
         if stripped in {"Question", "Answer"}:
             in_sources = False
             pdf.ln(4)
-            pdf.set_font(FONT_FAMILY, "B", 10)
+            pdf.set_font(FONT_FAMILY, "B", 11)
             pdf.set_text_color(*ACCENT)
             _multi_cell_full(pdf, 6, stripped.upper())
             pdf.set_text_color(0, 0, 0)
@@ -501,7 +501,7 @@ def _render_content(pdf: Any, content: str) -> None:
             continue
 
         # Plain paragraph (bold if it is the question after its label).
-        pdf.set_font(FONT_FAMILY, "B" if pending_bold else "", 11.5 if pending_bold else 11)
+        pdf.set_font(FONT_FAMILY, "B" if pending_bold else "", 12.5 if pending_bold else 11)
         _multi_cell_full(pdf, 6.2, _safe_text(stripped), markdown=True)
         pdf.ln(1.5)
 

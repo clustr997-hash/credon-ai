@@ -29,9 +29,8 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     a: (
       <p>
         Ask one clear question at a time and say what the answer is for — an exam, a thesis, a
-        decision. Credon checks the live web and shows sources plus a confidence label:{" "}
-        <strong>high</strong> means it found solid sources, <strong>low</strong> means check it
-        yourself. If an answer looks wrong, tap <strong>Regenerate</strong> or ask a follow-up —
+        decision. Credon checks the live web and shows sources so you can check its work. If an
+        answer looks wrong, tap <strong>Regenerate</strong> or ask a follow-up —
         Credon will try again rather than repeat itself.
       </p>
     ),

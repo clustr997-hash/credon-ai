@@ -1354,6 +1354,72 @@ _LIVE_STAT_RE = re.compile(
 )
 
 
+def _normalised_text(text: str) -> str:
+    """Lowercased, punctuation-free, single-spaced text for
+    near-identity comparisons (title vs sentence, query vs sentence)."""
+    t = (text or "").lower()
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _matches_source_title(sentence: str, source: dict[str, Any]) -> bool:
+    """True when the sentence is just the source's title restated.
+
+    Search snippets and extracted page text often lead with the title
+    as a sentence ("All you need to know about chatGPT."). A title is
+    a label, not an answer: picked as the main point it reads like an
+    echo of the question, and it wins the ranking on ties because it
+    sits first in the snippet. Such sentences are never answer
+    candidates. A trailing site label on the title ("... | YouTube",
+    "... - Wikipedia") does not stop the match.
+    """
+    title = str(source.get("title") or "").strip()
+    if not title:
+        return False
+    sent = _normalised_text(sentence)
+    title_norm = _normalised_text(title)
+    if not sent or not title_norm:
+        return False
+    # Strip a trailing " | Site" / " - Site" label from the title.
+    title_base = re.split(r"\s+(?:\||-|\u2013|\u2014|\u00b7)\s+", title_norm)[0].strip()
+    if sent == title_base:
+        return True
+    if len(title_base) >= 10:
+        if _similarity(sent, title_base) >= 0.85:
+            return True
+        # Title plus a short tail ("... — full guide").
+        if sent.startswith(title_base) and len(sent) - len(title_base) <= 20:
+            return True
+    return False
+
+
+def _echoes_query(sentence: str, query: str) -> bool:
+    """True when the sentence is (near-)identical to the question
+    itself — a snippet sentence that just restates what the user asked
+    must never be the answer's main point."""
+    sent = _normalised_text(sentence)
+    q = _normalised_text(query)
+    if not sent or not q:
+        return False
+    return sent == q or _similarity(sent, q) >= 0.9
+
+
+def _usable_answer_sentence(sentence: str, source: dict[str, Any], query: str) -> bool:
+    """One rule for the main-point and supporting-point loops: a
+    candidate sentence must be a real statement from the source body
+    — not the source's title, not a restatement of the question, and
+    not a question itself. When nothing usable remains, the caller
+    falls through to the honest 'couldn't verify' answer instead of
+    presenting a title as the answer."""
+    if sentence.strip().endswith("?"):
+        return False
+    if _matches_source_title(sentence, source):
+        return False
+    if _echoes_query(sentence, query):
+        return False
+    return True
+
+
 def _coherent_points(
     query: str,
     sources: list[dict[str, Any]],
@@ -1409,6 +1475,8 @@ def _coherent_points(
     order = 0
     for sc, s in kept:
         for sentence in _complete_sentences(str(s.get("snippet") or "")):
+            if not _usable_answer_sentence(sentence, s, query):
+                continue
             s_stems = {
                 _stem(w) for w in re.findall(r"[a-z0-9]{3,}", sentence.lower())
             }
@@ -1443,6 +1511,8 @@ def _coherent_points(
         if s is main_source or len(supporting) >= 2:
             continue
         for sentence in _complete_sentences(str(s.get("snippet") or "")):
+            if not _usable_answer_sentence(sentence, s, query):
+                continue
             s_terms = {
                 _stem(w) for w in re.findall(r"[a-z0-9]{4,}", sentence.lower())
                 if w not in _STOPWORDS

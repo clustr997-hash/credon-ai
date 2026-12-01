@@ -6,12 +6,13 @@ import { useEffect, useId, useState } from "react";
  * CredonAvatar — Credon as a cute 3D-style character, built on the brand.
  *
  * The character is a plump little orange blob (the brand orange, with a
- * soft radial light, a glossy highlight, an inner bottom shade and a
- * darker offset layer so it reads as dimensional, not flat) whose face
- * is the official logo's white C-swirl — now worn as its smile, with a
- * centre dot for a nose — plus two dark eyes with glints and soft blush
- * cheeks. The logo mark itself (logo.tsx, header brand, favicon) is
- * untouched; this is the character, not the brand tile.
+ * soft radial light, a strong glossy highlight plus a bright specular
+ * dot, a deep inner bottom shade, a rim light down the right edge and a
+ * darker offset layer so it reads as round and tactile, not flat) whose
+ * face is the official logo's white C-swirl — now worn as its smile, with
+ * a centre dot for a nose — plus two big dark eyes with bright glints
+ * and warm blush cheeks. The logo mark itself (logo.tsx, header brand,
+ * favicon) is untouched; this is the character, not the brand tile.
  *
  * Pure layered SVG + CSS, no image files, no new dependencies, so it
  * loads instantly on a phone and stays crisp at every size (26px message
@@ -34,7 +35,9 @@ import { useEffect, useId, useState } from "react";
  * Small-size notes: no detail below ~2 units in the 48-unit viewBox
  * (nothing that vanishes under 44px), no text inside the avatar. The
  * eyes, swirl and cheeks are the only face details; feet and the ground
- * shadow are deliberately subtle.
+ * shadow are deliberately subtle. The C is drawn big and bold (scale
+ * 0.9, stroke 3) with a soft warm drop shadow, so it still reads as the
+ * Credon C at phone size.
  *
  * Usage:
  *   <CredonAvatar size={28} />                              — calm, in a message
@@ -164,10 +167,10 @@ export function CredonAvatar({
               <stop stopColor="#FBC49B" />
               <stop offset="0.5" stopColor="#EF9E6E" />
               <stop offset="0.82" stopColor="#DE7F4E" />
-              <stop offset="1" stopColor="#C9663D" />
+              <stop offset="1" stopColor="#BE5C33" />
             </radialGradient>
             <radialGradient id={glossId} cx="0.5" cy="0.5" r="0.5">
-              <stop stopColor="#FFFFFF" stopOpacity="0.65" />
+              <stop stopColor="#FFFFFF" stopOpacity="0.85" />
               <stop offset="1" stopColor="#FFFFFF" stopOpacity="0" />
             </radialGradient>
             <clipPath id={clipId}>
@@ -175,8 +178,9 @@ export function CredonAvatar({
             </clipPath>
           </defs>
 
-          {/* soft ground shadow */}
-          <ellipse cx="24" cy="45.4" rx="12.5" ry="1.9" fill="#3A1E10" opacity="0.14" />
+          {/* soft ground shadow — wide faint halo + tighter contact patch */}
+          <ellipse cx="24" cy="45.6" rx="14.5" ry="2.3" fill="#3A1E10" opacity="0.08" />
+          <ellipse cx="24" cy="45.4" rx="11" ry="1.8" fill="#3A1E10" opacity="0.16" />
 
           {/* the character — lifts a touch when the laptop appears */}
           <g transform={isWorking ? "translate(0 -2.5)" : undefined}>
@@ -192,42 +196,71 @@ export function CredonAvatar({
               d="M24 5 C33 5 40.5 11.5 40.5 21.5 C40.5 32.5 33.5 42 24 42 C14.5 42 7.5 32.5 7.5 21.5 C7.5 11.5 15 5 24 5 Z"
               fill={`url(#${bodyId})`}
             />
-            {/* inner shade along the base + glossy highlight, clipped to the body */}
+            {/* inner shade along the base + glossy highlight + rim light,
+                clipped to the body */}
             <g clipPath={`url(#${clipId})`}>
-              <ellipse cx="24" cy="40" rx="13" ry="4.5" fill="#A34A26" opacity="0.18" />
-              <ellipse cx="17" cy="12.5" rx="7.5" ry="4.4" fill={`url(#${glossId})`} transform="rotate(-24 17 12.5)" />
+              <ellipse cx="24" cy="40.5" rx="13.5" ry="5" fill="#A34A26" opacity="0.24" />
+              <ellipse cx="24" cy="41.5" rx="9" ry="2.6" fill="#8F3D1F" opacity="0.16" />
+              <ellipse cx="16.5" cy="12" rx="8.6" ry="5" fill={`url(#${glossId})`} transform="rotate(-24 16.5 12)" />
+              {/* bright specular dot inside the gloss */}
+              <ellipse cx="14.5" cy="10" rx="2.4" ry="1.4" fill="#FFFFFF" opacity="0.5" transform="rotate(-24 14.5 10)" />
+              {/* rim light down the right edge — light catching the curve */}
+              <path
+                d="M38.4 11.5 C40.2 15 40.8 18.5 40.5 22.5 C40.2 27 38.8 31.5 36.2 35"
+                stroke="#FFD9B8"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                fill="none"
+                opacity="0.5"
+              />
             </g>
 
             {/* little feet peeking out at the base */}
-            <rect x="14" y="40.5" width="6.5" height="4" rx="2" fill="#C9663D" />
-            <rect x="27.5" y="40.5" width="6.5" height="4" rx="2" fill="#C9663D" />
+            <rect x="13.5" y="40.3" width="7" height="4.2" rx="2.1" fill="#C9663D" />
+            <rect x="27.5" y="40.3" width="7" height="4.2" rx="2.1" fill="#C9663D" />
 
-            {/* blush cheeks */}
-            <circle cx="13.6" cy="27" r="2.3" fill="#FF8A66" opacity="0.42" />
-            <circle cx="34.4" cy="27" r="2.3" fill="#FF8A66" opacity="0.42" />
+            {/* blush cheeks — warmer and a touch bigger */}
+            <circle cx="12.9" cy="27.8" r="2.7" fill="#FF7A5C" opacity="0.5" />
+            <circle cx="35.1" cy="27.8" r="2.7" fill="#FF7A5C" opacity="0.5" />
 
-            {/* eyes — these blink (idle) and bob (working) */}
+            {/* eyes — bigger, with brighter glints and a tiny sparkle */}
             <g className="credon-avatar-eye">
-              <ellipse cx="18" cy="19.5" rx="2.3" ry="2.7" fill="#2B2320" />
-              <circle cx="18.9" cy="18.4" r="0.85" fill="#FFFFFF" />
+              <ellipse cx="17.6" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
+              <circle cx="18.7" cy="18.1" r="1.05" fill="#FFFFFF" />
+              <circle cx="16.9" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
             </g>
             <g className="credon-avatar-eye credon-avatar-eye-2">
-              <ellipse cx="30" cy="19.5" rx="2.3" ry="2.7" fill="#2B2320" />
-              <circle cx="30.9" cy="18.4" r="0.85" fill="#FFFFFF" />
+              <ellipse cx="30.4" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
+              <circle cx="31.5" cy="18.1" r="1.05" fill="#FFFFFF" />
+              <circle cx="29.7" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
             </g>
 
             {/* the face mark: the official logo's white C-swirl, worn as
                 the smile, with its centre dot as a nose. Same path data
-                as logo.tsx's swirl, scaled 0.75 and centred at (24, 29.5). */}
-            <g transform="translate(12 17.5) scale(0.75)">
+                as logo.tsx's swirl, scaled 0.9 and centred at (24, 30),
+                with a soft warm drop shadow so the white reads clearly
+                against the orange even at phone size. No separate mouth:
+                the C IS the smile, and a second curve below it would
+                read as a double mouth and fight the logo. */}
+            <g transform="translate(9.6 15.6) scale(0.9)">
+              <g transform="translate(0 0.8)" opacity="0.3">
+                <path
+                  d="M20.7 9 A 7.2 8 0 1 0 22 20.2"
+                  stroke="#B84E24"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  fill="none"
+                />
+                <circle cx="16" cy="16" r="2" fill="#B84E24" />
+              </g>
               <path
                 d="M20.7 9 A 7.2 8 0 1 0 22 20.2"
                 stroke="#FFFFFF"
-                strokeWidth="2.8"
+                strokeWidth="3"
                 strokeLinecap="round"
                 fill="none"
               />
-              <circle cx="16" cy="16" r="1.8" fill="#FFFFFF" />
+              <circle cx="16" cy="16" r="2" fill="#FFFFFF" />
             </g>
 
             {/* sunglasses — lenses over the eyes */}

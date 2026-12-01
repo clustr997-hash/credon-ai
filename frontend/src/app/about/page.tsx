@@ -16,8 +16,8 @@ export default function AboutPage() {
       <h2>One model, not a wrapper</h2>
       <p>
         Credon answers as a single model called <strong>credon</strong>. There is no menu of
-        borrowed model names to pick from — one model, one voice, and it shows its sources and
-        a confidence label so you can check its work.
+        borrowed model names to pick from — one model, one voice, and it shows its sources so
+        you can check its work.
       </p>
       <p>
         Honest status: Credon does not have its own trained model <em>yet</em>. Today it runs on
@@ -46,7 +46,7 @@ export default function AboutPage() {
         </li>
         <li>
           <strong>Research:</strong> questions answered against the live web, with sources you
-          can open and a confidence score.
+          can open.
         </li>
         <li>
           <strong>Agent jobs:</strong> give it a goal and it plans, searches, runs code in a

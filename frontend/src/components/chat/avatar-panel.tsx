@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CREDON_LOOKS, CredonAvatar, type CredonLook } from "@/components/credon-avatar";
 import { ModalShell, SectionLabel } from "@/components/modals/shell";
 import { getProviderStatus, type ProviderStatusEntry } from "@/lib/api";
@@ -73,10 +73,13 @@ function formatStepTime(ts: number): string {
  *   (planning → searching → checking sources → thinking → writing →
  *   polishing), each with the time it started; completed steps stay
  *   visible with their times, and when idle the last run's steps stay
- *   under "Idle — ready when you are". Plus an honest engine status:
- *   green "Engine online" ONLY when a model provider can actually
- *   generate (checked live when the panel opens); otherwise the real
- *   reason and what fixes it. Never a stale green dot.
+ *   under "Idle — ready when you are". Plus an honest engine status on
+ *   its own line — never next to the stage line, so the two can't
+ *   contradict: green "Engine online — can answer now" ONLY when a
+ *   model provider can actually generate (checked live when the panel
+ *   opens); otherwise the real reason and what fixes it. Never a stale
+ *   green dot. A check that gets no answer in ~5s becomes a tappable
+ *   "Couldn't reach engine — tap to retry" instead of spinning forever.
  * - "This session": what Credon actually did in this chat (answers given,
  *   files made by Agent mode).
  * - "Change Credon's look": 4 built-in looks, tap to apply — saved, and
@@ -109,21 +112,43 @@ export function AvatarPanel({
   /* Honest engine status: one live /health/providers check each time
    * the panel opens (the helper caches for 5 min and never polls).
    * Starts at "loading" on every open — never a stale green dot from
-   * a previous session. */
+   * a previous session.
+   * The engine state is its OWN line, separate from the stage line, so
+   * it can never contradict it: "Idle" in the stage row and
+   * "Checking engine…" in the engine row are two different facts.
+   * Render's free tier cold-starts in 30–60s, so a check can hang far
+   * longer than the panel is open: after ~5s of no answer the line
+   * becomes "Couldn't reach engine — tap to retry" instead of spinning
+   * forever. A late answer still updates the line (the check keeps
+   * running in the background); tapping retry starts a fresh check.
+   * Unreachable results are never cached by the helper, so retry
+   * re-probes for real. */
   const [engine, setEngine] = useState<EngineState>({ kind: "loading" });
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
+  const checkRunRef = useRef(0);
+
+  function runEngineCheck() {
+    const run = ++checkRunRef.current;
     setEngine({ kind: "loading" });
+    const timer = setTimeout(() => {
+      if (checkRunRef.current === run) setEngine({ kind: "unreachable" });
+    }, 5000);
     void getProviderStatus().then((result) => {
-      if (cancelled) return;
+      clearTimeout(timer);
+      if (checkRunRef.current !== run) return;
       if (!result.reachable) setEngine({ kind: "unreachable" });
       else if (result.canGenerate) setEngine({ kind: "ok" });
       else setEngine({ kind: "down", reason: providerFailureLine(result.providers) });
     });
+  }
+
+  useEffect(() => {
+    if (!open) return;
+    runEngineCheck();
     return () => {
-      cancelled = true;
+      // Panel closed: ignore any late answer from this check.
+      checkRunRef.current++;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open ]);
 
   const activeStep = timeline.find((s) => s.state === "active");
@@ -131,15 +156,22 @@ export function AvatarPanel({
     engine.kind === "loading"
       ? "Checking engine…"
       : engine.kind === "ok"
-        ? "Engine online"
+        ? "Engine online — can answer now"
         : engine.kind === "unreachable"
-          ? "Engine status unknown"
-          : "Engine can't generate";
+          ? "Couldn't reach engine — tap to retry"
+          : "Engine limited — no model key yet";
   const engineDot = engine.kind === "ok" ? "#4ade80" : engine.kind === "loading" ? "#9ca3af" : "#fbbf24";
   const engineTextColor =
     engine.kind === "ok" ? "rgba(74,222,128,0.9)" : engine.kind === "loading" ? "var(--text-dim)" : "rgba(251,191,36,0.9)";
 
+  /* The sheet's backdrop lives in the shared ModalShell (bg-black/60 +
+   * blur), which is too thin to hide the bright orange header avatar
+   * behind it — it showed through as a blurred orange blob at the top
+   * of the sheet. ModalShell is shared, so this panel adds its own
+   * extra dimming layer underneath it (combined ~78% black) instead. */
   return (
+    <>
+      {open && <div className="fixed inset-0 z-[65] bg-black/45" aria-hidden="true" onClick={onClose} />}
     <ModalShell open={open} onClose={onClose} title="Credon" subtitle="One model — real answers, checked against live sources">
       <div className="flex items-center gap-3.5">
         <CredonAvatar size={56} working={working} look={look} />
@@ -162,21 +194,37 @@ export function AvatarPanel({
       <div className="mt-5">
         <SectionLabel>Right now</SectionLabel>
         <div className="space-y-2">
+          {/* Stage row: what Credon is doing right now — nothing else.
+            The engine state lives in its own row below, so the two can
+            never contradict each other (no more "Idle" next to a
+            "Checking engine…" pill). */}
           <div className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
             <span className="text-[13px]" style={{ color: "var(--text)" }}>
               {working && activeStep ? activeStep.label : working ? status : "Idle — ready when you are"}
             </span>
-            <span
-              className="flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-              style={{ background: "var(--surface-2)", color: engineTextColor }}
+          </div>
+
+          {/* Engine row: its own line, exactly one state. Unreachable is
+            a tappable retry — the whole row re-runs the check. */}
+          {engine.kind === "unreachable" ? (
+            <button
+              type="button"
+              onClick={runEngineCheck}
+              className="flex w-full items-center gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-colors hover:bg-white/[0.02]"
+              style={{ borderColor: "var(--border)", color: engineTextColor }}
             >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: engineDot }} />
+              <span className="text-[12.5px] font-medium">{engineLabel}</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 rounded-xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)", color: engineTextColor }}>
               <span
-                className={`h-1.5 w-1.5 rounded-full ${engine.kind === "loading" ? "animate-pulse" : ""}`}
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${engine.kind === "loading" ? "animate-pulse" : ""}`}
                 style={{ background: engineDot }}
               />
-              {engineLabel}
-            </span>
-          </div>
+              <span className="text-[12.5px] font-medium">{engineLabel}</span>
+            </div>
+          )}
 
           {timeline.length > 0 && (
             <ul className="rounded-xl border px-3.5 py-1" style={{ borderColor: "var(--border)" }}>
@@ -211,8 +259,9 @@ export function AvatarPanel({
           )}
           {engine.kind === "unreachable" && (
             <p className="rounded-xl border px-3.5 py-2.5 text-[12.5px] leading-relaxed" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
-              Couldn&rsquo;t reach the Credon backend, so the engine status is unknown right now. Answers may use web search
-              only until it&rsquo;s back.
+              Couldn&rsquo;t reach the Credon backend, so the engine status is unknown right now — it may just be waking up
+              (cold starts take up to a minute). Tap the engine line above to check again. Answers may use web search only
+              until it&rsquo;s back.
             </p>
           )}
         </div>
@@ -294,5 +343,6 @@ export function AvatarPanel({
         <span style={{ color: "var(--text-faint)" }}>→</span>
       </button>
     </ModalShell>
+    </>
   );
 }

@@ -1417,20 +1417,25 @@ export function Workspace() {
         onGoHome={() => router.push("/")}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        {/* top bar — ONE Credon. The avatar sits top-middle (like Muse's),
-          with the live status line under it: it IS the searching /
-          composing / writing state. There is no second avatar in the
-          message flow — the per-message avatar and the typing-indicator
-          avatar were removed. Tap it for the Activity panel. */}
-        <header className="glass sticky top-0 z-30 border-b px-3 py-2" style={{ borderColor: "var(--border)" }}>
+      <main className="relative flex min-w-0 flex-1 flex-col">
+        {/* floating header — NOT a strip: fully transparent sides, no
+          background fill, no bottom border. It floats over the chat
+          (absolute) so the messages show behind/around it; the message
+          list carries top padding so nothing ever hides underneath.
+          pointer-events-none on the bar itself so taps on empty space
+          reach the chat — only the actual controls take taps. The
+          controls are small blurred pills so they stay legible over
+          scrolling messages without becoming a bar again.
+          ONE Credon: avatar top-middle, live status line under it, tap
+          opens Activity. No per-message avatars anywhere. */}
+        <header className="pointer-events-none absolute inset-x-0 top-0 z-30 px-3 py-2">
           <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
-            <div className="flex items-center justify-start pt-2">
+            <div className="pointer-events-auto flex items-center justify-start pt-2">
               <button
                 onClick={() => setMobileOpen(true)}
                 aria-label="Open menu"
-                className="flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.05] lg:hidden"
-                style={{ color: "var(--text-dim)" }}
+                className="flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-white/[0.05] lg:hidden"
+                style={{ color: "var(--text-dim)", background: "color-mix(in srgb, var(--surface) 72%, transparent)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
                   <path d="M4 6h16M4 12h16M4 18h16" />
@@ -1441,7 +1446,8 @@ export function Workspace() {
               onClick={() => setAvatarPanelOpen(true)}
               aria-label="Credon — tap to see activity and change look"
               title="Credon — activity & look"
-              className="flex min-w-0 flex-col items-center gap-0.5 rounded-xl px-3 pb-0.5 pt-1 transition-colors hover:bg-white/[0.05]"
+              className="pointer-events-auto flex min-w-0 flex-col items-center gap-0.5 rounded-2xl px-3 pb-1 pt-1 transition-colors hover:bg-white/[0.05]"
+              style={{ background: "color-mix(in srgb, var(--surface) 72%, transparent)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
             >
               <CredonAvatar size={44} thinking={streaming} look={avatarLook} ackKey={avatarAckKey} />
               <span
@@ -1451,15 +1457,18 @@ export function Workspace() {
                 {credonStatusText(stage, streaming)}
               </span>
             </button>
-            <div className="flex items-center justify-end gap-1.5 pt-2">
+            <div className="pointer-events-auto flex items-center justify-end gap-1.5 pt-2">
               {!backendReachable() && directAvailable() && (
-                <span className="hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "var(--surface-2)", color: "var(--text-faint)" }} title="Credon engine offline — answering via the model network">
+                <span className="hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] sm:flex" style={{ background: "color-mix(in srgb, var(--surface-2) 85%, transparent)", color: "var(--text-faint)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }} title="Credon engine offline — answering via the model network">
                   <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
                   on-device routing
                 </span>
               )}
-              <HeaderBtn label="Knowledge library" onClick={() => setKnowledgeOpen(true)}><IconBookSvg /></HeaderBtn>
-              <HeaderBtn label="Export center" onClick={() => setDownloadsOpen(true)}><IconDownloadSvg /></HeaderBtn>
+              {/* Settings is the only header icon kept: Knowledge and
+                Export already live in the sidebar ("Knowledge & PDFs",
+                "Export center"), so they were duplicates here. Settings
+                has no sidebar entry, so it stays — as one small ghost
+                pill, not a row of icons. */}
               <HeaderBtn label="Settings" onClick={() => setSettingsOpen(true)}><IconGearSvg /></HeaderBtn>
             </div>
           </div>
@@ -1468,7 +1477,7 @@ export function Workspace() {
         {/* messages */}
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
           {messages.length === 0 ? (
-            <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-6">
+            <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-24">
               <EmptyStateHero name={displayName} onPick={(q) => (mode === "agent" ? setQuery(q) : void send(q))} mode={mode} />
               <SkillsPanel
                 onRunSkill={(req) => void handleRunSkill(req)}
@@ -1479,7 +1488,7 @@ export function Workspace() {
               />
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-7 px-4 pb-10 pt-6">
+            <div className="mx-auto max-w-3xl space-y-7 px-4 pb-10 pt-24">
               {messages.map((message, index) => (
                 <div key={`${message.timestamp}-${index}`}>
                   <ChatMessage
@@ -1640,26 +1649,11 @@ function HeaderBtn({ children, label, onClick }: { children: React.ReactNode; la
       onClick={onClick}
       title={label}
       aria-label={label}
-      className="flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.05]"
-      style={{ color: "var(--text-dim)" }}
+      className="flex h-9 w-9 items-center justify-center rounded-full transition-colors hover:bg-white/[0.05]"
+      style={{ color: "var(--text-dim)", background: "color-mix(in srgb, var(--surface) 72%, transparent)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
     >
       {children}
     </button>
-  );
-}
-
-function IconBookSvg() {
-  return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V2.5H6.5A2.5 2.5 0 0 0 4 5v14.5zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5" />
-    </svg>
-  );
-}
-function IconDownloadSvg() {
-  return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
-    </svg>
   );
 }
 function IconGearSvg() {
