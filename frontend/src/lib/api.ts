@@ -67,6 +67,9 @@ export type Message = {
   agent?: AgentState;
   metadata?: Record<string, unknown>;
   error?: boolean;
+  // Files the backend attached to this answer (agent PDFs, "make a
+  // PDF" output): rendered as download chips under the answer.
+  files?: WorkspaceFile[];
 };
 
 export type SessionSummary = {
@@ -86,7 +89,7 @@ export type ScheduledJob = {
   last_run?: string;
   result_preview?: string;
 };
-export type WorkspaceFile = { path: string; size: number; preview: string; modified?: string };
+export type WorkspaceFile = { path: string; size: number; preview: string; modified?: string; download_url?: string };
 
 export function resolveApiBase(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE?.trim();

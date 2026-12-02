@@ -42,7 +42,7 @@ from app.services.credon_brain import (
     _answer_from_sources_improved,
     _source_display_title,
 )
-from app.services.generation_v2 import _fallback_answer
+from app.services.generation_v2 import _build_messages, _fallback_answer
 from app.services.models import _fallback_builtin_answer
 
 SONG_SOURCES = [
@@ -226,6 +226,26 @@ class TestSourceTitles(unittest.TestCase):
         self.assertIn("[en.wikipedia.org](https://en.wikipedia.org/wiki/Paris)", answer)
         self.assertNotIn("[Source](", answer)
         self.assertNotIn("URL:", answer)
+
+
+class TestDocumentSourceWindow(unittest.TestCase):
+    def test_knowledge_source_keeps_6000_chars_web_keeps_600(self):
+        # Regression: the old 600-char cap meant a model-based answer
+        # about an attached file saw only its first 600 chars while web
+        # snippets supplied 5x more text (2 Dec 2026 summary bug).
+        long_doc = "D" * 5000
+        long_web = "W" * 5000
+        messages = _build_messages(
+            "What is in the attached document?",
+            [
+                {"title": "Attached document", "url": "", "snippet": long_doc, "source_type": "knowledge"},
+                {"title": "Web page", "url": "https://example.org", "snippet": long_web, "source_type": "web"},
+            ],
+            "en",
+        )
+        user_msg = messages[1]["content"]
+        self.assertIn("D" * 1000, user_msg)
+        self.assertNotIn("W" * 1000, user_msg)
 
 
 if __name__ == "__main__":

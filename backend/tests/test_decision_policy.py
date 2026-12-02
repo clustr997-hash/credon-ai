@@ -283,6 +283,66 @@ class ApprovalGuardTests(unittest.TestCase):
         self.assertIsNone(store.consume("send", {"recipient": "Priya", "text": "hi"}))
         self.assertEqual(store.get(ap.id).status, "expired")
 
+    def test_find_approved_returns_exact_code_without_consuming(self):
+        # Live bug (2 Dec 2026): the agent regenerates its plan on every
+        # re-run, so a run_code approval bound to the exact code text
+        # never matched the re-run's freshly sampled code — approve →
+        # re-send → brand-new approval card, forever, and the code never
+        # ran. find_approved lets the executor run the APPROVED code
+        # instead of the regenerated text, then consume it exactly.
+        store = ApprovalStore()
+        payload = {"code": "print(1+1)", "step": 1, "goal": "Build a calculator",
+                   "user_id": "u1", "session_id": "s1"}
+        ap = store.create("run_code", payload)
+        store.decide(ap.id, "approved")
+        found = store.find_approved("run_code", step=1, goal="Build a calculator",
+                                    user_id="u1", session_id="s1")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, ap.id)
+        self.assertEqual(found.payload["code"], "print(1+1)")
+        # Lookup does NOT consume: the exact payload still consumes once.
+        self.assertIsNotNone(store.consume("run_code", payload))
+        self.assertIsNone(store.consume("run_code", payload))
+
+    def test_find_approved_needs_same_step_goal_and_session(self):
+        store = ApprovalStore()
+        ap = store.create("run_code", {"code": "print(1)", "step": 1,
+                                       "goal": "Build a calculator",
+                                       "user_id": "u1", "session_id": "s1"})
+        store.decide(ap.id, "approved")
+        base = dict(step=1, goal="Build a calculator", user_id="u1", session_id="s1")
+        for field, wrong in (("step", 2), ("goal", "Build a timer"),
+                             ("user_id", "u2"), ("session_id", "s2")):
+            probe = dict(base)
+            probe[field] = wrong
+            self.assertIsNone(store.find_approved("run_code", **probe),
+                              f"matched despite different {field}")
+        self.assertIsNotNone(store.find_approved("run_code", **base))
+
+    def test_find_approved_ignores_pending_rejected_expired_consumed(self):
+        store = ApprovalStore()
+        pending = store.create("run_code", {"code": "print(1)", "step": 1,
+                                            "goal": "g", "user_id": "u", "session_id": "s"})
+        self.assertIsNone(store.find_approved("run_code", step=1, goal="g",
+                                              user_id="u", session_id="s"))
+        rejected = store.create("run_code", {"code": "print(2)", "step": 2,
+                                             "goal": "g", "user_id": "u", "session_id": "s"})
+        store.decide(rejected.id, "rejected")
+        self.assertIsNone(store.find_approved("run_code", step=2, goal="g",
+                                              user_id="u", session_id="s"))
+        expired = store.create("run_code", {"code": "print(3)", "step": 3,
+                                            "goal": "g", "user_id": "u", "session_id": "s"})
+        store.decide(expired.id, "approved")
+        expired.expires_at = "2000-01-01T00:00:00+00:00"
+        self.assertIsNone(store.find_approved("run_code", step=3, goal="g",
+                                              user_id="u", session_id="s"))
+        consumed = store.create("run_code", {"code": "print(4)", "step": 4,
+                                             "goal": "g", "user_id": "u", "session_id": "s"})
+        store.decide(consumed.id, "approved")
+        store.consume("run_code", consumed.payload)
+        self.assertIsNone(store.find_approved("run_code", step=4, goal="g",
+                                              user_id="u", session_id="s"))
+
 
 class LedgerAndLogTests(unittest.TestCase):
     def test_assumption_ledger_correction_updates_preference(self):
@@ -443,7 +503,12 @@ class AgentWireInTests(unittest.TestCase):
         self.assertEqual(len(step_done), 1)
         self.assertFalse(step_done[0]["ok"])
         self.assertIn("approval", step_done[0]["missing"].lower())
-        # Approve, then re-run the identical plan: now it runs.
+        # Approve, then re-run the identical plan in the SAME session
+        # (the real flow: approve the card, re-send the goal in the
+        # same chat): now it runs. The approval is scoped to
+        # (step, goal, user, session) by design — a re-send from a
+        # different session must ask again, so it cannot reuse another
+        # chat's approved code.
         approval_id = payload["approval_id"]
         dec = CLIENT.post(f"/api/v1/agent/approvals/{approval_id}/decision",
                           json={"decision": "approved"})
@@ -451,9 +516,9 @@ class AgentWireInTests(unittest.TestCase):
         with patch.object(agent_routes, "_build_plan", return_value=plan), \
              patch.object(agent_routes, "generate_agent_sync",
                           return_value="Calculator built."):
-            events2 = _run("Build a small tool: Calculator", self._uid, "s-code2")
+            events2 = _run("Build a small tool: Calculator", self._uid, "s-code")
         self.assertEqual(_tool_events(events2, "approval_required"), [])
-        ws2 = agent_routes._WORKSPACES / self._uid / "s-code2"
+        ws2 = agent_routes._WORKSPACES / self._uid / "s-code"
         self.assertTrue((ws2 / "output-1.txt").exists())
         self.assertEqual((ws2 / "output-1.txt").read_text().strip(), "2")
 

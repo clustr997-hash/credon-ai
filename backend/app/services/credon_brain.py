@@ -1013,6 +1013,20 @@ _SEARCH_DROP_WORDS = _GENERIC_QUERY_WORDS | {
     "who", "which", "with", "by", "do", "does", "did", "i", "you", "it",
     "this", "that", "from", "at", "as", "be", "been", "am", "my", "about",
     "short", "long",
+    # Instruction / skill words that latch retrieval onto the wrong
+    # thing: "prep" in "Exam prep" matched HIV PrEP pages, and
+    # "Research report … Write sourced report" searched for
+    # "research" itself. These are wrappers around the topic, never
+    # the topic. "deep" is dropped as the "deep research" intensifier,
+    # but "deep learning" is a subject term — subject_search_query
+    # protects that bigram (see below).
+    "prep", "research", "report", "sourced", "write", "cheat-sheet",
+    "cheatsheet", "quiz", "revise", "revision", "deep", "build", "tool", "review",
+    "below", "bugs", "security", "issues", "code", "files", "workspace",
+    "run", "calculator", "splits", "bill", "friends", "sources",
+    "independent", "compare", "agree", "disagree", "cite", "claim",
+    "verified", "answers", "weak", "topics", "plus", "key", "points",
+    "across", "several",
 }
 
 
@@ -1023,9 +1037,18 @@ def subject_search_query(query: str) -> str:
     in order. Retrieval passes the raw question to the engines
     otherwise, and latches onto the wrong word ('explain' -> thesaurus
     pages for 'explain', nothing about ID3)."""
-    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-']*", query or "")
+    # "deep" is a drop word (the "deep research" intensifier), but
+    # "deep learning" is a subject term: dropping "deep" there would
+    # shape the query to bare "learning", and retrieval's raw-query
+    # retry only fires when the shaped query returns <2 results — a
+    # generic "learning" search returns plenty. Protect the bigram
+    # with a placeholder while dropping, then restore it.
+    q = query or ""
+    q = re.sub(r"deep learning", "deeplearning", q, flags=re.I)
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-']*", q)
     kept = [w for w in words if w.lower() not in _SEARCH_DROP_WORDS]
     shaped = " ".join(kept).strip()
+    shaped = re.sub(r"deeplearning", "deep learning", shaped, flags=re.I)
     if not shaped:
         return (query or "").strip()
     # When the query's own words rank one meaning of an ambiguous term

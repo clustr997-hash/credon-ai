@@ -10,12 +10,16 @@ Engines
 ``app.services.ocr_ingest`` helpers. Needs the ``tesseract`` binary, which
 does NOT exist on the Render native Python image; it does exist in
 ``backend/Dockerfile``. This engine is free, private, quota-free, and the
-recommended permanent fix (see /tmp/ocr-evaluation.md). No key needed.
+option for large multi-page scanned PDFs (see /tmp/ocr-evaluation.md).
+No key needed. For single images, Groq vision
+(``app.services.image_vision``) now handles reading directly, so this
+engine is only the fallback for bulk PDF text extraction.
 
 ``ocr_space`` — OCR.space free-tier cloud API
 (``POST https://api.ocr.space/parse/image``). Needs only env vars, no
-deploy change, so it works tonight as a stopgap. Free limits (verified
-from https://ocr.space/ocrapi, 1 Dec 2026): 25,000 req/month, 500/day
+deploy change, so it works on the Render free tier as the flag-gated
+OCR path for scanned PDFs. Free limits (verified from
+https://ocr.space/ocrapi, 2 Dec 2026): 25,000 req/month, 500/day
 per IP, 1 MB file, 3 PDF pages, no SLA. Files leave the server. The
 500/day limit is per *IP* and Render's outbound IPs are shared, so the
 effective quota is unpredictable. When the quota is exhausted the API

@@ -35,6 +35,25 @@ checks characters against the embedded font's cmap. Emoji (no glyph
 in Inter) are removed, Devanagari runs become ``[Hindi text]``
 (Inter has no Devanagari glyphs), and anything else the font cannot
 render is dropped — never replaced with "?" or a tofu box.
+
+Content sanity: model-generated points / quiz items pass through
+``app.services.content_sanity`` before rendering. That module fixes
+only slips verifiable from general knowledge (e.g. "Rankine" claimed
+as a refrigeration cycle, the nonsense rating "SEER-EIR"); anything
+dubious but unverifiable is left untouched.
+
+Layout guarantees (added after a shipped cheat-sheet + quiz PDF put
+the "Quiz" heading on the same line as the last bullet and split a
+question from its answer across a page break):
+  * a "Quiz" section heading always starts a fresh page in rendered
+    notes content (a real section break, never glued to the last
+    bullet), and no section heading is ever the last line of a page
+  * a quiz question is never separated from its answer: the whole
+    Q&A block is measured first and moved to the next page when it
+    does not fit in the remaining space
+  * the cheat sheet gets a "Key terms at a glance" summary table
+    built only from points already shaped "Term: definition" — no
+    facts are invented for the table
 """
 
 from __future__ import annotations
@@ -45,6 +64,15 @@ import re
 import tempfile
 from pathlib import Path
 from typing import Any
+
+try:  # sanity pass over model-generated points / quiz items
+    from .content_sanity import sanitize_points, sanitize_quiz
+except ImportError:  # pragma: no cover - direct module import
+    def sanitize_points(points):  # type: ignore[no-redef]
+        return list(points), []
+
+    def sanitize_quiz(questions):  # type: ignore[no-redef]
+        return [dict(q) for q in questions], []
 
 # ---------------------------------------------------------------------------
 # Fonts
@@ -321,6 +349,60 @@ def _rule(pdf: Any, color: tuple[int, int, int] = (200, 200, 200)) -> None:
     pdf.ln(4)
 
 
+# ---------------------------------------------------------------------------
+# Layout guards — keep headings with their content, keep Q&A pairs whole.
+# ---------------------------------------------------------------------------
+
+
+def _remaining_height(pdf: Any) -> float:
+    """Millimetres left before fpdf2's automatic page break fires."""
+    return pdf.page_break_trigger - pdf.get_y()
+
+
+def _at_page_top(pdf: Any) -> bool:
+    """True when nothing has been written on the current page yet."""
+    return pdf.get_y() <= pdf.t_margin + 5
+
+
+def _ensure_space(pdf: Any, needed: float) -> None:
+    """Start a new page unless ``needed`` mm fit in the space left.
+
+    Used before headings and labels so a heading is never the last
+    line of a page, and before a block so it does not start with a
+    single orphan line at the bottom.
+    """
+    if _remaining_height(pdf) < needed:
+        pdf.add_page()
+
+
+def _measure_lines(pdf: Any, text: str, w: float, h: float, markdown: bool = False) -> int:
+    """How many lines a full-width multi_cell of ``text`` would take.
+
+    A dry run: nothing is printed and the cursor does not move. The
+    caller must have set the font that will be used to render.
+    """
+    lines = pdf.multi_cell(w=w, h=h, text=text, dry_run=True, output="LINES", markdown=markdown)
+    return max(1, len(lines))
+
+
+def _full_width(pdf: Any) -> float:
+    return pdf.w - pdf.l_margin - pdf.r_margin
+
+
+def _section_heading(pdf: Any, text: str, size: float = 13.5) -> None:
+    """A ``##``-style subheading with orphan control: the heading plus
+    at least two lines of following content must fit, or the heading
+    moves to the next page."""
+    _ensure_space(pdf, 7.5 + 2 * 6 + 4)
+    pdf.ln(4)
+    pdf.set_font(FONT_FAMILY, "B", size)
+    pdf.set_text_color(*ACCENT)
+    _multi_cell_full(pdf, 7.5, _safe_text(text))
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(1)
+    _rule(pdf, color=(224, 129, 88))
+
+
 def _brand_header(pdf: Any) -> None:
     """Dark brand bar at the top of the first page."""
     pdf.set_fill_color(7, 20, 30)
@@ -331,6 +413,10 @@ def _brand_header(pdf: Any) -> None:
     except TypeError:
         pdf.cell(0, 9, "CREDON AI", border=0, new_x="LMARGIN", new_y="NEXT", align="C", fill=True)
     pdf.set_text_color(0, 0, 0)
+    # Reset the fill colour: fpdf2 tables capture the *current* fill
+    # colour into every cell's style, so leaving the dark brand-bar
+    # fill active would paint every table row dark.
+    pdf.set_fill_color(255, 255, 255)
     pdf.ln(3)
 
 
@@ -357,6 +443,56 @@ def _title_block(pdf: Any, title: str, meta: str = "") -> None:
 _SOURCE_LINE_RE = re.compile(r"^-\s+(.*?):\s+(https?://\S+)\s*$")
 _BULLET_RE = re.compile(r"^[-*\u2022]\s+(.*)$")
 _NUMBERED_RE = re.compile(r"^(\d+)[.)]\s+(.*)$")
+_TABLE_SEP_RE = re.compile(r"^\|[\s:|-]+\|$")
+
+
+def _split_table_row(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _parse_markdown_table(block: list[str]) -> tuple[list[str], list[list[str]]] | None:
+    """Parse a run of ``|...|`` lines as a Markdown table, or None.
+
+    Requires >= 2 lines, the 2nd a separator row (``|---|---|``), and
+    >= 2 columns with at least one data row. A lone ``|`` line (a typo,
+    or a code-ish line) is not a table.
+    """
+    if len(block) < 2:
+        return None
+    if not _TABLE_SEP_RE.match(block[1].strip()):
+        return None
+    header = _split_table_row(block[0])
+    if len(header) < 2:
+        return None
+    rows = [_split_table_row(line) for line in block[2:]]
+    rows = [r for r in rows if any(c for c in r)]
+    if not rows:
+        return None
+    return header, rows
+
+
+def _render_table(pdf: Any, header: list[str], rows: list[list[str]]) -> None:
+    """Render a parsed Markdown table with fpdf2: accent header row,
+    grid lines, wrapped cell text."""
+    from fpdf.fonts import FontFace  # type: ignore[import-untyped]
+
+    ncols = len(header)
+    _ensure_space(pdf, 20)
+    pdf.set_font(FONT_FAMILY, "", 10)
+    with pdf.table(
+        col_widths=tuple(100 / ncols for _ in range(ncols)),
+        text_align="LEFT",
+        v_align="TOP",
+        line_height=5.5,
+        headings_style=FontFace(emphasis="B", color=ACCENT, fill_color=(255, 243, 235)),
+    ) as table:
+        header_row = table.row()
+        for cell in header:
+            header_row.cell(_safe_text(_strip_markdown(cell)))
+        for row in rows:
+            table_row = table.row()
+            for cell in (row + [""] * ncols)[:ncols]:
+                table_row.cell(_safe_text(_strip_markdown(cell)))
 
 
 def _render_content(pdf: Any, content: str) -> None:
@@ -375,8 +511,28 @@ def _render_content(pdf: Any, content: str) -> None:
     pending_bold = False  # first paragraph after a "Question" label
     qa_seen = False  # a Q&A pair has started — the next Question gets extra air
 
-    for raw_line in lines:
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
         raw_stripped = raw_line.strip()
+
+        # Markdown table — a run of lines starting with "|". Rendered as
+        # a real table (header fill + grid) instead of literal pipes,
+        # which is what the shipped notes PDFs showed. A lone "|" line
+        # is not a table and falls through to normal rendering.
+        if raw_stripped.startswith("|") and not in_code:
+            run: list[str] = []
+            j = i
+            while j < len(lines) and lines[j].strip().startswith("|"):
+                run.append(lines[j])
+                j += 1
+            parsed = _parse_markdown_table(run)
+            if parsed is not None:
+                in_sources = False
+                _render_table(pdf, parsed[0], parsed[1])
+                i = j
+                continue
+        i += 1
 
         # Fenced code block — detected on the raw line, before any
         # markdown stripping (which would mangle the backticks).
@@ -399,9 +555,21 @@ def _render_content(pdf: Any, content: str) -> None:
             in_sources = False
             level = len(m_head.group(1))
             size = {1: 16, 2: 13.5, 3: 12}[level]
+            heading_text = _strip_markdown(m_head.group(2)).strip()
+            if heading_text.lower() == "quiz" and not _at_page_top(pdf):
+                # A real section break before the Quiz: the shipped
+                # bug was "Quiz" glued onto the last cheat-sheet
+                # bullet's line. A quiz section always starts on a
+                # fresh page, never mid-page after the last bullet.
+                pdf.add_page()
+            else:
+                # Orphan control: a heading must never be the last
+                # line of a page — the heading plus at least two
+                # lines of body must fit, or it moves to next page.
+                _ensure_space(pdf, 30 if level == 1 else 24)
             pdf.ln(4 if level > 1 else 5)
             pdf.set_font(FONT_FAMILY, "B", size)
-            _multi_cell_full(pdf, 7.5, _safe_text(_strip_markdown(m_head.group(2))))
+            _multi_cell_full(pdf, 7.5, _safe_text(heading_text))
             if level == 1:
                 pdf.ln(1)
                 _rule(pdf, color=(224, 129, 88))
@@ -429,6 +597,10 @@ def _render_content(pdf: Any, content: str) -> None:
         # Chat-transcript labels.
         if stripped in {"Question", "Answer"}:
             in_sources = False
+            # Keep the label with the text that follows it: the label
+            # plus at least the first line of the question/answer must
+            # fit, or the whole pair starts on the next page.
+            _ensure_space(pdf, 16 if stripped == "Question" else 13)
             if stripped == "Question" and qa_seen:
                 # A clear visual gap between one Q&A pair and the next,
                 # even when the export joins blocks without a "---" rule
@@ -450,6 +622,7 @@ def _render_content(pdf: Any, content: str) -> None:
         if stripped == "Sources:":
             in_sources = True
             source_no = 0
+            _ensure_space(pdf, 16)
             pdf.ln(5)
             pdf.set_font(FONT_FAMILY, "B", 10.5)
             _multi_cell_full(pdf, 6, "Sources")
@@ -558,22 +731,60 @@ def generate_notes_pdf(
     return _pdf_bytes(pdf)
 
 
+_TERM_POINT_RE = re.compile(r"^(?P<term>[^:–—]{2,45}?)\s*[:–—]\s*(?P<def>.+)$")
+_MAX_TABLE_ROWS = 8
+_MAX_TABLE_DEF_CHARS = 180
+
+
+def _split_term_point(point: str) -> tuple[str, str] | None:
+    """Split a "Term: definition" point for the key-terms table.
+
+    Only points already shaped that way qualify — the table never
+    invents a term or a definition. Returns None for plain sentences
+    ("HVAC stands for ...") and for terms that are really a list or a
+    sentence fragment.
+    """
+    m = _TERM_POINT_RE.match(point)
+    if not m:
+        return None
+    term, definition = m.group("term").strip(), m.group("def").strip()
+    if term.endswith((".", "?", "!")) or "," in term:
+        return None
+    if len(definition) < 10:
+        return None
+    return term, definition
+
+
 def generate_cheat_sheet_pdf(
     title: str,
     points: list[str],
     subject: str = "",
 ) -> bytes:
-    """Generate a compact cheat sheet PDF with key points."""
+    """Generate a compact cheat sheet PDF with key points.
+
+    Points pass through the content sanity pass first (see
+    ``content_sanity``). The sheet has a "Key points" numbered list
+    and, when at least two points are shaped "Term: definition", a
+    "Key terms at a glance" summary table built from those points —
+    the table recaps what the list already says, it adds no facts.
+    """
+    points, _corrections = sanitize_points(points)
     pdf = _new_pdf()
     _brand_header(pdf)
     _title_block(pdf, f"Cheat Sheet: {title}", f"Subject: {subject.title()}" if subject else "")
 
+    _section_heading(pdf, "Key points")
+    num_w = 12
     for i, point in enumerate(points, 1):
         clean_point = _strip_markdown(point).strip()
         if not clean_point:
             continue
+        # Don't start a point with a single orphan line at the bottom
+        # of a page — move it whole to the next page instead.
+        pdf.set_font(FONT_FAMILY, "", 10.5)
+        if _remaining_height(pdf) < 12:
+            pdf.add_page()
         pdf.set_font(FONT_FAMILY, "B", 10.5)
-        num_w = 12
         pdf.set_x(pdf.l_margin)
         pdf.cell(num_w, 5.5, f"{i}.")
         pdf.set_font(FONT_FAMILY, "", 10.5)
@@ -584,6 +795,38 @@ def generate_cheat_sheet_pdf(
             markdown=True,
         )
         pdf.ln(2)
+
+    term_rows = [
+        row
+        for row in (_split_term_point(_strip_markdown(p).strip()) for p in points)
+        if row is not None
+    ][:_MAX_TABLE_ROWS]
+    if len(term_rows) >= 2:
+        _section_heading(pdf, "Key terms at a glance")
+        # Heading plus the table's header row and first data row must
+        # fit, or the whole table starts on the next page.
+        _ensure_space(pdf, 20)
+        from fpdf.fonts import FontFace  # type: ignore[import-untyped]
+
+        pdf.set_font(FONT_FAMILY, "", 10)
+        with pdf.table(
+            col_widths=(28, 72),
+            text_align="LEFT",
+            v_align="TOP",
+            line_height=5.5,
+            headings_style=FontFace(
+                emphasis="B", color=ACCENT, fill_color=(255, 243, 235)
+            ),
+        ) as table:
+            header = table.row()
+            header.cell("Term")
+            header.cell("What it means")
+            for term, definition in term_rows:
+                if len(definition) > _MAX_TABLE_DEF_CHARS:
+                    definition = definition[: _MAX_TABLE_DEF_CHARS - 1].rstrip() + "…"
+                row = table.row()
+                row.cell(_safe_text(term))
+                row.cell(_safe_text(definition))
 
     return _pdf_bytes(pdf)
 
@@ -597,7 +840,15 @@ def generate_pyq_pdf(
     """Generate a previous year questions compilation PDF.
 
     Each question dict: {"question": str, "marks": int|str, "year": str, "answer": str (optional)}
+
+    Questions and answers pass through the content sanity pass first
+    (see ``content_sanity``). Each question is kept together with its
+    answer: the block's height is measured before writing, and the
+    whole pair moves to the next page when it does not fit in the
+    remaining space — a question is never the last line of a page
+    with its answer on the next.
     """
+    questions, _corrections = sanitize_quiz(questions)
     pdf = _new_pdf()
     _brand_header(pdf)
     meta: list[str] = []
@@ -616,11 +867,28 @@ def generate_pyq_pdf(
         if not question_text:
             continue
 
-        pdf.set_font(FONT_FAMILY, "B", 11)
         marks_str = f" [{marks} marks]" if marks else ""
         year_str = f" ({q_year})" if q_year else ""
+        q_render = _safe_text(f"Q{i}.{marks_str}{year_str} {_strip_markdown(question_text)}")
+        a_render = _safe_text(f"Ans: {_strip_markdown(answer)}") if answer else ""
+
+        # Keep-together: measure the whole Q&A block first. If it
+        # does not fit in the space left on this page, start the pair
+        # on the next page instead of splitting question and answer.
+        pdf.set_font(FONT_FAMILY, "B", 11)
+        q_lines = _measure_lines(pdf, q_render, _full_width(pdf), 6.2, markdown=True)
+        needed = q_lines * 6.2
+        if a_render:
+            pdf.set_font(FONT_FAMILY, "", 10)
+            a_lines = _measure_lines(pdf, a_render, _full_width(pdf), 5.5, markdown=True)
+            needed += 1 + a_lines * 5.5
+        needed += 6  # gap after the pair
+        if pdf.get_y() + needed > pdf.page_break_trigger:
+            pdf.add_page()
+
+        pdf.set_font(FONT_FAMILY, "B", 11)
         _multi_cell_full(
-            pdf, 6.2, _safe_text(f"Q{i}.{marks_str}{year_str} {_strip_markdown(question_text)}"),
+            pdf, 6.2, q_render,
             markdown=True,
         )
 
@@ -628,7 +896,7 @@ def generate_pyq_pdf(
             pdf.ln(1)
             pdf.set_font(FONT_FAMILY, "", 10)
             pdf.set_text_color(*DIM)
-            _multi_cell_full(pdf, 5.5, _safe_text(f"Ans: {_strip_markdown(answer)}"), markdown=True)
+            _multi_cell_full(pdf, 5.5, a_render, markdown=True)
             pdf.set_text_color(0, 0, 0)
 
         # A clear gap between one question and the next, so a long

@@ -28,6 +28,12 @@ import { getLiveApiBase } from "@/lib/api";
  *    and renders the stats inline. It works without a model (pure
  *    stdlib stats) and says so. Its answers land in a per-user
  *    "csv-skill" chat session, not the current one.
+ *  - The Documents card also runs inside this panel: reading a
+ *    .docx/.pptx/.xlsx uploads it to POST /api/v1/documents/read and
+ *    shows the extracted text; generating one POSTs structured content
+ *    to POST /api/v1/documents/{docx,xlsx,pptx} and downloads the file.
+ *    The chat composer only accepts PDF/images, so this card is the
+ *    entry point for Word/Excel/Slides until the composer accepts them.
  *
  * In/Out contracts: every card's In:/Out: lines are copied from the same
  * skill's SKILL.md frontmatter (backend/app/skills/<name>/SKILL.md) —
@@ -47,7 +53,8 @@ export type SkillId =
   | "code-review"
   | "test-writer"
   | "security-audit"
-  | "csv-summarizer";
+  | "csv-summarizer"
+  | "documents";
 
 export type SkillRunRequest = {
   skill: SkillId;
@@ -166,6 +173,13 @@ const SKILLS: {
     input: "An attached CSV file (its text)",
     output: "Row/column counts + per-column stats + a short summary",
   },
+  {
+    id: "documents",
+    title: "Documents (Word / Excel / Slides)",
+    glyph: "▤",
+    input: "A .docx / .pptx / .xlsx to read, or text to turn into one",
+    output: "The document text itself, or a downloaded file",
+  },
 ];
 
 function scoreColor(score: number): string {
@@ -196,6 +210,17 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
   const [csvError, setCsvError] = useState<string | null>(null);
   const [csvResult, setCsvResult] = useState<string | null>(null);
 
+  /* documents inputs + inline results (runs in-panel, not via agent) */
+  const [docFile, setDocFile] = useState<File | null>(null);
+  const [docReadRunning, setDocReadRunning] = useState(false);
+  const [docReadError, setDocReadError] = useState<string | null>(null);
+  const [docReadResult, setDocReadResult] = useState<string | null>(null);
+  const [docGenFormat, setDocGenFormat] = useState<"docx" | "xlsx" | "pptx">("docx");
+  const [docGenTitle, setDocGenTitle] = useState("");
+  const [docGenContent, setDocGenContent] = useState("");
+  const [docGenRunning, setDocGenRunning] = useState(false);
+  const [docGenError, setDocGenError] = useState<string | null>(null);
+
   /* refinery inputs */
   const [question, setQuestion] = useState("");
   const [intent, setIntent] = useState("");
@@ -208,7 +233,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
   const [refResult, setRefResult] = useState<RefineryResponse | null>(null);
   const [copied, setCopied] = useState(false);
 
-  function runAgentSkill(skill: Exclude<SkillId, "refinery" | "csv-summarizer">) {
+  function runAgentSkill(skill: Exclude<SkillId, "refinery" | "csv-summarizer" | "documents">) {
     if (disabled) return;
     if (skill === "exam-prep") {
       if (!topic.trim()) return;
@@ -311,6 +336,91 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
       );
     } finally {
       setCsvRunning(false);
+    }
+  }
+
+  async function runDocRead() {
+    // Real call, no model: the file goes to POST /api/v1/documents/read
+    // and the extracted text comes back. The chat composer only accepts
+    // PDF/images, so this card is the only way to read a Word/Excel/
+    // Slides file — until the composer accepts them too.
+    if (!docFile || docReadRunning) return;
+    setDocReadRunning(true);
+    setDocReadError(null);
+    setDocReadResult(null);
+    try {
+      const base = await getLiveApiBase();
+      const form = new FormData();
+      form.append("file", docFile);
+      const res = await fetch(`${base}/api/v1/documents/read`, { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(String(data.detail || `Couldn't read that file (${res.status})`));
+      const text = String(data.text || "");
+      if (!text.trim()) throw new Error("No readable text in that file — it may be empty or image-only.");
+      const detail =
+        data.format === "xlsx"
+          ? `${(data.sheets || []).length} sheet(s)`
+          : data.format === "pptx"
+            ? `${(data.slides || []).length} slide(s)`
+            : `${(data.paragraphs || []).length} paragraph(s)`;
+      setDocReadResult(
+        `${String(data.format || "").toUpperCase()} · ${data.filename || docFile.name} · ${data.char_count ?? text.length} characters · ${detail}\n\n${text.slice(0, 4000)}${text.length > 4000 ? "\n\n… (first 4,000 characters shown)" : ""}`
+      );
+    } catch (err) {
+      setDocReadError(
+        err instanceof Error ? err.message : "The Credon engine couldn't be reached. Try again in a moment."
+      );
+    } finally {
+      setDocReadRunning(false);
+    }
+  }
+
+  async function runDocGenerate() {
+    // Real call, no model: structured content goes to the matching
+    // generate endpoint and the file downloads straight from the
+    // response. Content is NOT written by a model here — what you type
+    // is what the file holds.
+    if (!docGenContent.trim() || docGenRunning) return;
+    setDocGenRunning(true);
+    setDocGenError(null);
+    try {
+      const base = await getLiveApiBase();
+      const title = docGenTitle.trim() || "Document";
+      let body: Record<string, unknown>;
+      if (docGenFormat === "docx") {
+        body = { title, content: docGenContent };
+      } else if (docGenFormat === "xlsx") {
+        const lines = docGenContent.split("\n").map((l) => l.trim()).filter(Boolean);
+        const rows = lines.map((l) => l.split(",").map((c) => c.trim()));
+        body = { title, headers: rows[0] ?? [], rows: rows.slice(1) };
+      } else {
+        body = { title, slides: docGenContent };
+      }
+      const res = await fetch(`${base}/api/v1/documents/${docGenFormat}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(String(data.detail || `Couldn't make that file (${res.status})`));
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const fromHeader = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "")?.[1];
+      a.download = fromHeader || `${title}.${docGenFormat}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) {
+      setDocGenError(
+        err instanceof Error ? err.message : "The Credon engine couldn't be reached. Try again in a moment."
+      );
+    } finally {
+      setDocGenRunning(false);
     }
   }
 
@@ -594,8 +704,8 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       </button>
                       <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
                         Paste at least 2 answers (20+ characters each). Credon critiques each one against your intent and
-                        builds one best answer. No model is live right now, so it judges by clear rules and says so — a
-                        working model would judge the meaning more deeply.
+                        builds one best answer. When a model is live it judges the meaning; otherwise it judges by clear
+                        rules — either way the result says which one judged it.
                       </p>
 
                       {refError && (
@@ -823,7 +933,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       </button>
                       <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
                         No model needed — Credon reads the file and computes real stats (rows, columns, ranges,
-                        averages, most common values). Nothing is invented; a file that isn't a table gets an honest
+                        averages, most common values). Nothing is invented; a file that is not a table gets an honest
                         error instead of fake numbers.
                       </p>
                       {csvError && (
@@ -839,6 +949,116 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                           {csvResult}
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {skill.id === "documents" && (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-col gap-2">
+                        <p className="text-[12.5px] font-semibold" style={{ color: "var(--text)" }}>
+                          Read a document
+                        </p>
+                        <label
+                          className="cursor-pointer rounded-lg border px-3 py-2 text-center text-[13px] font-medium"
+                          style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                        >
+                          {docFile ? `📄 ${docFile.name}` : "Choose a .docx / .pptx / .xlsx file…"}
+                          <input
+                            type="file"
+                            accept=".docx,.pptx,.xlsx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              setDocFile(file);
+                              setDocReadError(null);
+                              setDocReadResult(null);
+                            }}
+                          />
+                        </label>
+                        <button
+                          onClick={() => void runDocRead()}
+                          disabled={disabled || docReadRunning || !docFile}
+                          className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                          style={{ background: "var(--accent)", color: "#fff" }}
+                        >
+                          {docReadRunning ? "Reading…" : "Read the document"}
+                        </button>
+                        {docReadError && (
+                          <div className="rounded-lg px-3 py-2 text-[12.5px]" style={{ background: "var(--surface-2)", color: "#dc2626" }}>
+                            {docReadError}
+                          </div>
+                        )}
+                        {docReadResult && (
+                          <div
+                            className="whitespace-pre-wrap rounded-xl border p-3 text-[12.5px] leading-relaxed"
+                            style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                          >
+                            {docReadResult}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col gap-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+                        <p className="text-[12.5px] font-semibold" style={{ color: "var(--text)" }}>
+                          Make a document
+                        </p>
+                        <div className="flex gap-2">
+                          {(["docx", "xlsx", "pptx"] as const).map((fmt) => (
+                            <button
+                              key={fmt}
+                              onClick={() => setDocGenFormat(fmt)}
+                              className="rounded-lg border px-3 py-1.5 text-[12.5px] font-medium"
+                              style={{
+                                borderColor: docGenFormat === fmt ? "var(--accent)" : "var(--border)",
+                                background: docGenFormat === fmt ? "var(--accent-soft)" : "var(--surface-2)",
+                                color: "var(--text)",
+                              }}
+                            >
+                              {fmt === "docx" ? "Word" : fmt === "xlsx" ? "Excel" : "Slides"}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          value={docGenTitle}
+                          onChange={(e) => setDocGenTitle(e.target.value)}
+                          placeholder="Title — e.g. DBMS Cheat Sheet"
+                          className="rounded-lg border px-3 py-2 text-[13px] outline-none"
+                          style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                        />
+                        <textarea
+                          value={docGenContent}
+                          onChange={(e) => setDocGenContent(e.target.value)}
+                          placeholder={
+                            docGenFormat === "docx"
+                              ? "Content — '# ' headings, '- ' bullets, '**bold**'. What you type is what the file holds."
+                              : docGenFormat === "xlsx"
+                                ? "One row per line, values separated by commas. First line = headers. e.g. Topic, Score\nNormalisation, 8\nJoins, 6"
+                                : "Slides — '## ' starts a slide, '- ' bullets. e.g. ## Normalisation\n- 1NF: atomic values"
+                          }
+                          rows={5}
+                          className="resize-y rounded-lg border px-3 py-2 text-[13px] outline-none"
+                          style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+                        />
+                        <button
+                          onClick={() => void runDocGenerate()}
+                          disabled={disabled || docGenRunning || !docGenContent.trim()}
+                          className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                          style={{ background: "var(--accent)", color: "#fff" }}
+                        >
+                          {docGenRunning ? "Making…" : `Download .${docGenFormat}`}
+                        </button>
+                        <p className="text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                          No model needed — reading and making files is pure format work, so it works even with no
+                          model live. The chat composer only accepts PDF/images, so this card is how Word, Excel and
+                          Slides files get read or made for now.
+                        </p>
+                        {docGenError && (
+                          <div className="rounded-lg px-3 py-2 text-[12.5px]" style={{ background: "var(--surface-2)", color: "#dc2626" }}>
+                            {docGenError}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>

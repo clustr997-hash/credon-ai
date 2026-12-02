@@ -45,6 +45,8 @@ import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
 import { CredonAvatar, credonStatusText, saveCredonLook } from "@/components/credon-avatar";
+import { CREDON_LOOKS, matchLookCommand, resolveAvatarState } from "@/components/credon-avatar-registry";
+import type { CredonState } from "@/components/credon-avatar-registry";
 import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
 import { SkillsPanel, type SkillId, type SkillRunRequest, type SkillRunResult } from "./skills-panel";
 import { OfflineBanner } from "./request-error";
@@ -121,6 +123,11 @@ export function Workspace() {
    * fresh timeline. Never invented — only real stage changes land here. */
   const [runTimeline, setRunTimeline] = useState<ActivityStep[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  // Latest messages, readable after an awaited send() resolves: state
+  // itself may not have flushed yet, so the skill-result check below
+  // reads the ref instead of the stale closure value.
+  const messagesRef = useRef<Message[]>([]);
+  messagesRef.current = messages;
 
   /* Record stage changes into the run timeline. A stage arriving after
    * the previous run finished starts a fresh timeline; stage -> null
@@ -198,12 +205,33 @@ export function Workspace() {
   const [agentFiles, setAgentFiles] = useState<WorkspaceFile[]>([]);
 
   /* ── avatar ──
-   * One avatar, two looks (cap + stylish hair — see credon-avatar.tsx).
+   * One avatar, ten looks (see the registry — credon-avatar-registry.tsx).
    * The ack key bumps on every send and is threaded to the just-sent
    * user message, where the reaction chip lives; the header avatar
    * never gets it. */
   const [avatarPanelOpen, setAvatarPanelOpen] = useState(false);
   const [avatarAckKey, setAvatarAckKey] = useState(0);
+
+  /* ── avatar mood: transient reactions (celebrating / confused /
+   * sorry / happy) flashed for ~2.5s by the run's outcome, then
+   * cleared. `flashMood` is the only writer; the timeout ref lets a
+   * new flash replace a running one. The resolved avatar state
+   * (registry's resolveAvatarState) gives the mood top priority over
+   * streaming/offline, so a finished job celebrates even while the
+   * last tokens are still flushing. */
+  const [transientMood, setTransientMood] = useState<CredonState | null>(null);
+  const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashMood = useCallback((mood: CredonState, ms = 2500) => {
+    if (moodTimerRef.current) clearTimeout(moodTimerRef.current);
+    setTransientMood(mood);
+    moodTimerRef.current = setTimeout(() => setTransientMood(null), ms);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (moodTimerRef.current) clearTimeout(moodTimerRef.current);
+    };
+  }, []);
+  const avatarState = resolveAvatarState({ streaming, stage, online: isOnline, mood: transientMood });
 
   /* ── floating header: get out of the way while reading ──
    * The header floats (absolute) over the message list, so at 44px +
@@ -507,33 +535,30 @@ export function Workspace() {
     return `![${prompt.slice(0, 60)}](${url})\n\n*Generated with Credon image — prompt: “${prompt}”*`;
   }
 
-  /* ── avatar look: two looks now (cap + stylish hair). A look command
-   * switches the look with no model call, and the ack bump + reaction
-   * chip already fired above, so the switch still gets its reaction.
-   * Any other look word is answered, not obeyed. */
+  /* ── avatar look: ten looks in the registry. A look command switches
+   * the look with no model call — the matcher lives in the registry
+   * (matchLookCommand), so this function never hardcodes a look name;
+   * adding a look is one registry entry and its chat phrases work
+   * here automatically. The ack bump + reaction chip already fired
+   * above, so the switch still gets its reaction. Any other look word
+   * is answered, not obeyed. */
   function tryAvatarLookCommand(text: string): boolean {
+    const look = matchLookCommand(text);
+    if (look) {
+      const def = CREDON_LOOKS.find((l) => l.id === look);
+      saveCredonLook(look);
+      notify(def ? def.confirm : "Look changed.");
+      return true;
+    }
     const lower = text.toLowerCase();
-    if (/\bwear\s+(?:the\s+|a\s+)?cap\b/.test(lower) || /\bcap\s+look\b/.test(lower)) {
-      saveCredonLook("cap");
-      notify("Cap look — done.");
-      return true;
-    }
     if (
-      /\bwear\s+(?:the\s+|a\s+)?stylish\s+hair\b/.test(lower) ||
-      /\bstylish\s+hair\b/.test(lower) ||
-      /\bchange\s+(?:your\s+|the\s+)?hair\b/.test(lower) ||
-      /\bhair\s+look\b/.test(lower)
-    ) {
-      saveCredonLook("hair");
-      notify("Stylish hair — looking sharp.");
-      return true;
-    }
-    if (
-      /\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(sunglasses|headphones|glasses|hat)\b/.test(lower) ||
+      /\b(?:wear|put on|try)\s+(?:the\s+|a\s+)?(hat|suit|dress|mask)\b/.test(lower) ||
       /\b(?:normal|default|classic)\s+look\b/.test(lower) ||
       /\btake\s+(?:them|it|those)\s+off\b/.test(lower)
     ) {
-      notify("Credon has two looks now — the cap and stylish hair. Which one?");
+      notify(
+        `Credon has ${CREDON_LOOKS.length} looks — ${CREDON_LOOKS.map((l) => l.label).join(", ")}. Which one?`
+      );
       return true;
     }
     return false;
@@ -556,7 +581,21 @@ export function Workspace() {
       : req.goal;
     try {
       await send(fullGoal, { forceMode: "agent" });
-      setSkillResult({ skill: req.skill, ok: true, message: "Finished — the result is in the chat above." });
+      // The panel result must reflect what the run actually did, not
+      // just that send() didn't throw: a refusal answer, an error
+      // message, or agent steps left pending/running all count as not
+      // finished cleanly.
+      const lastAssistant = [...messagesRef.current]
+        .reverse()
+        .find((m) => m.role === "assistant" && !m.streaming);
+      const text = (lastAssistant?.text ?? "").trim();
+      const refused = /^(i'm sorry|i am sorry|sorry, i can't|i can't provide|i couldn't generate)/i.test(text);
+      const stuck = (lastAssistant?.agent?.steps ?? []).some((s) => s.status === "pending" || s.status === "running");
+      if (!lastAssistant || lastAssistant.error === true || !text || refused || stuck) {
+        setSkillResult({ skill: req.skill, ok: false, message: "The skill run did not finish cleanly. The chat above says what happened — tap Regenerate to try again." });
+      } else {
+        setSkillResult({ skill: req.skill, ok: true, message: "Finished — the result is in the chat above." });
+      }
     } catch {
       setSkillResult({ skill: req.skill, ok: false, message: "The skill run failed. The chat above says what happened — tap Regenerate to try again." });
     } finally {
@@ -647,6 +686,10 @@ export function Workspace() {
       return;
     }
 
+    // (The sorry reaction for an unreadable attachment fires after the
+    // ingest step below, once vision/OCR has had its chance.)
+
+
     /* link awareness: pasted URL → Credon reads the page first */
     const urlMatch = text.match(/https?:\/\/[^\s)]+/);
     let linkContext = "";
@@ -679,25 +722,48 @@ export function Workspace() {
     }
 
     /* attachments: backend ingest is persistence only (later questions
-     * can retrieve the document). Fire-and-forget: a slow or dead ingest
-     * must never delay the chat — the browser-extracted text below is
-     * what the current answer actually uses. */
+     * can retrieve the document) — except for files the browser could
+     * not read (scanned PDFs, images): for those, await the ingest
+     * response and use its vision/OCR text as the document text, so a
+     * scanned file gets a real answer instead of the "can't read it"
+     * reply. Attachments with browser text stay fire-and-forget so a
+     * slow ingest never delays the chat. */
     if (attached.length > 0 && backendReachable()) {
-      void getLiveApiBase().then((base) => {
-        for (const att of attached) {
-          const form = new FormData();
-          form.append("user_id", userId);
-          form.append("file", att.file);
-          form.append("source_type", "pdf");
-          void fetch(`${base}${att.kind === "image" ? "/api/v1/ingest/image" : "/api/v1/ingest/pdf"}`, {
-            method: "POST",
-            body: form,
-          }).catch(() => {
-            /* persistence only — non-fatal */
-          });
-        }
-      });
+      const base = await getLiveApiBase().catch(() => null);
+      if (base) {
+        await Promise.all(
+          attached.map(async (att) => {
+            const form = new FormData();
+            form.append("user_id", userId);
+            form.append("file", att.file);
+            form.append("source_type", "pdf");
+            const url = `${base}${att.kind === "image" ? "/api/v1/ingest/image" : "/api/v1/ingest/pdf"}`;
+            if (att.text) {
+              void fetch(url, { method: "POST", body: form }).catch(() => {
+                /* persistence only — non-fatal */
+              });
+              return;
+            }
+            try {
+              const res = await fetch(url, { method: "POST", body: form });
+              const data = await res.json();
+              const seen = String(data.vision_text || data.image_context || data.ocr_text || "").trim();
+              if (seen) {
+                att.text = seen;
+                att.unreadable = false;
+              }
+            } catch {
+              /* non-fatal — the unreadable note below still applies */
+            }
+          })
+        );
+      }
     }
+    // An unreadable attachment means Credon can't do the job for the
+    // file — the sorry reaction, while the answer itself says so
+    // plainly instead of guessing. Checked after the ingest above, so
+    // a file the vision model just read does not get a sorry.
+    if (attached.some((a) => a.unreadable)) flashMood("sorry");
     setAttachments([]);
 
     const userMessage: Message = {
@@ -751,6 +817,8 @@ export function Workspace() {
     } catch (error) {
       if (!(error instanceof DOMException && error.name === "AbortError")) {
         recordSignal("error", `chat failure: ${error instanceof Error ? error.message : "unknown"}`);
+        // The run failed outright — the confused reaction.
+        flashMood("confused");
         patchAssistant({ streaming: false, error: true, text: "Something interrupted this answer. Tap regenerate to try again." });
       }
     } finally {
@@ -827,6 +895,9 @@ export function Workspace() {
       await directChat(finalText, pdfContext, attached, signal, patch);
       return;
     }
+    // No engine and no in-browser fallback: Credon can't do this one
+    // — the sorry reaction, with an honest message.
+    flashMood("sorry");
     patch({
       streaming: false,
       thinking: "",
@@ -887,7 +958,9 @@ export function Workspace() {
             patch({ text: String(event.content ?? "") });
             break;
           case "done":
-            patch({ streaming: false, thinkingStreaming: false, confidence: event.confidence, suggestions: event.suggestions ?? [], metadata: event.metadata });
+            patch({ streaming: false, thinkingStreaming: false, confidence: event.confidence, suggestions: event.suggestions ?? [], metadata: event.metadata, files: event.files ?? [] });
+            // The job landed — celebrate for a couple of seconds.
+            flashMood("celebrating");
             break;
         }
       },
@@ -930,6 +1003,7 @@ export function Workspace() {
         await new Promise((r) => setTimeout(r, 8));
       }
       patch({ streaming: false, metadata: { routing: { selected_route: "memory_cache" } } });
+      flashMood("celebrating");
       return;
     }
 
@@ -978,6 +1052,8 @@ export function Workspace() {
 
     if (!result.ok) {
       patch({ streaming: false, error: true, text: "The model network didn't respond. Please try again in a moment." });
+      // The direct fallback failed outright — the confused reaction.
+      flashMood("confused");
       return;
     }
 
@@ -989,6 +1065,7 @@ export function Workspace() {
     });
 
     patch({ streaming: false, thinkingStreaming: false });
+    flashMood("celebrating");
     if (voiceReplies) {
       setMessages((prev) => {
         const last = [...prev].reverse().find((m) => m.role === "assistant" && m.text);
@@ -1033,6 +1110,8 @@ export function Workspace() {
       }
     }
     patch({ streaming: false, error: true, text: "Agent mode needs the Credon engine. It is waking up — it can take up to a minute on the free tier. Tap Regenerate to try again." });
+    // Agent mode with no engine at all: Credon can't do this one.
+    flashMood("sorry");
   }
 
   async function engineAgent(goal: string, context: string, signal: AbortSignal, patch: (p: Partial<Message>) => void) {
@@ -1087,6 +1166,10 @@ export function Workspace() {
             });
             break;
           case "plan": {
+            // The plan landing is a real stage change: keep the live
+            // stage (header status + Activity timeline) on "planning"
+            // even if the run was started from a skill or a follow-up.
+            setStage("planning");
             const steps: AgentStep[] = (event.steps || []).map((s: Record<string, unknown>) => ({
               id: Number(s.id),
               kind: (s.kind as AgentStep["kind"]) || "reason",
@@ -1142,6 +1225,11 @@ export function Workspace() {
             });
             break;
           case "file":
+            // A file being written is the agent producing output: move
+            // the live stage to "composing" so the Activity timeline
+            // shows a real step for it instead of sitting on
+            // "Thinking" until the run ends.
+            setStage("composing");
             setAgentFiles((prev) => {
               const exists = prev.find((f) => f.path === event.file.path);
               if (exists) return prev.map((f) => (f.path === event.file.path ? event.file : f));
@@ -1149,7 +1237,9 @@ export function Workspace() {
             });
             break;
           case "done":
-            patch({ streaming: false, text: event.answer ?? "", sources: event.sources ?? [], metadata: event.metadata });
+            patch({ streaming: false, text: event.answer ?? "", sources: event.sources ?? [], metadata: event.metadata, files: event.files ?? [] });
+            // The Agent job landed — celebrate for a couple of seconds.
+            flashMood("celebrating");
             if (voiceReplies && event.answer) speak(String(event.answer));
             break;
         }
@@ -1260,6 +1350,10 @@ export function Workspace() {
       { role: "assistant", text: "", timestamp: Date.now() + 1, streaming: true },
     ]);
     setStreaming(true);
+    // Split mode runs two direct streams in parallel with no SSE
+    // stages — keep the live stage on "generating" so the header
+    // status and the Activity timeline show a real live step.
+    setStage("generating");
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -1296,8 +1390,10 @@ export function Workspace() {
       if (idx >= 0) next[idx] = { ...next[idx], streaming: false };
       return next;
     });
+    setStage(null);
     setStreaming(false);
     abortRef.current = null;
+    flashMood("celebrating");
   }
 
   /* ── message actions ── */
@@ -1397,6 +1493,9 @@ export function Workspace() {
     setMessages((prev) => [...prev, docMessage]);
     void (async () => {
       setStreaming(true);
+      // No SSE stages on this path either — same "generating" live
+      // step as split mode, so the header/avatar don't go quiet.
+      setStage("generating");
       const controller = new AbortController();
       const result = await directComplete(
         [
@@ -1412,9 +1511,12 @@ export function Workspace() {
           { role: "assistant", text: `Updated the document in your workspace — *${instruction}*`, timestamp: Date.now() },
         ]);
         notify("Document refined");
+        flashMood("celebrating");
       } else {
         notify("Refinement failed — try again");
+        flashMood("confused");
       }
+      setStage(null);
       setStreaming(false);
     })();
   }
@@ -1570,8 +1672,8 @@ export function Workspace() {
           so the copies were a paint artefact of this button, the only
           element that combined backdrop-filter blur with an infinitely
           animating child. The button now has a solid background and NO
-          backdrop-filter, and the look picker (one large preview + two
-          labeled buttons, never a row of avatar thumbnails) cannot
+          backdrop-filter, and the look picker (one large preview +
+          ten labeled buttons, never a row of avatar thumbnails) cannot
           produce four avatars, so there is no longer any path — DOM or
           paint — to four avatars.
           READING MODE: once the list is scrolled down past 72px the
@@ -1613,12 +1715,12 @@ export function Workspace() {
               <span
                 className={`flex origin-top flex-col items-center gap-0.5 transition-all duration-300 ease-out ${headerFull ? "scale-100 opacity-100" : "scale-[0.62] opacity-80"}`}
               >
-                <CredonAvatar size={44} thinking={streaming} />
+                <CredonAvatar size={44} state={avatarState} />
                 <span
                   className={`max-w-[62vw] truncate overflow-hidden text-center text-[11.5px] transition-all duration-300 ${headerFull ? "max-h-5 opacity-100" : "max-h-0 opacity-0"}`}
                   style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
                 >
-                  {credonStatusText(stage, streaming)}
+                  {credonStatusText(stage, streaming, isOnline)}
                 </span>
               </span>
             </button>
@@ -1787,8 +1889,9 @@ export function Workspace() {
       <AvatarPanel
         open={avatarPanelOpen}
         onClose={() => setAvatarPanelOpen(false)}
-        status={credonStatusText(stage, streaming)}
+        status={credonStatusText(stage, streaming, isOnline)}
         working={streaming}
+        avatarState={avatarState}
         activity={avatarActivity}
         timeline={runTimeline}
         onOpenTasks={() => {

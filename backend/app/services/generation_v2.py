@@ -228,8 +228,13 @@ def _build_messages(
     analysis = f"\n\n--- Internal Analysis ---\n{thinking}" if thinking else ""
 
     if sources:
+        # Document ("knowledge") sources get a much bigger window than
+        # web snippets: the old 600-char cap meant a model-based answer
+        # about an attached file saw only its first 600 chars while web
+        # snippets supplied 5x more text. 6,000 chars still bounds the
+        # prompt; web sources keep the 600-char cap.
         source_block = "\n\n".join(
-            f"Source {i+1}: {s['title']}\nURL: {s['url']}\nContent: {s['snippet'][:600]}"
+            f"Source {i+1}: {s['title']}\nURL: {s['url']}\nContent: {s['snippet'][:6000 if s.get('source_type') == 'knowledge' else 600]}"
             for i, s in enumerate(sources[:6])
         )
         user_msg = f"Question: {query}{analysis}\n\n--- Sources ---\n{source_block}"

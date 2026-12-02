@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Message, SessionSummary, Source } from "@/lib/api";
-import { domainOf, faviconFor } from "@/lib/api";
+import type { Message, SessionSummary, Source, WorkspaceFile } from "@/lib/api";
+import { API, domainOf, faviconFor } from "@/lib/api";
 import { Markdown } from "./markdown";
 import { AgentPanel } from "./agent-panel";
 import { RequestError } from "./request-error";
@@ -226,6 +226,48 @@ function formatFileSize(bytes?: number): string | null {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/* ── files attached to the answer ──
+   The agent's `done` event carries `files` (cheat-sheet.pdf, quiz.pdf,
+   report-*.md), each with a `download_url` served as an attachment by
+   GET /api/v1/agent/file. They render here as download chips ON the
+   answer message — never only in the panel's Files tab, and never as a
+   bare URL pasted into the answer text. `Message.files` is not declared
+   in lib/api.ts yet (patch owed there); read it through a local cast so
+   messages without files simply show nothing. */
+type MessageWithFiles = Message & { files?: WorkspaceFile[] };
+type DownloadableFile = WorkspaceFile & { download_url?: string };
+
+function messageFiles(message: Message): WorkspaceFile[] {
+  return (message as MessageWithFiles).files ?? [];
+}
+
+function AttachedFileChips({ files }: { files: WorkspaceFile[] }) {
+  const downloadable = files.filter((f) => typeof (f as DownloadableFile).download_url === "string");
+  if (downloadable.length === 0) return null;
+  return (
+    <div className="mt-3 flex flex-wrap gap-2">
+      {downloadable.map((file) => {
+        const url = (file as DownloadableFile).download_url!;
+        const name = file.path.split("/").pop() || file.path;
+        const size = formatFileSize(file.size);
+        return (
+          <a
+            key={file.path}
+            href={`${API}${url}`}
+            download={name}
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors hover:border-[var(--border-strong)]"
+            style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text)" }}
+          >
+            <IconFile size={13} />
+            {name}
+            {size ? <span style={{ color: "var(--text-faint)" }}>· {size}</span> : null}
+          </a>
+        );
+      })}
+    </div>
+  );
 }
 
 type MessageAttachment = NonNullable<Message["attachments"]>[number];
@@ -477,6 +519,7 @@ export function ChatMessage({
   /* ── assistant message ── */
   const chip = routeChip(message);
   const artifact = shouldOpenAsArtifact(message);
+  const attached = messageFiles(message);
 
   return (
     <div className="message-bubble group pr-10">
@@ -486,7 +529,7 @@ export function ChatMessage({
         on wrong answers (the "Answers" reply about answers.com) and on
         fallback synthesis, so it was a fake signal, not information. */}
 
-      {message.agent && <AgentPanel agent={message.agent} streaming={Boolean(message.streaming)} />}
+      {message.agent && <AgentPanel agent={message.agent} streaming={Boolean(message.streaming)} files={attached} />}
 
       <ThinkingBlock
         thinking={message.thinking || ""}
@@ -505,6 +548,11 @@ export function ChatMessage({
           <Markdown content={message.text} />
         </div>
       ) : null}
+
+      {/* Files the run produced, attached to the answer itself as
+        download chips — the PDFs must be one tap away here, not only
+        in the panel's Files tab. */}
+      <AttachedFileChips files={attached} />
 
       {message.streaming && message.text && <span className="stream-caret" />}
 

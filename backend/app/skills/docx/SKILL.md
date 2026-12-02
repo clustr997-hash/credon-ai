@@ -1,10 +1,10 @@
 ---
 name: docx
 description: Read a Word document and answer/summarise it; generate a Word document from a cheat-sheet, notes or report. Use when the user shares a .docx or asks for a Word file.
-when_to_use: .docx attached; "make a Word document", "give me a docx", "summarise this Word file"
+when_to_use: Skills panel Documents card; "make a Word document", "give me a docx", "summarise this Word file"
 inputs: attached .docx, or title + markdown-ish text to write
 outputs: answers/summary grounded on the document, or a .docx file download
-route: POST /api/v1/documents/read (read), POST /api/v1/documents/docx (generate)
+route: Skills panel Documents card → POST /api/v1/documents/read (read), POST /api/v1/documents/docx (generate)
 mode: agent
 ---
 # DOCX
@@ -15,8 +15,7 @@ dependency, so this works on the free tier with no extra installs).
 
 ## Read
 
-1. Upload the file to `POST /api/v1/documents/read` (multipart `file`,
-   `.docx`). Response: `{format, filename, text, char_count, paragraphs,
+1. Pick the file in the Skills panel → Documents card — it uploads to `POST /api/v1/documents/read` (multipart `file`, `.docx`). Response: `{format, filename, text, char_count, paragraphs,
    tables}` — plain text plus tables (rows of cells).
 2. Answer or summarise from that extracted text only. If the endpoint
    returns 400 ("no readable text"), say the file could not be read —

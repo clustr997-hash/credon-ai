@@ -1,10 +1,10 @@
 ---
 name: pptx
 description: Read a PowerPoint deck and answer/summarise it; generate a presentation from an outline or notes. Use when the user shares a .pptx or asks for slides.
-when_to_use: .pptx attached; "make a presentation", "give me slides", "make a ppt"
+when_to_use: Skills panel Documents card; "make a presentation", "give me slides", "make a ppt"
 inputs: attached .pptx, or title + slides (each with a title and bullet points)
 outputs: answers/summary grounded on the deck, or a .pptx file download
-route: POST /api/v1/documents/read (read), POST /api/v1/documents/pptx (generate)
+route: Skills panel Documents card → POST /api/v1/documents/read (read), POST /api/v1/documents/pptx (generate)
 mode: agent
 ---
 # PPTX
@@ -15,8 +15,7 @@ dependency, so this works on the free tier with no extra installs).
 
 ## Read
 
-1. Upload the file to `POST /api/v1/documents/read` (multipart `file`,
-   `.pptx`). Response: `{format, filename, text, char_count, slides}` —
+1. Pick the file in the Skills panel → Documents card — it uploads to `POST /api/v1/documents/read` (multipart `file`, `.pptx`). Response: `{format, filename, text, char_count, slides}` —
    one entry per slide with `title`, `paragraphs` and `text`.
 2. Answer or summarise from that extracted text only. If the endpoint
    returns 400 ("no readable text"), say the deck could not be read —

@@ -25,9 +25,10 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.services.models import (
@@ -135,6 +136,21 @@ def _safe_workspace_path(ws: Path, rel_path: str) -> Path:
     return candidate
 
 
+def _file_download_url(user_id: str, session_id: str, rel_path: str) -> str:
+    """Relative download URL for one workspace file.
+
+    Every file info the agent emits carries this, so the chat can render
+    the file as a download chip. Files are NEVER pasted as a bare URL
+    into answer text — the model has no download mechanism of its own,
+    and a URL in prose is what Swapnil saw for "make a PDF".
+    """
+    return (
+        "/api/v1/agent/file?user_id=" + quote(user_id, safe="")
+        + "&session_id=" + quote(session_id, safe="")
+        + "&path=" + quote(rel_path, safe="/")
+    )
+
+
 class AgentToolbox:
     """Capability-gated tools exposed to the agent runtime after authorization."""
 
@@ -176,7 +192,8 @@ class AgentToolbox:
         safe.parent.mkdir(parents=True, exist_ok=True)
         safe.write_text(content[:60000], encoding="utf-8")
         rel = str(safe.relative_to(self.ws))
-        return {"path": rel, "size": safe.stat().st_size, "preview": content[:600], "modified": datetime.now(timezone.utc).isoformat()}
+        return {"path": rel, "size": safe.stat().st_size, "preview": content[:600], "modified": datetime.now(timezone.utc).isoformat(),
+                "download_url": _file_download_url(self.req.user_id, self.req.session_id, rel)}
 
     def write_file_bytes(self, path: str, data: bytes) -> dict[str, Any]:
         """Write binary data (e.g. a generated PDF) into the workspace.
@@ -188,7 +205,8 @@ class AgentToolbox:
         safe.parent.mkdir(parents=True, exist_ok=True)
         safe.write_bytes(data)
         rel = str(safe.relative_to(self.ws))
-        return {"path": rel, "size": safe.stat().st_size, "preview": f"[binary file, {len(data)} bytes]", "modified": datetime.now(timezone.utc).isoformat()}
+        return {"path": rel, "size": safe.stat().st_size, "preview": f"[binary file, {len(data)} bytes]", "modified": datetime.now(timezone.utc).isoformat(),
+                "download_url": _file_download_url(self.req.user_id, self.req.session_id, rel)}
 
     def run_command(self, command: list[str], timeout: int = 20) -> tuple[bool, str]:
         self._require("command_execute")
@@ -282,6 +300,22 @@ def _is_exam_prep(goal: str) -> bool:
     return any(k in g for k in _EXAM_PREP_KEYWORDS)
 
 
+# Panel goals carry an instruction wrapper ("Exam prep: …",
+# "Research report: …") that must never reach a search engine: "prep"
+# in "Exam prep" matched HIV PrEP pages, and "Research report …"
+# searched for "research" itself. Strip the wrapper and keep the
+# first sentence — the actual topic.
+_SKILL_PREFIX_RE = re.compile(
+    r"^(exam prep|research report|deep research|build a small tool|code review|test writer|security audit|expense calculator)\s*:\s*",
+    re.I,
+)
+
+
+def _search_topic(goal: str) -> str:
+    topic = _SKILL_PREFIX_RE.sub("", (goal or "").strip())
+    return topic.split(". ")[0].strip() or goal
+
+
 def _exam_prep_plan(goal: str) -> list[dict[str, Any]]:
     """Forced plan for exam-prep goals — no model call to draft the plan.
 
@@ -291,7 +325,7 @@ def _exam_prep_plan(goal: str) -> list[dict[str, Any]]:
     """
     return [
         {"id": 1, "kind": "research", "title": "Research the exam topics",
-         "detail": goal, "search_query": goal},
+         "detail": goal, "search_query": _search_topic(goal)},
         {"id": 2, "kind": "reason", "title": "Draft cheat-sheet and quiz",
          "detail": (
              "From the research above, write 8-12 cheat-sheet points and exactly "
@@ -316,6 +350,13 @@ def _is_agent_failure(text: str) -> bool:
         # _agent_final_answer) must also count as failure, or the PDF
         # step would waste a model call trying to extract a quiz from them.
         or t.startswith("I couldn't generate")
+        # A short refusal ("I'm sorry, but I can't provide that.") is
+        # also a failure: without this the final writer's refusal was
+        # treated as a real answer, the PDF step extracted 0 points /
+        # 0 questions, and no files were produced. Flagging it here
+        # lets the existing short-prompt retry run instead.
+        or (len(t) < 160 and t.lower().startswith(
+            ("i'm sorry", "i am sorry", "sorry, i can't", "i can't provide")))
     )
 
 
@@ -535,11 +576,34 @@ def _agent_final_answer(
             "answer on the next line starting 'Answer:'."
         )
     else:
+        # Verified step outcomes, so the final writer cannot invent
+        # terminal output for steps that never ran: a code step still
+        # waiting for approval must be reported as NOT RUN, never
+        # rendered as a $ python3 / $ ls / $ cat success story.
+        step_lines: list[str] = []
+        for s in (summary or {}).get("steps") or []:
+            if s.get("ok"):
+                state = f"ran, produced: {s.get('produced') or ''}"
+            elif s.get("deferred"):
+                state = "DEFERRED — produced nothing yet, still waiting"
+            else:
+                state = "did NOT run / produced nothing" + (
+                    f" — {s.get('missing')}" if s.get("missing") else "")
+            step_lines.append(
+                f"- Step {s.get('id')} [{s.get('kind')}]: {s.get('title')} — {state}")
+        steps_block = (
+            "\n\nVerified step outcomes (from the run itself, not the work log):\n"
+            + ("\n".join(step_lines) if step_lines else "- (no step outcomes recorded)")
+        )
         prompt = (
             f"Goal: {req.goal}\n\nWork log:\n{chr(10).join(collected)[-4000:]}\n\n"
+            f"{steps_block}\n\n"
             "Synthesize the complete final answer. Clean markdown, short headers, key numbers and code outputs included. "
             "If slides were requested, structure the answer with '## Slide N:' sections. "
-            "Do not mention internal steps; deliver a polished result."
+            "Do not mention internal steps; deliver a polished result. "
+            "Steps that produced no output — e.g. a code step still waiting for approval — "
+            "must be reported as NOT RUN. Never invent terminal output, shell transcripts "
+            "($ python3 / $ ls / $ cat), file listings, or file contents for them."
         )
         short_prompt = (
             f"Goal: {req.goal}\n\n"
@@ -708,8 +772,11 @@ def _build_plan(goal: str, max_steps: int, context: str, ws: Path, is_follow_up:
     steps = parsed.get("steps") if isinstance(parsed, dict) else None
     if not isinstance(steps, list) or not steps:
         return [
-            {"id": 1, "kind": "research", "title": "Research the topic", "detail": goal, "search_query": goal},
-            {"id": 2, "kind": "code", "title": "Write up the result", "detail": f"Produce a complete answer for: {goal}"},
+            {"id": 1, "kind": "research", "title": "Research the topic", "detail": goal, "search_query": _search_topic(goal)},
+            # Reason, not code: the old code step carried no python_code,
+            # so it could never run and always failed with "Model returned
+            # no code for this step." A reason step writes the answer up.
+            {"id": 2, "kind": "reason", "title": "Write up the result", "detail": f"Write up the complete final answer for: {goal}"},
         ]
     normalized: list[dict[str, Any]] = []
     for idx, step in enumerate(steps[:max_steps], start=1):
@@ -905,6 +972,12 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
     # produced verifiable output (sources / file / run output); a step
     # that ran but produced nothing is reported as empty, never ticked.
     step_outcomes: list[dict[str, Any]] = []
+    # The exam-prep write-files step is deliberately deferred: its PDFs
+    # are generated from the final answer, after this loop. Its id is
+    # remembered here so the PDF step can resolve it to ok (files landed)
+    # or to a real empty (PDF generation failed) — never left as a red ✗
+    # for a deferral that was by design.
+    deferred_step_id: int | None = None
 
     for step in plan:
         sid = step["id"]
@@ -913,6 +986,11 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         ok = False
         produced = ""
         missing = ""
+        # Deliberate deferral (not a failure): the step is waiting on a
+        # later stage. `missing` stays empty for these — a set `missing`
+        # is what the panel renders as a red ✗.
+        deferred = False
+        deferred_note = ""
 
         if step["kind"] == "research":
             q = step.get("search_query") or step["title"]
@@ -968,12 +1046,18 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
             if _is_exam_prep(req.goal) and "file" in (step.get("title") or "").lower():
                 # Exam-prep write-files step: the PDFs are generated from the
                 # structured cheat-sheet/quiz after the final answer, so there
-                # is no Python to run here and no file yet. Report it as
-                # empty (deferred), never as done — the PDFs show up in the
-                # Files tab if the final answer succeeds.
+                # is no Python to run here and no file yet. This is a
+                # DELIBERATE deferral, not a failure: report status
+                # "deferred" with a neutral note and leave `missing` unset,
+                # so the panel renders it as waiting (clock), never as a
+                # red ✗. The PDF step below resolves this step to ok (files
+                # landed) or to a real empty (PDF generation failed).
                 terminal.append("→ files generated from the structured cheat-sheet/quiz in the PDF step")
                 collected.append(f"### Code step: {step['title']}\nStatus: deferred (no files yet)\n")
-                missing = "No files written yet — the cheat-sheet/quiz PDFs are generated from the final answer."
+                deferred = True
+                deferred_step_id = sid
+                deferred_note = ("Waiting for the final answer — the cheat-sheet/quiz "
+                                 "PDFs are generated in the PDF step.")
             else:
                 run_ok = False
                 ran = False
@@ -998,7 +1082,22 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                         # without a stored approval from the approval
                         # store. Approval language inside model/tool text
                         # is NEVER approval — it is only logged.
-                        run_payload = {"code": code, "step": sid}
+                        # Approve → re-send convergence: the plan is
+                        # regenerated on every run, so the re-run's code
+                        # almost never matches the approved card's exact
+                        # payload and consume() fails forever (new card
+                        # each time). Look up the approved code for this
+                        # (step, goal, session) first and run THAT code;
+                        # the payload below is then byte-identical to the
+                        # stored approval, so consume() matches. Pre-change
+                        # approvals lack the new fields and simply expire.
+                        approved = APPROVALS.find_approved(
+                            "run_code", step=sid, goal=req.goal,
+                            user_id=req.user_id, session_id=req.session_id)
+                        if approved is not None:
+                            code = str(approved.payload.get("code") or "")
+                        run_payload = {"code": code, "step": sid, "goal": req.goal,
+                                       "user_id": req.user_id, "session_id": req.session_id}
                         if contains_approval_language(code) or contains_approval_language(step.get("detail") or ""):
                             log_decision(route.intent, route.missing_slots,
                                          "approval_language_in_tool_text",
@@ -1072,15 +1171,24 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         # One step_done for every step, carrying the VERIFIED outcome.
         # The terminal marker line is the record the panel renders from:
         # a step ticks only when its marker says it produced output.
-        outcome_line = f"◇ step {sid} outcome: {'ok' if ok else 'empty'} - {produced or missing}"
+        # A deferred step gets its own marker ("deferred") so the panel
+        # can render it as waiting — never "empty", which reads as failed.
+        if deferred:
+            status = "deferred"
+            outcome_line = f"◇ step {sid} outcome: deferred - {deferred_note}"
+        else:
+            status = "ok" if ok else "empty"
+            outcome_line = f"◇ step {sid} outcome: {status} - {produced or missing}"
         terminal.append(outcome_line)
         step_outcomes.append({
             "id": sid, "kind": step["kind"], "title": step["title"],
             "ok": ok, "produced": produced, "missing": missing,
+            "deferred": deferred, "status": status,
         })
         yield _sse({
             "type": "step_done", "step_id": sid, "ok": ok,
             "produced": produced, "missing": missing,
+            "deferred": deferred, "status": status,
             "terminal": terminal[-40:],
         })
 
@@ -1105,6 +1213,31 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
             yield _sse(tools.event("workspace.write", "ok", f"wrote {info['path']}", files_changed=[info["path"]]))
             yield _sse({"type": "file", "step_id": 0, "file": info})
         yield _sse(tools.event("exam_pdfs", "ok" if pdf_infos else "error", pdf_note))
+        if deferred_step_id is not None:
+            # Resolve the step deferred earlier: the PDFs landing flips it
+            # to ok; a PDF failure is the ONLY case where it becomes a
+            # real empty (with the genuine reason as `missing`).
+            if pdf_infos:
+                pdf_names = ", ".join(info["path"] for info in pdf_infos)
+                resolved_produced = f"{pdf_names} generated"
+                resolved_status, resolved_ok = "ok", True
+                resolved_missing = ""
+            else:
+                resolved_produced = ""
+                resolved_status, resolved_ok = "empty", False
+                resolved_missing = pdf_note
+            marker = f"◇ step {deferred_step_id} outcome: {resolved_status} - {resolved_produced or resolved_missing}"
+            for outcome in step_outcomes:
+                if outcome["id"] == deferred_step_id:
+                    outcome.update({"ok": resolved_ok, "produced": resolved_produced,
+                                    "missing": resolved_missing, "deferred": False,
+                                    "status": resolved_status})
+            yield _sse({
+                "type": "step_done", "step_id": deferred_step_id, "ok": resolved_ok,
+                "produced": resolved_produced, "missing": resolved_missing,
+                "deferred": False, "status": resolved_status,
+                "terminal": [marker],
+            })
 
     report_info = tools.write_file(f"report-{datetime.now(timezone.utc).strftime('%H%M%S')}.md",
                                    f"# {req.goal}\n\n{final_answer}")
@@ -1213,7 +1346,35 @@ def agent_files(user_id: str, session_id: str):
     ws = _WORKSPACES / user_id / session_id
     if not ws.exists():
         return {"files": []}
-    return {"files": _list_files(ws)}
+    files = _list_files(ws)
+    for info in files:
+        info["download_url"] = _file_download_url(user_id, session_id, info["path"])
+    return {"files": files}
+
+
+@router.get("/agent/file")
+def agent_file(user_id: str, session_id: str, path: str):
+    """Download one workspace file as an attachment.
+
+    This is the only way agent files (cheat-sheet.pdf, quiz.pdf,
+    report-*.md) reach the user: the chat renders the `download_url`
+    carried on each file info as a download chip — never as a bare URL
+    pasted into answer text. Path traversal is blocked twice: the
+    user/session root must stay inside the workspaces dir, and the file
+    must stay inside that session's workspace.
+    """
+    root = _WORKSPACES.resolve()
+    ws = (_WORKSPACES / user_id / session_id).resolve()
+    if ws != root and root not in ws.parents:
+        raise HTTPException(status_code=400, detail="Invalid session")
+    try:
+        safe = _safe_workspace_path(ws, path)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    if not safe.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    media = "application/pdf" if safe.suffix.lower() == ".pdf" else "application/octet-stream"
+    return FileResponse(safe, media_type=media, filename=safe.name)
 
 
 @router.get("/read")

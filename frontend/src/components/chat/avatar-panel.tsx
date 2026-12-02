@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { CREDON_LOOKS, CredonAvatar, LOOK_CHANGED_EVENT, loadCredonLook, saveCredonLook } from "@/components/credon-avatar";
-import type { CredonLook } from "@/components/credon-avatar";
+import { useEffect, useRef, useState } from "react";
+import { CREDON_LOOKS } from "@/components/credon-avatar-registry";
+import type { CredonLook, CredonState } from "@/components/credon-avatar-registry";
+import { CredonAvatar, LOOK_CHANGED_EVENT, loadCredonLook, saveCredonLook } from "@/components/credon-avatar";
 import { ModalShell, SectionLabel } from "@/components/modals/shell";
 
 export type AvatarActivityItem = {
@@ -30,23 +31,41 @@ function formatStepTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
+/** "3s" / "1m 05s" — how long a step took (done steps) or has been
+ * running (the active step, ticking live while the job runs). */
+function formatStepDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
 /**
  * AvatarPanel — what opens when you tap Credon's avatar (Muse-style).
  *
  * - Who Credon is + live status line, with the avatar in its current
- *   look (cap or stylish hair; working scene when Credon is busy). The
- *   status line shows the same live stage as the header — the workspace
- *   passes one `status` string, there is no second copy.
- * - "Look": ONE large preview of the current look plus two labeled
- *   switch buttons ("Cap" / "Stylish hair") — the switch saves and
- *   every CredonAvatar on screen follows. NEVER a row of avatar
- *   thumbnails: no grid of previews, no matter how small. The 4-avatar
- *   row at the top of the chat must never come back.
- * - "Right now": a live timeline of the current run's real stages
+ *   look (ten looks in the registry; working scene when Credon is
+ *   busy — laptop, typing arms, eyes down at the screen — thought
+ *   bubble while thinking, Zzz while the net is off, hops + sparkles
+ *   when a job completes). The status line shows the same live stage
+ *   as the header — the workspace passes one `status` string, there
+ *   is no second copy.
+ * - "Look": ONE large preview of the current look plus labelled
+ *   switch buttons (a 2-column wrap of buttons for the ten looks —
+ *   the list comes from the registry, this panel never hardcodes a
+ *   look) — the switch saves and every CredonAvatar on screen
+ *   follows. NEVER a row of avatar thumbnails: no grid of previews,
+ *   no matter how small. The 4-avatar row at the top of the chat must
+ *   never come back.
+ * - "Right now": a LIVE timeline of the current run's real stages
  *   (planning → searching → checking sources → thinking → writing →
- *   polishing), each with the time it started; completed steps stay
- *   visible with their times, and when idle the last run's steps stay
- *   under "Idle — ready when you are".
+ *   polishing). Steps stream in as the job runs — the workspace feeds
+ *   this panel from the same stage state the SSE stream updates, so a
+ *   step appears the moment its stage starts, not after the run
+ *   finishes. While a job runs the panel ticks once a second: the
+ *   active step shows a live "LIVE" badge and its elapsed time
+ *   counting up, completed steps show how long they took, and the
+ *   active row scrolls itself into view. When idle the last run's
+ *   steps stay under "Idle — ready when you are".
  * - "This session": what Credon actually did in this chat (questions
  *   asked, answers given, files made by Agent mode). It renders
  *   synchronously from state the workspace already has — no async gate
@@ -66,6 +85,7 @@ export function AvatarPanel({
   onClose,
   status,
   working,
+  avatarState,
   activity,
   timeline,
   onOpenTasks,
@@ -74,11 +94,35 @@ export function AvatarPanel({
   onClose: () => void;
   status: string;
   working: boolean;
+  /** The registry state (thinking / working / sleeping / …) resolved
+   * by the workspace — drives the avatar's animation. Defaults to
+   * working/idle from `working` when the workspace doesn't pass it. */
+  avatarState?: CredonState;
   activity: AvatarActivityItem[];
   timeline: ActivityStep[];
   onOpenTasks: () => void;
 }) {
   const activeStep = timeline.find((s) => s.state === "active");
+
+  /* Live clock: while a job runs this ticks once a second so the
+   * active step's elapsed time counts up visibly — the panel is a
+   * live working scene, not a static list of timestamps. The interval
+   * only exists while `working` is true, and the panel only mounts
+   * while open (ModalShell returns null when closed), so there is no
+   * background timer when nobody is watching. */
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!working) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [working]);
+
+  /* Keep the active step in view as new steps stream in. */
+  const activeRowRef = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (activeStep) activeRowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [activeStep, timeline.length]);
+
 
   /* Current look, kept in sync with the stored value — the panel's
    * preview and the header/panel/message avatars all render from this
@@ -96,6 +140,7 @@ export function AvatarPanel({
     };
   }, []);
   const lookLabel = CREDON_LOOKS.find((l) => l.id === look)?.label ?? "Cap";
+  const lookHint = CREDON_LOOKS.find((l) => l.id === look)?.hint ?? "";
 
   /* The sheet's backdrop lives in the shared ModalShell (bg-black/60 +
    * blur), which is too thin to hide the bright orange header avatar
@@ -107,7 +152,7 @@ export function AvatarPanel({
       {open && <div className="fixed inset-0 z-[65] bg-black/45" aria-hidden="true" onClick={onClose} />}
     <ModalShell open={open} onClose={onClose} title="Credon" subtitle="One model — real answers, checked against live sources">
       <div className="flex items-center gap-3.5">
-        <CredonAvatar size={56} working={working} />
+        <CredonAvatar size={56} state={avatarState ?? (working ? "working" : "idle")} />
         <div className="min-w-0">
           <p className="text-[15px] font-semibold tracking-tight" style={{ color: "var(--text)" }}>
             Credon
@@ -124,8 +169,9 @@ export function AvatarPanel({
         </div>
       </div>
 
-      {/* Look — ONE large preview of the current look, plus two labeled
-          switch buttons. No thumbnails, no grid of previews: the picker
+      {/* Look — ONE large preview of the current look, plus labelled
+          switch buttons (2-column wrap for the ten looks from the
+          registry). No thumbnails, no grid of previews: the picker
           shows a single avatar at a time. Switching saves immediately
           and every CredonAvatar on screen follows. */}
       <div className="mt-5">
@@ -137,16 +183,16 @@ export function AvatarPanel({
               {lookLabel}
             </p>
             <p className="mt-0.5 text-[12px]" style={{ color: "var(--text-faint)" }}>
-              Pick how Credon looks — it changes everywhere.
+              {lookHint || "Pick how Credon looks — it changes everywhere."}
             </p>
-            <div className="mt-2.5 flex gap-2">
+            <div className="mt-2.5 grid grid-cols-2 gap-2">
               {CREDON_LOOKS.map((l) => (
                 <button
                   key={l.id}
                   type="button"
                   onClick={() => saveCredonLook(l.id)}
                   aria-pressed={look === l.id}
-                  className="min-h-[44px] flex-1 rounded-lg border px-3 text-[13px] font-medium transition-colors"
+                  className="min-h-[44px] rounded-lg border px-3 text-[13px] font-medium transition-colors"
                   style={
                     look === l.id
                       ? { borderColor: "var(--accent)", color: "var(--accent-text)", background: "color-mix(in srgb, var(--accent) 12%, transparent)" }
@@ -167,11 +213,24 @@ export function AvatarPanel({
           {/* Stage row: what Credon is doing right now — nothing else.
             The text comes from the same `status` string the header
             shows, and the timeline below comes from the same stage
-            state, so the panel can never contradict the header. */}
+            state, so the panel can never contradict the header. While
+            a job runs a LIVE badge and a ticking "running for Xs"
+            counter make it visibly live, not a frozen list. */}
           <div className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
             <span className="text-[13px]" style={{ color: "var(--text)" }}>
               {working && activeStep ? activeStep.label : working ? status : "Idle — ready when you are"}
             </span>
+            {working && (
+              <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: "var(--accent-text)" }}>
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+                LIVE
+                {activeStep && (
+                  <span className="tabular-nums" style={{ color: "var(--text-faint)" }}>
+                    {formatStepDuration(now - activeStep.startedAt)}
+                  </span>
+                )}
+              </span>
+            )}
           </div>
 
           {timeline.length > 0 && (
@@ -179,6 +238,7 @@ export function AvatarPanel({
               {timeline.map((step) => (
                 <li
                   key={`${step.id}-${step.startedAt}`}
+                  ref={step.state === "active" ? activeRowRef : undefined}
                   className="flex items-center justify-between gap-3 border-b py-2 last:border-b-0"
                   style={{ borderColor: "var(--border)" }}
                 >
@@ -192,7 +252,11 @@ export function AvatarPanel({
                   </span>
                   <span className="shrink-0 text-[11.5px] tabular-nums" style={{ color: "var(--text-faint)" }}>
                     {formatStepTime(step.startedAt)}
-                    {step.state === "active" ? " — now" : ""}
+                    {step.state === "active"
+                      ? ` — ${formatStepDuration(now - step.startedAt)}`
+                      : step.endedAt
+                        ? ` · ${formatStepDuration(step.endedAt - step.startedAt)}`
+                        : ""}
                   </span>
                 </li>
               ))}

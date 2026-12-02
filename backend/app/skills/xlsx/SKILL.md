@@ -1,10 +1,10 @@
 ---
 name: xlsx
 description: Read a spreadsheet and answer questions about its data; generate a spreadsheet from a table, list or quiz results. Use when the user shares a .xlsx/.csv-style table or asks for an Excel file.
-when_to_use: .xlsx attached; "make an Excel sheet", "give me a spreadsheet", "put this in Excel"
+when_to_use: Skills panel Documents card; "make an Excel sheet", "give me a spreadsheet", "put this in Excel"
 inputs: attached .xlsx, or title + headers + rows (lists, or objects)
 outputs: answers grounded on the sheet data, or an .xlsx file download
-route: POST /api/v1/documents/read (read), POST /api/v1/documents/xlsx (generate)
+route: Skills panel Documents card → POST /api/v1/documents/read (read), POST /api/v1/documents/xlsx (generate)
 mode: agent
 ---
 # XLSX
@@ -15,8 +15,7 @@ dependency, so this works on the free tier with no extra installs).
 
 ## Read
 
-1. Upload the file to `POST /api/v1/documents/read` (multipart `file`,
-   `.xlsx`). Response: `{format, filename, text, char_count, sheets}` —
+1. Pick the file in the Skills panel → Documents card — it uploads to `POST /api/v1/documents/read` (multipart `file`, `.xlsx`). Response: `{format, filename, text, char_count, sheets}` —
    one entry per sheet with `name` and `rows` (lists of cell strings).
 2. Answer questions from those rows only. Quote the actual cell values;
    do not guess missing cells or invent totals. If the endpoint returns

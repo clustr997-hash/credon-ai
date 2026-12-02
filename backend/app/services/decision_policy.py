@@ -557,6 +557,31 @@ class ApprovalStore:
                     return approval
         return None
 
+    def find_approved(self, tool: str, **match: Any) -> Approval | None:
+        """Return an approved, unexpired, unconsumed approval for ``tool``
+        whose payload contains every ``match`` field — WITHOUT consuming
+        it. The caller must execute the approval's EXACT payload, then
+        consume it with that exact payload, so the approval still binds
+        to one exact call.
+
+        Why this exists: the agent regenerates its plan on every re-run,
+        so a ``run_code`` approval (bound to the exact code text) almost
+        never matches the re-run's freshly sampled code — the user taps
+        approve, re-sends, and gets a brand-new approval card forever.
+        The executor's fix is to look up the approved code for this
+        (step, goal, session) first and run THAT code instead of the
+        regenerated text; ``consume`` then matches exactly. Matching on
+        step + goal + session (not step alone) keeps one goal's approved
+        code from ever running under a different goal or session.
+        """
+        with self._lock:
+            for approval in self._approvals.values():
+                if (approval.tool == tool and approval.status == "approved"
+                        and not approval.consumed and not approval.is_expired()
+                        and all(approval.payload.get(k) == v for k, v in match.items())):
+                    return approval
+        return None
+
     def clear(self) -> None:
         with self._lock:
             self._approvals.clear()

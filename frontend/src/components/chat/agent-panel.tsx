@@ -14,26 +14,46 @@ const KIND_LABEL: Record<string, string> = {
 
 /* ── Verified step outcomes ─────────────────────────────────────
    The backend emits one marker line per finished step into the
-   terminal stream: "◇ step <id> outcome: ok|empty - <summary>".
+   terminal stream: "◇ step <id> outcome: ok|empty|deferred - <summary>".
    A step counts as done ONLY when its marker says it produced
    verifiable output (sources / a file / run output). A step that ran
-   but produced nothing shows as empty, never as a green tick.
+   but produced nothing shows as empty, never as a green tick. A step
+   the backend deliberately deferred (exam-prep write-files: the PDFs
+   are generated from the final answer, after the steps) shows as
+   WAITING — a clock, neutral styling, never a red ✗. The PDF step
+   later re-emits the marker as ok (files landed) or empty (genuine
+   PDF failure); the later marker wins.
    Runs streamed before this change have no markers; those fall back
    to the step status so old history still renders. */
-const OUTCOME_RE = /^◇ step (\d+) outcome: (ok|empty) - (.*)$/;
+const OUTCOME_RE = /^◇ step (\d+) outcome: (ok|empty|deferred) - (.*)$/;
 
-type StepOutcome = { ok: boolean; note: string };
+type StepOutcome = { ok: boolean; deferred: boolean; note: string };
 
 function parseStepOutcomes(terminal: string[]): Map<number, StepOutcome> {
   const outcomes = new Map<number, StepOutcome>();
   for (const line of terminal ?? []) {
     const m = line.match(OUTCOME_RE);
-    if (m) outcomes.set(Number(m[1]), { ok: m[2] === "ok", note: m[3] });
+    if (m) outcomes.set(Number(m[1]), { ok: m[2] === "ok", deferred: m[2] === "deferred", note: m[3] });
   }
   return outcomes;
 }
 
 type Tab = "plan" | "tools" | "terminal" | "files" | "report";
+
+/* ── file downloads ─────────────────────────────────────────────
+   Every file info the agent emits carries `download_url`
+   (GET /api/v1/agent/file?user_id&session_id&path=…), served as an
+   attachment. The Files tab renders a real Download button from it —
+   the file is never only a text preview, and never a bare URL in the
+   answer. WorkspaceFile in lib/api.ts does not declare download_url
+   yet (patch owed there); read it through this local extension so old
+   runs without a URL simply show no button instead of breaking. */
+type DownloadableFile = WorkspaceFile & { download_url?: string };
+
+function downloadHref(file: WorkspaceFile): string | null {
+  const url = (file as DownloadableFile).download_url;
+  return url ? `${API}${url}` : null;
+}
 
 /* ── Approval cards (§5.5 rule 5) ───────────────────────────────────
    The executor never runs an ASK tool without a stored approval. When
@@ -453,7 +473,10 @@ export function AgentPanel({
                 {agent.steps.map((step, i) => {
                   const outcome = outcomes.get(step.id);
                   const verifiedDone = outcome?.ok === true;
-                  const verifiedEmpty = outcome?.ok === false;
+                  // Deferred is neither done nor empty: the step is waiting
+                  // on a later stage by design. It must never render red.
+                  const isDeferred = outcome?.deferred === true;
+                  const verifiedEmpty = outcome?.ok === false && !isDeferred;
                   // With an outcome marker, the marker decides: a step the
                   // backend reported as empty never shows a green tick.
                   const showDone = outcome ? verifiedDone : step.status === "done";
@@ -465,16 +488,19 @@ export function AgentPanel({
                             ? "text-emerald-400"
                             : verifiedEmpty
                               ? "text-red-400"
-                              : step.status === "running"
-                                ? "pulse-dot text-[var(--accent-text)]"
-                                : ""
+                              : isDeferred
+                                ? ""
+                                : step.status === "running"
+                                  ? "pulse-dot text-[var(--accent-text)]"
+                                  : ""
                         }`}
                         style={{
-                          background: showDone ? "rgba(74,222,128,0.15)" : verifiedEmpty ? "rgba(248,113,113,0.15)" : step.status === "running" ? "var(--accent-soft)" : "transparent",
-                          border: step.status === "pending" && !verifiedEmpty ? "1px solid var(--border-strong)" : "none",
+                          background: showDone ? "rgba(74,222,128,0.15)" : verifiedEmpty ? "rgba(248,113,113,0.15)" : isDeferred ? "var(--surface-2)" : step.status === "running" ? "var(--accent-soft)" : "transparent",
+                          border: step.status === "pending" && !verifiedEmpty && !isDeferred ? "1px solid var(--border-strong)" : "none",
+                          color: isDeferred ? "var(--text-dim)" : undefined,
                         }}
                       >
-                        {showDone ? "✓" : verifiedEmpty ? "✕" : step.status === "running" ? "•" : ""}
+                        {showDone ? "✓" : verifiedEmpty ? "✕" : isDeferred ? <IconClock size={11} /> : step.status === "running" ? "•" : ""}
                       </span>
                       <div className="min-w-0">
                         <p className="text-[13.5px] leading-snug" style={{ color: step.status === "pending" ? "var(--text-faint)" : "var(--text)" }}>
@@ -484,11 +510,12 @@ export function AgentPanel({
                           <p className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>
                             {KIND_LABEL[step.kind] ?? step.kind}
                             {step.status === "running" && !outcome && <span className="shimmer-text"> · in progress…</span>}
+                            {isDeferred && <span> · waiting</span>}
                           </p>
                         )}
                         {outcome && (
                           <p className="mt-0.5 text-[11.5px] leading-snug" style={{ color: verifiedEmpty ? "rgba(248,113,113,0.85)" : "var(--text-faint)" }}>
-                            {verifiedEmpty ? `Empty — ${outcome.note}` : outcome.note}
+                            {isDeferred ? `Waiting — ${outcome.note}` : verifiedEmpty ? `Empty — ${outcome.note}` : outcome.note}
                           </p>
                         )}
                       </div>
@@ -578,22 +605,40 @@ export function AgentPanel({
                       : "No files were written in this run."}
                   </p>
                 )}
-                {files.map((file) => (
-                  <details key={file.path} className="group rounded-xl border" style={{ borderColor: "var(--border)" }}>
-                    <summary className="flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-[13px]">
-                      <IconFolder size={14} style={{ color: "var(--text-faint)" }} />
-                      <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" style={{ color: "var(--text)" }}>
-                        {file.path}
-                      </span>
-                      <span className="font-mono text-[10.5px]" style={{ color: "var(--text-faint)" }}>
-                        {file.size > 1024 ? `${(file.size / 1024).toFixed(1)}kb` : `${file.size}b`}
-                      </span>
-                    </summary>
-                    <pre className="max-h-48 overflow-auto border-t px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
-                      {file.preview}
-                    </pre>
-                  </details>
-                ))}
+                {files.map((file) => {
+                  const href = downloadHref(file);
+                  return (
+                    <div key={file.path} className="rounded-xl border" style={{ borderColor: "var(--border)" }}>
+                      <div className="flex items-center gap-2.5 px-3.5 py-2.5 text-[13px]">
+                        <IconFolder size={14} style={{ color: "var(--text-faint)" }} />
+                        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" style={{ color: "var(--text)" }}>
+                          {file.path}
+                        </span>
+                        <span className="font-mono text-[10.5px]" style={{ color: "var(--text-faint)" }}>
+                          {file.size > 1024 ? `${(file.size / 1024).toFixed(1)}kb` : `${file.size}b`}
+                        </span>
+                        {href && (
+                          <a
+                            href={href}
+                            download={file.path.split("/").pop()}
+                            className="shrink-0 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-white"
+                            style={{ background: "var(--accent)" }}
+                          >
+                            Download
+                          </a>
+                        )}
+                      </div>
+                      <details className="group">
+                        <summary className="cursor-pointer px-3.5 pb-2 text-[11.5px]" style={{ color: "var(--text-faint)" }}>
+                          Preview
+                        </summary>
+                        <pre className="max-h-48 overflow-auto border-t px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+                          {file.preview}
+                        </pre>
+                      </details>
+                    </div>
+                  );
+                })}
               </div>
             )}
 

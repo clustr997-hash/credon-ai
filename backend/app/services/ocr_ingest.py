@@ -96,6 +96,54 @@ def ocr_image_bytes(image_bytes: bytes) -> str:
     return ""
 
 
+def extract_images_from_pdf_bytes(
+    pdf_bytes: bytes,
+    max_images: int = 3,
+    min_width: int = 100,
+    min_height: int = 100,
+) -> list[dict[str, Any]]:
+    """Extract embedded raster images from a PDF, in page order.
+
+    Scanned/image-based PDFs store each page as one big embedded image,
+    so this is what makes those PDFs readable once a vision model can
+    describe the images. Tiny images (icons, logos, watermarks) are
+    skipped. Never raises — on any failure returns [].
+    """
+    images: list[dict[str, Any]] = []
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        for page_no, page in enumerate(reader.pages):
+            try:
+                embedded = page.images
+            except Exception:
+                continue
+            for item in embedded:
+                if len(images) >= max_images:
+                    return images
+                try:
+                    data = item.data
+                    pil = Image.open(io.BytesIO(data))
+                    width, height = pil.size
+                except Exception:
+                    continue
+                if width < min_width or height < min_height:
+                    continue
+                images.append(
+                    {
+                        "page": page_no,
+                        "name": getattr(item, "name", f"page{page_no + 1}-image"),
+                        "data": data,
+                        "width": width,
+                        "height": height,
+                    }
+                )
+    except Exception as e:
+        print(f"[OCR] PDF image extraction failed: {e}")
+    return images
+
+
 def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> dict[str, Any]:
     """Extract text from PDF. Text-extraction first, OCR fallback."""
     text = ""

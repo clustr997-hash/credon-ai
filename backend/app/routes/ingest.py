@@ -15,11 +15,79 @@ router = APIRouter()
 IngestResponse = dict[str, Any]
 
 
-def _extract_pdf_with_ocr_fallback(raw: bytes) -> tuple[dict[str, Any], bool, str | None]:
+def _describe_pdf_images_with_vision(raw: bytes, max_images: int = 3) -> dict[str, Any]:
+    """Describe a PDF's embedded images with the vision model.
+
+    Each embedded image is described once (``allow_synthesis``
+    off, so nothing is guessed) and the descriptions are joined as
+    ``[Page N image: name]`` blocks — the format the chat summary
+    parser consumes. Returns ``{"text", "attempted", "method",
+    "warning"}``. Called when no text could be extracted at all
+    (scanned/image PDFs) AND when text exists but the PDF also has
+    embedded images, so diagrams in a text PDF become readable too
+    (max 3 images per PDF, bounding the vision cost).
+    """
+    from app.services.ocr_ingest import extract_images_from_pdf_bytes
+
+    images = extract_images_from_pdf_bytes(raw, max_images=max_images)
+    if not images:
+        return {"text": "", "attempted": False, "method": "", "warning": ""}
+    parts: list[str] = []
+    method = ""
+    warning = ""
+    for img in images:
+        vision = describe_image_bytes(
+            img["data"],
+            prompt=(
+                "Describe everything visible in this scanned document page in detail. "
+                "Transcribe all readable text exactly, then describe any diagrams, "
+                "tables, handwriting, or other visual content."
+            ),
+            allow_synthesis=False,
+        )
+        if vision.get("description", "").strip():
+            parts.append(
+                f"[Page {img['page'] + 1} image: {img['name']}]\n{vision['description'].strip()}"
+            )
+            method = vision.get("method", "")
+        elif vision.get("warning"):
+            warning = vision["warning"]
+    return {
+        "text": "\n\n".join(parts),
+        "attempted": True,
+        "method": method,
+        "warning": warning,
+    }
+
+
+def _with_image_descriptions(
+    parsed: dict[str, Any], raw: bytes, ocr_attempted: bool, ocr_error: str | None
+) -> tuple[dict[str, Any], bool, str | None, dict[str, Any] | None]:
+    """Append vision descriptions of a text PDF's embedded images.
+
+    The text is the content; the image descriptions join it as
+    ``[Page N image: name]`` blocks so diagrams become readable and
+    retrievable. Returns vision_info only when descriptions were
+    actually produced (so callers can surface them); otherwise the
+    text-only result, unchanged.
+    """
+    vision = _describe_pdf_images_with_vision(raw)
+    if not vision["text"].strip():
+        return parsed, ocr_attempted, ocr_error, None
+    merged = {
+        "text": parsed["text"] + "\n\n" + vision["text"],
+        "method": parsed["method"],
+        "chars": len(parsed["text"]) + 2 + len(vision["text"]),
+    }
+    return merged, ocr_attempted, ocr_error, vision
+
+
+def _extract_pdf_with_ocr_fallback(raw: bytes) -> tuple[dict[str, Any], bool, str | None, dict[str, Any] | None]:
     """Extract PDF text, with OCR as a fallback when the flag is ON.
 
-    Returns ``(parsed, ocr_attempted, ocr_error)`` where ``parsed`` has the
-    usual ``{"text", "method", "chars"}`` shape.
+    Returns ``(parsed, ocr_attempted, ocr_error, vision_info)`` where
+    ``parsed`` has the usual ``{"text", "method", "chars"}`` shape and
+    ``vision_info`` is None unless the vision path was attempted.
 
     Flag OFF: exactly today's behaviour — ``extract_text_from_pdf_bytes``
     as before (on the Render native image the Tesseract step inside it is
@@ -30,20 +98,44 @@ def _extract_pdf_with_ocr_fallback(raw: bytes) -> tuple[dict[str, Any], bool, st
     Flag ON + ``ocr_space`` engine: text-only extraction first, then the
     OCR.space cloud client; its text flows into the same ``parsed`` shape
     so callers store it exactly like extracted text.
+
+    When no text exists at all, embedded images are described with the
+    vision model (Groq qwen3.8-27b when a key is configured) and the
+    descriptions become the content with method ``pdf_vision``.
     """
     if ocr_client.is_ocr_enabled() and ocr_client.ocr_engine_name() == "ocr_space":
         parsed = ocr_client.extract_pdf_text_only(raw)
         if parsed["text"]:
-            return parsed, False, None
+            return _with_image_descriptions(parsed, raw, False, None)
         result = ocr_client.ocr_pdf(raw)
         if result["text"].strip():
             return (
                 {"text": result["text"], "method": "pdf_ocr_space", "chars": len(result["text"])},
                 True,
                 None,
+                None,
             )
-        return parsed, True, result.get("error")
-    return extract_text_from_pdf_bytes(raw), False, None
+        vision = _describe_pdf_images_with_vision(raw)
+        if vision["text"].strip():
+            return (
+                {"text": vision["text"], "method": "pdf_vision", "chars": len(vision["text"])},
+                True,
+                result.get("error"),
+                vision,
+            )
+        return parsed, True, result.get("error"), vision if vision["attempted"] else None
+    parsed = extract_text_from_pdf_bytes(raw)
+    if parsed["text"]:
+        return _with_image_descriptions(parsed, raw, False, None)
+    vision = _describe_pdf_images_with_vision(raw)
+    if vision["text"].strip():
+        return (
+            {"text": vision["text"], "method": "pdf_vision", "chars": len(vision["text"])},
+            False,
+            None,
+            vision,
+        )
+    return parsed, False, None, vision if vision["attempted"] else None
 
 
 def _ocr_failure_note(ocr_attempted: bool, ocr_error: str | None) -> str:
@@ -51,6 +143,17 @@ def _ocr_failure_note(ocr_attempted: bool, ocr_error: str | None) -> str:
     if not ocr_attempted:
         return ""
     detail = f" OCR was attempted but found no readable text.{f' ({ocr_error})' if ocr_error else ''}"
+    return detail
+
+
+def _vision_failure_note(vision_info: dict[str, Any] | None) -> str:
+    """Extra honest detail for the failure message when vision was tried."""
+    if not vision_info or not vision_info.get("attempted"):
+        return ""
+    warning = (vision_info.get("warning") or "").strip()
+    detail = " The images inside it were also sent to the vision model, but no description came back."
+    if warning:
+        detail += f" ({warning})"
     return detail
 
 
@@ -93,7 +196,7 @@ async def ingest_pdf(
     semester: str = Form(""),
 ) -> IngestResponse:
     raw = await file.read()
-    parsed, ocr_attempted, ocr_error = _extract_pdf_with_ocr_fallback(raw)
+    parsed, ocr_attempted, ocr_error, vision_info = _extract_pdf_with_ocr_fallback(raw)
     parsed_tags = [tag.strip().lower() for tag in tags.split(",") if tag.strip()]
     normalized_source_type = source_type.strip().lower() or "pdf"
 
@@ -103,11 +206,12 @@ async def ingest_pdf(
         # Tesseract OCR binary on the free tier), and pretending otherwise
         # pollutes retrieval with fake content. When the OCR flag is on and
         # OCR was attempted, say so — the failure is still honest, just
-        # with more information about what was tried.
+        # with more information about what was tried. Same for vision.
         message = (
             f"No readable text could be extracted from {file.filename or 'document.pdf'}. "
             "It is probably a scanned or image-based file — try a text-based PDF."
             f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
+            f"{_vision_failure_note(vision_info)}"
         )
         return {
             "ok": False,
@@ -140,6 +244,11 @@ async def ingest_pdf(
         # OCR text when OCR produced it (lets a later frontend change feed
         # it into the chat's document_context); "" for plain text PDFs.
         "ocr_text": parsed["text"] if parsed["method"].startswith("pdf_ocr") else "",
+        # Vision descriptions of embedded images, when the vision path
+        # produced them — the whole text for image-only PDFs, just the
+        # image blocks for text PDFs with diagrams.
+        "vision_text": (vision_info or {}).get("text", "") if vision_info else "",
+        "vision_method": (vision_info or {}).get("method", "") if vision_info else "",
         "chars": parsed["chars"],
         **stats,
     }
@@ -215,6 +324,7 @@ async def ingest_image(
         f"No readable text could be extracted from {file.filename or 'image'}. "
         "Text extraction from images needs Tesseract OCR, which is not installed on this deployment."
         f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
+        f"{_vision_failure_note({'attempted': True, 'warning': vision.get('warning', ''), 'method': vision.get('method', '')} if vision.get('warning') else None)}"
     )
     return {
         "ok": False,
@@ -315,13 +425,14 @@ async def ingest_pdf_academic(
 ) -> IngestResponse:
     """Ingest PDF with academic metadata — subject, tags, source type."""
     raw = await file.read()
-    parsed, ocr_attempted, ocr_error = _extract_pdf_with_ocr_fallback(raw)
+    parsed, ocr_attempted, ocr_error, vision_info = _extract_pdf_with_ocr_fallback(raw)
 
     if not parsed["text"]:
         message = (
             f"No readable text could be extracted from {file.filename or 'document.pdf'}. "
             "It is probably a scanned or image-based file — try a text-based PDF."
             f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
+            f"{_vision_failure_note(vision_info)}"
         )
         return {
             "ok": False,
@@ -352,6 +463,8 @@ async def ingest_pdf_academic(
         "document_id": document_id,
         "extract_method": parsed["method"],
         "ocr_text": parsed["text"] if parsed["method"].startswith("pdf_ocr") else "",
+        "vision_text": (vision_info or {}).get("text", "") if vision_info else "",
+        "vision_method": (vision_info or {}).get("method", "") if vision_info else "",
         "detected_subject": detected_subject,
         "source_type": source_type,
         "tags": tag_list,

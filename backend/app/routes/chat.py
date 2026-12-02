@@ -1014,6 +1014,11 @@ def _is_pdf_reference_query(query: str) -> bool:
         r"\b(pdf|document|file)\s*(uploaded|upload|above|shared)\b",
         r"\btell\s+me\s+about\s+this\s+pdf\b",
         r"\bsummarize\s+(this|the)\s+pdf\b",
+        # British spelling + "document/file", the form users actually
+        # type ("Summarise the attached document…"): without these the
+        # query falls through to web search for summarizer tools.
+        r"\bsummar(is|iz)e\s+(this|the|that|my|attached)\s+(pdf|document|file)\b",
+        r"\b(attached|uploaded)\s+(pdf|document|file)\b",
     ]
     return any(re.search(pattern, q) for pattern in patterns)
 
@@ -1135,22 +1140,456 @@ def _unreadable_document_reply(note: dict[str, str], target_language: str) -> st
     if note["kind"] == "image":
         if target_language == "hinglish":
             return (
-                f"Main aapki image **{name}** yahan dekh sakta hoon, lekin main pictures padh nahi sakta — "
-                "mere paas abhi koi vision model nahi hai. Image ke baare mein kya jaanna hai, ye batao, ya text wali file upload karo."
+                f"Main aapki image **{name}** yahan dekh sakta hoon, lekin main ise abhi padh nahi paaya — "
+                "vision service ne iska description nahi diya. Dobara upload karke dekho, ya batao image ke baare mein kya jaanna hai."
             )
         return (
-            f"I can see your image **{name}** here, but I can't read pictures yet — "
-            "I don't have a vision model on this setup. Tell me what you want to know about it, or upload a text file instead."
+            f"I can see your image **{name}** here, but I couldn't read this image just now — "
+            "the vision service didn't return a description. Try re-uploading it, or tell me what you want to know about it."
         )
     if target_language == "hinglish":
         return (
             f"**{name}** attach hui hai, lekin usmein se koi readable text nahi mila — "
-            "yeh shayad scanned ya image-based PDF hai. Text-based PDF upload karo to main uske questions ke answers de sakta hoon."
+            "yeh shayad scanned ya image-based PDF hai. Ise padhne ke liye scanned files ke liye "
+            "text extraction (OCR) chahiye. Tab tak text-based PDF upload karo to main uske questions ke answers de sakta hoon."
         )
     return (
         f"**{name}** is attached, but I couldn't read any text from it — "
-        "it's probably a scanned or image-based PDF. Upload a text-based PDF and I'll answer its questions right away."
+        "it's probably a scanned or image-based PDF. Reading it needs text extraction (OCR) for scanned files. "
+        "Until that is switched on, upload a text-based PDF and I'll answer its questions right away."
     )
+
+
+# ── attached-document summary ─────────────────────────────────────
+# "Summarise the attached document and list its key points" is a pure
+# document question, but it matched NEITHER the bare-instruction branch
+# (_is_document_task: "Answers", "Solve them") NOR the PDF-reference
+# gate (_is_pdf_reference_query: American "summarize … pdf" only), so
+# the general path searched the verbatim query on the web and returned
+# AI-summarizer tool pages (paraphraser.io, scribbr) as sources 2-3+.
+# Worse, the model prompt truncates every source snippet to 600 chars
+# (generation_v2._build_messages), so of the up-to-12000 chars the
+# frontend sends, the model saw only the document's first 600 — the web
+# snippets supplied 5x more text than the document itself. This branch
+# answers a summary request FROM the document only: no web search, no
+# model call, full text used. Deterministic extractive summary on
+# purpose — it works when no model key is live, and it cannot dilute
+# the document with web results.
+
+_DOCUMENT_SUMMARY_PATTERNS = [
+    # "summarise/summarize the attached document", "summarize this pdf"
+    r"\bsummar(is|iz)(e|ing|ation)?\b.{0,40}\b(attached|this|the|my|uploaded)\b.{0,20}\b(document|pdf|file|paper|notes?)\b",
+    # "summarise this", "summarize it" (refers to the attached file)
+    r"\bsummar(is|iz)(e|ing)?\b.{0,25}\b(this|that|it)\b",
+    # "key points / main points / overview of the attached document"
+    r"\b(summary|key points|main points|takeaways|overview)\b.{0,40}\b(attached|this|the|my|uploaded)\b.{0,20}\b(document|pdf|file|paper|notes?)\b",
+    # "what is in / describe / explain the attached document"
+    r"\b(what('s| is) in|describe|explain|tell me about)\b.{0,30}\b(attached|this|the|my|uploaded)\b.{0,20}\b(document|pdf|file|paper)\b",
+]
+
+
+def _is_document_summary_request(query: str) -> bool:
+    """True when the question is ABOUT the attached file itself — a
+    summary / key-points / describe ask — rather than a question that
+    merely uses the file as context. The caller only runs this branch
+    when a document is actually attached, so a bare "summarise this"
+    can only refer to the file."""
+    q = query.strip().lower()
+    return any(re.search(p, q) for p in _DOCUMENT_SUMMARY_PATTERNS)
+
+
+# "Make a PDF" — a real document file, never a URL in text. Plain chat
+# used to have no handler for this: the model improvised (a DIY fpdf
+# script, or prose about the PDF format) and no file was ever
+# delivered. The handler in chat_stream() detects the intent and
+# generates a structured document PDF into the agent workspace.
+_MAKE_PDF_RE = re.compile(
+    r"\b(make|create|generate|give me|build|download|prepare|write)\b.{0,60}\b(pdf|cheat[- ]?sheet|quiz)\b",
+    re.I,
+)
+
+
+def _is_make_pdf_request(query: str) -> bool:
+    """True when the user asks Credon to produce a PDF document.
+
+    "Export this chat as PDF" is excluded — that is the transcript
+    export, already served by the downloads modal.
+    """
+    q = query.strip().lower()
+    if "export" in q and ("chat" in q or "conversation" in q):
+        return False
+    return bool(_MAKE_PDF_RE.search(q))
+
+
+def _pdf_request_topic(query: str) -> str:
+    """The document topic of a "make a PDF" request, with the action
+    and format words stripped: "Make a PDF cheat-sheet on
+    Photosynthesis" -> "Photosynthesis". Empty when no topic was
+    given ("make pdf"), so the caller can ask for one instead of
+    generating garbage."""
+    q = query.strip()
+    q = re.sub(r"(?i)^\s*(please\s+)?(make|create|generate|give\s+me|build|download|prepare|write)\s+", "", q)
+    q = re.sub(r"(?i)\b(a|an|the)\s+(pdf|cheat[- ]?sheet|quiz|notes?)\b", "", q)
+    q = re.sub(r"(?i)\b(pdf|cheat[- ]?sheet|quiz|notes?)\b", "", q)
+    q = re.sub(r"(?i)^\s*(on|of|about|for|as)\s+", "", q)
+    q = re.sub(r"(?i)\s+(for me|please)\s*$", "", q)
+    q = re.sub(r"\s+", " ", q)
+    q = re.sub(r"[?.!]+$", "", q).strip(" \t-–—:")
+    q = q.strip()[:80]
+    # A dangling reference ("make a pdf of that") is not a topic — the
+    # caller asks for one instead of generating garbage.
+    if q.lower() in {"that", "this", "it", "them", "those", "these", "one"}:
+        return ""
+    return q
+
+
+_SUMMARY_STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "for",
+    "with", "by", "at", "from", "as", "is", "are", "was", "were", "be",
+    "been", "being", "it", "its", "this", "that", "these", "those",
+    "which", "what", "when", "where", "who", "whom", "how", "why",
+    "can", "could", "will", "would", "should", "may", "might", "must",
+    "have", "has", "had", "do", "does", "did", "not", "no", "yes",
+    "if", "then", "than", "so", "such", "into", "over", "under",
+    "between", "through", "during", "before", "after", "about",
+    "also", "more", "most", "other", "some", "any", "all", "each",
+    "one", "two", "per", "via", "using", "used", "use",
+}
+
+
+_PAGE_MARK_RE = re.compile(r"^\[Page\s+(\d+)\s*(?:image:\s*([^\]]+))?\]\s*(.*)$")
+_HEADING_NUMBER_RE = re.compile(r"^\d+[\.)]\s+\S")
+_HEADING_WORD_RE = re.compile(r"^(chapter|section|part)\s+\d+", re.IGNORECASE)
+
+
+_KNOWN_SECTION_WORDS = {
+    "introduction", "background", "methods", "methodology", "results",
+    "discussion", "conclusion", "summary", "overview", "references",
+    "appendix", "abstract", "objective", "objectives", "procedure",
+    "observations", "analysis", "findings", "recommendations",
+}
+
+
+def _looks_like_heading(line: str) -> bool:
+    """A section heading, not a sentence: short, no sentence-ending
+    punctuation, numbered ("1. Introduction"), a Chapter/Section
+    label, ALL CAPS, or Title Case. Extracted PDF text loses font
+    size/weight, so this is heuristic — a false heading only mislabels
+    a citation, never content."""
+    s = line.strip()
+    if not s or len(s) > 80 or len(s) < 3:
+        return False
+    if s[-1] in ".?!":
+        return False
+    if s.lower().rstrip(":") in _KNOWN_SECTION_WORDS:
+        return True
+    if _HEADING_NUMBER_RE.match(s) or _HEADING_WORD_RE.match(s):
+        return True
+    words = s.split()
+    if len(words) > 8:
+        return False
+    if s.isupper() and len(words) >= 2:
+        return True
+    capped = sum(1 for w in words if w[:1].isupper())
+    return capped >= max(2, (len(words) * 3 + 3) // 4)
+
+
+def _split_line_sentences(line: str, min_len: int = 40, max_len: int = 500) -> list[str]:
+    """Split one extracted-text line into clean sentences. Long
+    unpunctuated lines (tables, lists) are hard-split near max_len so
+    a document with no sentence punctuation still yields usable
+    fragments instead of one giant dropped chunk."""
+    out: list[str] = []
+    for part in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])", line):
+        part = re.sub(r"\s+", " ", part).strip()
+        while len(part) > max_len:
+            cut = part.rfind(" ", 0, max_len)
+            cut = cut if cut > min_len else max_len
+            out.append(part[:cut].strip())
+            part = part[cut:].strip()
+        if len(part) >= min_len:
+            out.append(part)
+    return out
+
+
+def _parse_document(doc: str, min_len: int = 40, max_len: int = 500) -> dict[str, Any]:
+    """Split extracted document text into citable parts — the text
+    reader of the multi-tool summary.
+
+    The frontend's pdf.js extraction marks pages as "[Page N]" at the
+    start of each page's text, and the ingest vision path marks
+    described images as "[Page N image: name]" followed by the
+    description — both markers survive into document_context, so every
+    sentence keeps its page and its section (from detected headings).
+    A "The user shared this page…" tail is link context, not the
+    document, and is skipped. Returns {"filename", "sentences",
+    "headings", "images"} where each sentence is {"text", "page",
+    "section", "is_image"} and each heading is {"name", "page"}.
+    """
+    parsed: dict[str, Any] = {"filename": "", "sentences": [], "headings": [], "images": []}
+    text = (doc or "").strip()
+    if not text:
+        return parsed
+    # A "[Page N]" marker belongs at a line start (that is how the
+    # frontend emits it); force it there so a mid-line marker still
+    # starts a new page instead of being swallowed into a sentence.
+    text = re.sub(r"(?<!\n)\[Page\s+(\d+)", r"\n[Page \1", text)
+    page: int | None = None
+    section: str | None = None
+    image: dict[str, Any] | None = None  # current "[Page N image: name]" block
+    seen: set[str] = set()
+    first_line = True
+
+    def _add(line: str, is_image: bool, sect: str | None) -> None:
+        for s in _split_line_sentences(line, min_len, max_len):
+            # Skip fragments dominated by digits/symbols (page numbers,
+            # table debris) — they never carry a key point.
+            if len(re.findall(r"[^a-zA-Z0-9\s\.,:\-\(\)\[\]/%]", s)) > len(s) * 0.2:
+                continue
+            key = s.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            parsed["sentences"].append(
+                {"text": s, "page": page, "section": sect, "is_image": is_image}
+            )
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if first_line and line.startswith("Document:") and len(line) < 200:
+            parsed["filename"] = line[len("Document:"):].strip()
+            first_line = False
+            continue
+        first_line = False
+        if line.startswith("[Document truncated"):
+            continue
+        if line.startswith("The user shared this page ("):
+            # Link context appended after the document — not the file.
+            break
+        m = _PAGE_MARK_RE.match(line)
+        if m:
+            page = int(m.group(1))
+            image = None
+            if m.group(2):
+                image = {"page": page, "name": m.group(2).strip(), "description": ""}
+                parsed["images"].append(image)
+            line = (m.group(3) or "").strip()
+            if not line:
+                continue
+        if image is not None:
+            image["description"] = (image["description"] + " " + line).strip()
+            _add(line, True, f"Image: {image['name']}")
+            continue
+        line = re.sub(r"^\s*(?:[-•*]|\d+[.)])\s*", "", line)
+        if _looks_like_heading(line):
+            section = line.strip().rstrip(":")
+            parsed["headings"].append({"name": section, "page": page})
+            continue
+        _add(line, False, section)
+    return parsed
+
+
+def _document_sentences(doc: str, min_len: int = 40, max_len: int = 500) -> list[str]:
+    """Plain sentence texts of the document (no metadata). Kept for
+    callers that only need the text; _summarise_document uses
+    _parse_document for citable parts."""
+    return [s["text"] for s in _parse_document(doc, min_len, max_len)["sentences"]]
+
+
+def _sentence_citation(s: dict[str, Any]) -> str:
+    """A citation into the document itself — its own page and section,
+    never a web URL. "" when neither is known."""
+    bits: list[str] = []
+    if s.get("page") is not None:
+        bits.append(f"p. {s['page']}")
+    if s.get("section"):
+        bits.append(f"§ {s['section']}")
+    return f"({', '.join(bits)})" if bits else ""
+
+
+def _cite_text(text: str, s: dict[str, Any]) -> str:
+    cit = _sentence_citation(s)
+    if not cit:
+        return text
+    if text.endswith("."):
+        return text[:-1] + f" {cit}."
+    return f"{text} {cit}"
+
+
+def _document_summary_intent(query: str) -> str:
+    """What the user actually asked for — the chat intent of the
+    multi-tool summary. "summary" (default), "key_points" (only
+    asked for the points), or "describe" (what is in this file)."""
+    q = (query or "").strip().lower()
+    has_summary_verb = bool(re.search(r"\bsummar(is|iz)(e|ing|ation)?\b|\boverview\b", q))
+    has_key_points = bool(re.search(r"\b(key|main|important)\s+points?\b|\btakeaways?\b", q))
+    has_describe = bool(re.search(r"\bwhat('s| is) in\b|\bdescribe\b|\bexplain\b|\btell me about\b", q))
+    if has_summary_verb or (not has_key_points and not has_describe):
+        return "summary"
+    if has_key_points:
+        return "key_points"
+    return "describe"
+
+
+def _summarise_document(doc: str, target_language: str, query: str = "") -> str:
+    """Multi-tool summary of the attached document's own text — no web
+    search, no model call, full text used (not the first 600 chars the
+    model prompt would see):
+
+    - text reader: _parse_document splits the extracted text into
+      sentences, keeping each sentence's page ([Page N] markers from
+      the frontend) and section (detected headings);
+    - image reader: "[Page N image: name]" blocks (ingest vision
+      descriptions) are parsed as image entries and their description
+      sentences join the pool, cited as image content;
+    - relations/patterns: repeated concepts (term frequency), the
+      document's structure (headings in order), and how sections
+      connect (terms each section picks up from the previous one);
+    - chat intent: _document_summary_intent shapes which part leads.
+
+    Every summary sentence and key point carries a citation into the
+    document itself (p. N, § Section) — never a web URL. Returns ""
+    only when the document has no usable text at all."""
+    parsed = _parse_document(doc)
+    sentences = parsed["sentences"]
+    if not sentences:
+        # No sentence-shaped text (short fragments, lists, tables):
+        # fall back to raw chunks so the answer still comes from the
+        # document instead of falling through to web search.
+        flat = re.sub(r"\s+", " ", (doc or "").strip())
+        if not flat:
+            return ""
+        chunks = [flat[i:i + 500].strip() for i in range(0, min(len(flat), 2000), 500)]
+        sentences = [
+            {"text": c, "page": None, "section": None, "is_image": False}
+            for c in chunks if len(c) >= 10
+        ]
+        if not sentences:
+            return ""
+    filename = parsed["filename"]
+    name_bit = f" **{filename}**" if filename else " your attached document"
+    if len(sentences) == 1:
+        single = sentences[0]
+        intro = (
+            f"Here is what{name_bit} says:\n\n"
+            if target_language != "hinglish"
+            else f"Aapke attached document{name_bit} mein yeh likha hai:\n\n"
+        )
+        return f"{intro}{_cite_text(single['text'], single)}"
+
+    # Term frequency over content words — the relations layer.
+    freq: dict[str, int] = {}
+    first_seen: dict[str, int] = {}
+    for idx, s in enumerate(sentences):
+        for w in re.findall(r"[a-z]{4,}", s["text"].lower()):
+            if w not in _SUMMARY_STOPWORDS:
+                freq[w] = freq.get(w, 0) + 1
+                first_seen.setdefault(w, idx)
+    top_terms = sorted(freq, key=lambda w: (-freq[w], first_seen[w]))[:8]
+
+    def _score(s: dict[str, Any], idx: int) -> float:
+        words = [w for w in re.findall(r"[a-z]{4,}", s["text"].lower()) if w not in _SUMMARY_STOPWORDS]
+        if not words:
+            return 0.0
+        score = sum(freq.get(w, 0) for w in words) / (len(words) ** 0.5)
+        if idx < 3:
+            score *= 1.15  # the lead usually states the topic
+        return score
+
+    scored = sorted(
+        ((_score(s, idx), idx, s) for idx, s in enumerate(sentences)),
+        key=lambda t: -t[0],
+    )
+    if not scored or scored[0][0] <= 0:
+        scored = [(1.0, idx, s) for idx, s in enumerate(sentences)]
+    ranked = scored
+    summary_idx = {idx for _, idx, _ in ranked[:3]}
+    summary = [s for idx, s in enumerate(sentences) if idx in summary_idx]
+    key_points = [s for _, idx, s in ranked[3:9] if idx not in summary_idx]
+    key_points.sort(key=lambda s: sentences.index(s))
+
+    # Structure: headings in document order, with pages when known.
+    structure = ""
+    if parsed["headings"]:
+        items = []
+        for h in parsed["headings"]:
+            items.append(f"{h['name']}" + (f" (p. {h['page']})" if h.get("page") is not None else ""))
+        structure = "\n".join(f"{i + 1}. {item}" for i, item in enumerate(items))
+
+    # Key concepts: the most repeated content terms.
+    concepts = ", ".join(top_terms) if top_terms else ""
+
+    # How the sections connect: terms each section picks up from the
+    # previous section with sentences — derived, never invented.
+    connections: list[str] = []
+    sections_in_order: list[str] = []
+    for s in sentences:
+        sect = s.get("section")
+        if sect and sect not in sections_in_order and not s.get("is_image"):
+            sections_in_order.append(sect)
+    for prev, cur in zip(sections_in_order, sections_in_order[1:]):
+        prev_terms = {
+            w for s in sentences if s.get("section") == prev
+            for w in re.findall(r"[a-z]{4,}", s["text"].lower())
+            if w in set(top_terms)
+        }
+        cur_terms = {
+            w for s in sentences if s.get("section") == cur
+            for w in re.findall(r"[a-z]{4,}", s["text"].lower())
+            if w in set(top_terms)
+        }
+        shared = sorted(prev_terms & cur_terms)[:4]
+        if shared:
+            connections.append(f"§ {cur} picks up {', '.join(shared)} from § {prev}")
+    connections_text = "; ".join(connections)
+
+    # Images in the document (vision descriptions, when supplied).
+    images_text = ""
+    if parsed["images"]:
+        bits = []
+        for img in parsed["images"]:
+            desc = (img.get("description") or "").strip()
+            first = desc.split(".")[0].strip()
+            bits.append(
+                f"- p. {img['page']}, {img['name']}: {first}." if first else f"- p. {img['page']}, {img['name']}"
+            )
+        images_text = "\n".join(bits)
+
+    intent = _document_summary_intent(query)
+    if target_language == "hinglish":
+        intro = f"Aapke attached document{name_bit} ka summary:"
+        summary_body = " ".join(_cite_text(s["text"], s) for s in summary)
+        points_body = "\n".join(f"- {_cite_text(s['text'], s)}" for s in key_points)
+        parts: list[tuple[str, str]] = [
+            ("**Summary**", summary_body),
+            ("**Key points**", points_body),
+        ]
+    else:
+        intro = f"Here is a summary of{name_bit}:"
+        summary_body = " ".join(_cite_text(s["text"], s) for s in summary)
+        points_body = "\n".join(f"- {_cite_text(s['text'], s)}" for s in key_points)
+        parts = [
+            ("**Summary**", summary_body),
+            ("**Key points**", points_body),
+        ]
+    # Empty bodies are dropped at the join below.
+    if intent == "key_points":
+        parts = list(reversed(parts))
+    if structure:
+        if intent == "describe":
+            parts.insert(0, ("**What's in this document**", structure))
+        else:
+            parts.append(("**Structure**", structure))
+    if concepts:
+        parts.append(("**Key concepts**", concepts))
+    if connections_text:
+        parts.append(("**How the sections connect**", connections_text))
+    if images_text:
+        parts.append(("**Images in the document**", images_text))
+    lines = [intro] + [f"{head}\n{body}" for head, body in parts if body.strip()]
+    return "\n\n".join(lines)
 
 
 def _extract_document_questions(doc: str) -> list[dict[str, str]]:
@@ -1608,6 +2047,49 @@ def chat(payload: ChatRequest) -> ChatResponse:
                     "routing": {"selected_route": "csv_skill", "reason": "attached_csv_summarised_from_file", "score": 1.0},
                     "suggested_skill": csv_hint,
                 },
+            )
+
+    # ── attached document: summary request ──
+    # A pure document-summary question ("Summarise the attached
+    # document and list its key points") must be answered FROM the file
+    # and must never consult web search: the general path below searches
+    # the verbatim query and returns summarizer-tool pages, which then
+    # dilute the document in the prompt. Placed after the CSV branch so
+    # a CSV still gets real column stats, and before the follow-up
+    # branch so the file — not the previous turn — is the source.
+    # No model call either: the extractive summary uses the full
+    # document text, which the model prompt would truncate to 600 chars.
+    if doc and _is_document_summary_request(cleaned_query):
+        unreadable = _document_unreadable_note(doc)
+        if unreadable:
+            reply = _unreadable_document_reply(unreadable, target_language)
+            save_message(payload.user_id, payload.session_id, "assistant", reply)
+            elapsed = int((perf_counter() - start) * 1000)
+            return ChatResponse(
+                answer=reply,
+                language=target_language,
+                confidence="low",
+                sources=[Source(title="Attached document", url="")],
+                images=[],
+                suggestions=[],
+                thinking="",
+                latency_ms=elapsed,
+                metadata={"routing": {"selected_route": "document_unreadable", "reason": "attached_file_has_no_readable_text", "score": 1.0}},
+            )
+        summary = _summarise_document(doc, target_language, cleaned_query)
+        if summary:
+            save_message(payload.user_id, payload.session_id, "assistant", summary)
+            elapsed = int((perf_counter() - start) * 1000)
+            return ChatResponse(
+                answer=summary,
+                language=target_language,
+                confidence="high",
+                sources=[Source(title="Attached document", url="")],
+                images=[],
+                suggestions=["Explain one key point in more detail", "What questions could come from this document?"],
+                thinking="",
+                latency_ms=elapsed,
+                metadata={"routing": {"selected_route": "document_summary", "reason": "summary_built_from_attached_document", "score": 1.0}},
             )
 
     if followup_mode and reply_context and not _is_pdf_reference_query(cleaned_query):
@@ -2153,6 +2635,200 @@ def chat_stream(payload: ChatRequest):
                 yield f"data: {_json.dumps({'type': 'done', 'confidence': 'low', 'sources': src_payload, 'images': [], 'suggestions': [], 'thinking': '', 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'document_task', 'reason': 'answer_questions_in_attached_document', 'score': 1.0}}})}\n\n"
 
             return StreamingResponse(_doc_task_events(), media_type="text/event-stream")
+        # ── attached document: summary request (same branch as the
+        # non-stream handler) ──
+        # A pure document-summary question is answered FROM the file
+        # only: no web search (the verbatim query returns summarizer
+        # tool pages) and no model call (the prompt would truncate the
+        # document to 600 chars). The unreadable case is already
+        # handled above when the query mentions the file; the bare
+        # "summarise this" form is covered here.
+        if _is_document_summary_request(cleaned_query):
+            unreadable = _document_unreadable_note(doc)
+            reply = (
+                _unreadable_document_reply(unreadable, target_language)
+                if unreadable
+                else _summarise_document(doc, target_language, cleaned_query)
+            )
+            if reply:
+                src_payload = _source_payload([_document_source(doc)])
+                save_message(payload.user_id, payload.session_id, "assistant", reply)
+                elapsed = int((perf_counter() - start) * 1000)
+                route = "document_unreadable" if unreadable else "document_summary"
+
+                def _doc_summary_events(reply=reply, src_payload=src_payload, elapsed=elapsed, route=route):
+                    yield f"data: {_json.dumps({'type': 'sources', 'sources': src_payload, 'confidence': 'high' if route == 'document_summary' else 'low', 'images': []})}\n\n"
+                    yield f"data: {_json.dumps({'type': 'token', 'content': reply})}\n\n"
+                    yield f"data: {_json.dumps({'type': 'done', 'confidence': 'high' if route == 'document_summary' else 'low', 'sources': src_payload, 'images': [], 'suggestions': [], 'thinking': '', 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': route, 'reason': 'summary_built_from_attached_document' if route == 'document_summary' else 'attached_file_has_no_readable_text', 'score': 1.0}}})}\n\n"
+
+                return StreamingResponse(_doc_summary_events(), media_type="text/event-stream")
+
+# ── "make a PDF" — a real document file, never a URL in text ──
+    # Plain chat had no handler for this: the model improvised (a DIY
+    # fpdf script, or prose about the PDF format) and no file was ever
+    # delivered. Detect the intent here, generate a structured document
+    # PDF into the agent workspace, and deliver it as a file
+    # attachment. Placed after the document branches so a summary ask
+    # keeps its dedicated path, and before the general model path.
+    if _is_make_pdf_request(cleaned_query):
+        from app.routes.agent import (
+            _extract_exam_structured,
+            _extract_json,
+            _file_download_url,
+            _workspace,
+        )
+        from app.services.doc_generator import (
+            generate_cheat_sheet_pdf,
+            generate_notes_pdf,
+            generate_pyq_pdf,
+        )
+
+        q_lower = cleaned_query.lower()
+        kind = "quiz" if "quiz" in q_lower else ("cheat" if "cheat" in q_lower else "notes")
+        topic = _pdf_request_topic(cleaned_query)
+        doc_text = doc  # attached document text ("" when none attached)
+
+        def _pdf_reply_events(
+            answer: str,
+            file_infos: list[dict[str, Any]],
+            srcs: list[dict[str, Any]],
+            route: str,
+            confidence: str = "high",
+        ):
+            src_payload = _source_payload(srcs)
+            save_message(
+                payload.user_id,
+                payload.session_id,
+                "assistant",
+                answer,
+                confidence=cast(Literal["high", "medium", "low"], confidence),
+                sources=src_payload,
+                metadata={"routing": {"selected_route": route, "reason": "make_pdf_request", "score": 1.0}},
+            )
+            elapsed = int((perf_counter() - start) * 1000)
+
+            def _events(
+                answer=answer,
+                file_infos=file_infos,
+                src_payload=src_payload,
+                elapsed=elapsed,
+                route=route,
+                confidence=confidence,
+            ):
+                yield f"data: {_json.dumps({'type': 'token', 'content': answer})}\n\n"
+                for fi in file_infos:
+                    yield f"data: {_json.dumps({'type': 'file', 'file': fi})}\n\n"
+                yield f"data: {_json.dumps({'type': 'done', 'confidence': confidence, 'sources': src_payload, 'images': [], 'suggestions': [], 'thinking': '', 'latency_ms': elapsed, 'files': file_infos, 'metadata': {'routing': {'selected_route': route, 'reason': 'make_pdf_request', 'score': 1.0}}})}\n\n"
+
+            return StreamingResponse(_events(), media_type="text/event-stream")
+
+        if not topic:
+            reply = (
+                "What should the PDF be about? Tell me the topic and I'll make it — "
+                "for example, \"Make a PDF cheat-sheet on Photosynthesis\"."
+            )
+            return _pdf_reply_events(reply, [], [], "make_pdf_no_topic")
+
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", topic).strip("-")[:30] or "document"
+        if doc_text:
+            sources: list[dict[str, Any]] = [
+                {"title": "Attached document", "url": "", "snippet": doc_text[:6000], "source_type": "knowledge"}
+            ]
+            from_doc = True
+        else:
+            sources = retrieve_sources(topic, max_results=3 if kind != "notes" else 5) if payload.use_web else []
+            from_doc = False
+        doc_note = " I built it from the document you attached." if from_doc else ""
+        from datetime import datetime as _dt
+
+        file_infos: list[dict[str, Any]] = []
+        ws = _workspace(payload.user_id, payload.session_id)
+
+        def _write_pdf(name: str, pdf_bytes: bytes) -> dict[str, Any]:
+            (ws / name).write_bytes(pdf_bytes)
+            return {
+                "path": name,
+                "size": len(pdf_bytes),
+                "preview": f"[binary file, {len(pdf_bytes)} bytes]",
+                "download_url": _file_download_url(payload.user_id, payload.session_id, name),
+            }
+
+        if kind in ("cheat", "quiz"):
+            prompt = (
+                f"Create study material for: {topic}\n\n"
+                "Output ONLY valid JSON, no markdown fences, no other text:\n"
+                '{"cheat_sheet_points": ["8-12 short points"], '
+                '"quiz": [{"question": "...", "answer": "..."}]} with exactly 10 quiz items.\n'
+            )
+            if from_doc:
+                prompt += "Use ONLY the attached document as the source. Do not add facts from elsewhere.\n"
+            raw = generate_grounded_answer(prompt, sources, target_language, model=None, thinking="")
+            points: list[str] = []
+            quiz: list[dict[str, str]] = []
+            parsed = _extract_json(raw or "")
+            if isinstance(parsed, dict):
+                points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()][:15]
+                quiz = [
+                    {"question": str(item.get("question") or "").strip()[:400], "answer": str(item.get("answer") or "").strip()[:400]}
+                    for item in (parsed.get("quiz") or [])
+                    if isinstance(item, dict) and str(item.get("question") or "").strip()
+                ][:10]
+            if len(points) < 3 or (kind == "quiz" and len(quiz) < 5):
+                # Second chance: the model may have answered in markdown
+                # sections instead of JSON — the agent's extractor parses those.
+                points2, quiz2 = _extract_exam_structured(raw or "")
+                points = points or points2
+                quiz = quiz or quiz2
+            if len(points) >= 3 and (kind == "cheat" or len(quiz) >= 5):
+                sheet_bytes = generate_cheat_sheet_pdf(title=topic, points=points, subject="")
+                file_infos.append(_write_pdf(f"cheat-sheet-{slug}.pdf", sheet_bytes))
+                if kind == "quiz":
+                    quiz_bytes = generate_pyq_pdf(f"{topic} — Quiz", quiz, "")
+                    file_infos.append(_write_pdf(f"quiz-{slug}.pdf", quiz_bytes))
+                made = "a cheat-sheet and a quiz" if kind == "quiz" else "a cheat-sheet"
+                reply = f"Here's your PDF — {made} on {topic}.{doc_note} Tap the file below to download it."
+                return _pdf_reply_events(reply, file_infos, sources, "make_pdf")
+            if len(raw or "") >= 100:
+                # Structured extraction failed but the model did write
+                # usable content — deliver it as a notes PDF instead of
+                # failing outright.
+                pdf_bytes = generate_notes_pdf(
+                    title=f"Study Notes: {topic}",
+                    content=raw,
+                    subject="",
+                    metadata={"generated": _dt.now().strftime("%B %d, %Y")},
+                )
+                file_infos.append(_write_pdf(f"notes-{slug}.pdf", pdf_bytes))
+                reply = f"Here's your PDF — notes on {topic}.{doc_note} Tap the file below to download it."
+                return _pdf_reply_events(reply, file_infos, sources, "make_pdf")
+            reply = (
+                "I couldn't generate the PDF content just now — the model didn't return anything usable. "
+                "Please try again in a moment."
+            )
+            return _pdf_reply_events(reply, [], sources, "make_pdf_failed", confidence="low")
+
+        notes_prompt = (
+            f"Generate detailed study notes on: {topic}\n\n"
+            "Structure with Key Concepts, Important Points, Examples, Common Mistakes, Quick Revision, Practice Questions."
+        )
+        if from_doc:
+            notes_prompt += "\nUse ONLY the attached document as the source. Do not add facts from elsewhere."
+        notes = generate_grounded_answer(notes_prompt, sources, target_language, model=None, thinking="")
+        if not notes or len(notes) < 100:
+            reply = (
+                "I couldn't generate the PDF content just now — the model didn't return anything usable. "
+                "Please try again in a moment."
+            )
+            return _pdf_reply_events(reply, [], sources, "make_pdf_failed", confidence="low")
+        pdf_bytes = generate_notes_pdf(
+            title=f"Study Notes: {topic}",
+            content=notes,
+            subject="",
+            metadata={"generated": _dt.now().strftime("%B %d, %Y")},
+        )
+        file_infos.append(_write_pdf(f"notes-{slug}.pdf", pdf_bytes))
+        reply = f"Here's your PDF — study notes on {topic}.{doc_note} Tap the file below to download it."
+        return _pdf_reply_events(reply, file_infos, sources, "make_pdf")
 
     if followup_mode and reply_context and not _is_pdf_reference_query(cleaned_query):
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)

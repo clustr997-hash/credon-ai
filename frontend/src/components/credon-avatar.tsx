@@ -14,16 +14,24 @@ import { useEffect, useId, useState } from "react";
  * and warm blush cheeks. The logo mark itself (logo.tsx, header brand,
  * favicon) is untouched; this is the character, not the brand tile.
  *
- * TWO LOOKS: the cap and stylish hair. Swapnil asked for one hairstyle
- * first, then corrected it: keep the cap AND add one more look with
- * stylish hair — two looks total, switched from the Activity panel or
- * by chat ("wear the cap" / "wear stylish hair"). The picker shows ONE
- * avatar at a time (one large preview + two labeled buttons) — never a
- * row of avatar thumbnails; the 4-avatar row must never come back. The
- * hair is drawn as an overlay on the character, in the same SVG style
- * as the cap: a dark swept fringe with a flicked tuft, a sheen and a
- * crisp edge, sitting on top of the orange pot silhouette without
- * covering the eyes.
+ * TEN LOOKS, EIGHT STATES — all defined as DATA in
+ * credon-avatar-registry.tsx (see AVATAR_REGISTRY.md). This file
+ * renders whatever the registry says: it never hardcodes a look or a
+ * state. Looks: cap, stylish hair, headphones, glasses, hoodie,
+ * party, sleepy, wizard, shades, chef — each a distinct silhouette
+ * with its own colour, switched from the Activity panel or by chat
+ * ("wear the cap" / "wizard look" / …). The picker shows ONE avatar
+ * at a time (one large preview + labelled switch buttons) — never a
+ * row of avatar thumbnails; the 4-avatar row must never come back.
+ * States (reactions): idle, thinking, working, sleeping,
+ * celebrating, confused, sorry, happy — each a REAL animation (CSS
+ * class + animated eyes/extras), triggered by what Credon is doing:
+ * thinking while the model reasons, working at a laptop while a job
+ * runs, sleeping when the net is off, celebrating when a job
+ * completes, confused on failure, sorry when it can't do something.
+ * Pass `state` (resolved by the workspace via the registry's
+ * resolveAvatarState); `working`/`thinking` are kept as deprecated
+ * aliases that map to the working/thinking states.
  *
  * Pure layered SVG + CSS, no image files, no new dependencies, so it
  * loads instantly on a phone and stays crisp at every size (26px message
@@ -33,7 +41,10 @@ import { useEffect, useId, useState } from "react";
  * - Persistent animated presence: gentle idle bob + the eyes blink.
  * - Working scene instead of a spinner: while working, Credon lifts a
  *   touch and sits at a little laptop, typing — its little arms bob on
- *   the keyboard and the keys flash.
+ *   the keyboard and the keys flash — and its eyes drop to look down
+ *   at the screen, so the working state reads even at 26px. The whole
+ *   avatar pulses gently while a job runs and returns to the calm idle
+ *   bob (and the "Ready" status) the moment streaming stops.
  * - Acknowledgement: pass a changing `ackKey` (e.g. bump it when the user
  *   sends a message) and the avatar does a quick bounce/nod AND pops its
  *   own reaction bubble — a little white pop with Credon's own C-mark and
@@ -59,29 +70,23 @@ import { useEffect, useId, useState } from "react";
  *
  * Usage:
  *   <CredonAvatar size={28} />                              — calm, in a message
- *   <CredonAvatar size={28} working />                      — typing at laptop
- *   <CredonAvatar size={44} working />                      — header, live
+ *   <CredonAvatar size={44} state={avatarState} />          — header / panel, live (state from
+ *                                                              resolveAvatarState in the registry)
+ *   <CredonAvatar size={44} state="sleeping" />             — asleep, net off
  *   <CredonAvatar size={26} ackKey={ackKey} />              — reaction chip on a user message
  */
 
-/** Two looks: the cap and stylish hair. There used to be four
- * (classic / shades / headphones / cap); Swapnil asked for one
- * hairstyle, then corrected it to TWO — keep the cap and add stylish
- * hair. The other three are gone, and the picker never renders a row
- * of avatar thumbnails. */
-export type CredonLook = "cap" | "hair";
+import { CREDON_LOOKS, CREDON_STATES, isCredonLook } from "./credon-avatar-registry";
+import type { CredonLook, CredonState } from "./credon-avatar-registry";
 
-export const CREDON_LOOKS: { id: CredonLook; label: string; hint: string }[] = [
-  { id: "cap", label: "Cap", hint: "Credon's cap" },
-  { id: "hair", label: "Stylish hair", hint: "Credon's stylish hair" },
-];
+/** Looks and states live in the registry — this file re-exports them
+ * so existing import sites keep working. New code should import from
+ * credon-avatar-registry directly. */
+export { CREDON_LOOKS, isCredonLook };
+export type { CredonLook, CredonState };
 
 const LOOK_KEY = "credon-avatar-look";
 export const LOOK_CHANGED_EVENT = "credon-look-changed";
-
-export function isCredonLook(v: unknown): v is CredonLook {
-  return v === "cap" || v === "hair";
-}
 
 /** The saved look, or "cap" when nothing (or an old, retired look) is
  * stored — old saves migrate to the cap, so every CredonAvatar on
@@ -111,8 +116,11 @@ export function saveCredonLook(look: CredonLook) {
  * Short labels: the header line is 11.5px under a 44px avatar. When
  * Credon is streaming tokens the backend has stopped sending `status`
  * events, so `stage` is null — but tokens ARE being written, so that
- * reads as "Writing your answer…", never a generic "working". */
-export function credonStatusText(stage: string | null, streaming: boolean): string {
+ * reads as "Writing your answer…", never a generic "working". When
+ * the net is off and nothing is streaming, Credon is asleep — the
+ * status says so instead of "Ready". */
+export function credonStatusText(stage: string | null, streaming: boolean, online = true): string {
+  if (!streaming && !online) return "Sleeping — net is off";
   if (!streaming) return "Ready";
   switch (stage) {
     case "planning":
@@ -136,15 +144,21 @@ export function CredonAvatar({
   size = 28,
   thinking = false,
   working = false,
+  state,
   look,
   ackKey = 0,
   reaction = true,
   className = "",
 }: {
   size?: number;
-  /** @deprecated use `working` — kept so existing call sites keep working. */
+  /** @deprecated use `state="thinking"` — kept so existing call sites keep working. */
   thinking?: boolean;
+  /** @deprecated use `state="working"` — kept so existing call sites keep working. */
   working?: boolean;
+  /** What Credon is doing/feeling right now (registry state). Wins
+   * over `working`/`thinking` when given. When omitted, the avatar
+   * is idle unless `working`/`thinking` is set. */
+  state?: CredonState;
   /** Overrides the saved look. When omitted, the saved look is used. */
   look?: CredonLook;
   /** Bump this to trigger the acknowledgement: a quick bounce/nod plus
@@ -165,15 +179,23 @@ export function CredonAvatar({
   const [storedLook, setStoredLook] = useState<CredonLook>("cap");
   /* Happy closed eyes for the ack reaction: on from the moment ackKey
    * changes, off again after ~1.2s (the bubble's lifetime). Initialised
-   * from ackKey so a first render with ackKey > 0 already smiles. */
+   * from ackKey so a first render with ackKey > 0 already smiles.
+   * The ackKey change is picked up during render (the documented
+   * "adjust state when props change" pattern) — never by calling
+   * setState synchronously inside an effect; the effect only owns
+   * the 1.2s switch-off timer. */
   const [happy, setHappy] = useState(() => ackKey > 0);
+  const [prevAckKey, setPrevAckKey] = useState(ackKey);
+  if (prevAckKey !== ackKey) {
+    setPrevAckKey(ackKey);
+    if (ackKey > 0) setHappy(true);
+  }
 
   useEffect(() => {
-    if (ackKey <= 0) return;
-    setHappy(true);
+    if (!happy) return;
     const t = setTimeout(() => setHappy(false), 1200);
     return () => clearTimeout(t);
-  }, [ackKey]);
+  }, [happy]);
 
   useEffect(() => {
     const update = () => setStoredLook(loadCredonLook());
@@ -186,12 +208,40 @@ export function CredonAvatar({
     };
   }, []);
 
-  const isWorking = working || thinking;
+  /* The state comes from the registry: `state` wins, the deprecated
+   * `working`/`thinking` props map to their states, otherwise idle.
+   * The state def drives the wrapper animation class, the eye
+   * variant and the extras — this component never hardcodes what a
+   * state looks like beyond the CSS classes the registry names. */
+  const resolvedState: CredonState = state ?? (working ? "working" : thinking ? "thinking" : "idle");
+  const stateDef = CREDON_STATES[resolvedState];
+  const isWorking = resolvedState === "working";
   const resolvedLook = look ?? storedLook;
+  const LookArt = CREDON_LOOKS.find((l) => l.id === resolvedLook)?.Art;
+
+  /* Eyes: the ack's happy arcs win for ~1.2s after a send; otherwise
+   * the state's eye variant — except the sleepy look, whose closed
+   * eyes stay closed in every state except happy/celebrating. */
+  const eyeVariant =
+    happy || stateDef.eyes === "happy"
+      ? "happy"
+      : resolvedLook === "sleepy"
+        ? "closed"
+        : stateDef.eyes;
+  const eyeShift =
+    eyeVariant === "up"
+      ? "translate(0 -1.2)"
+      : eyeVariant === "down"
+        ? "translate(0 1.3)"
+        : eyeVariant === "sideways"
+          ? "translate(1.6 0.6)"
+          : eyeVariant === "downcast"
+            ? "translate(0 1.6)"
+            : undefined;
 
   return (
     <span
-      className={`relative inline-flex shrink-0 items-center justify-center ${isWorking ? "credon-avatar-working" : "credon-avatar-idle"} ${className}`}
+      className={`relative inline-flex shrink-0 items-center justify-center ${stateDef.bodyClass} ${className}`}
       style={{ width: size, height: size }}
       role="img"
       aria-label="Credon"
@@ -284,16 +334,26 @@ export function CredonAvatar({
             <circle cx="35.1" cy="27.8" r="2.7" fill="#FF7A5C" opacity="0.5" />
 
             {/* eyes — bigger, with brighter glints and a tiny sparkle.
-                During the ack reaction they close into happy ∩ arcs for
-                ~1.2s (see `happy` above), so the bounce reads as a smile;
-                the blink animation only runs on the open eyes. */}
-            {happy ? (
+                The variant comes from the active state (registry):
+                happy ∩ arcs for the ack / celebrating, ∪ closed eyes
+                for sleeping and the sleepy look, and open eyes shifted
+                by the variant — up when thinking, down at the laptop
+                when working, sideways when confused, downcast when
+                sorry — so the working/thinking expressions read even
+                at 26px, where the laptop itself is small. The blink
+                animation only runs on the open eyes in the idle state. */}
+            {eyeVariant === "happy" ? (
               <g>
                 <path d="M15.2 20.4 Q17.6 17.1 20 20.4" stroke="#2B2320" strokeWidth="2.1" strokeLinecap="round" fill="none" />
                 <path d="M28 20.4 Q30.4 17.1 32.8 20.4" stroke="#2B2320" strokeWidth="2.1" strokeLinecap="round" fill="none" />
               </g>
+            ) : eyeVariant === "closed" ? (
+              <g>
+                <path d="M15.2 19.2 Q17.6 21.8 20 19.2" stroke="#2B2320" strokeWidth="2.1" strokeLinecap="round" fill="none" />
+                <path d="M28 19.2 Q30.4 21.8 32.8 19.2" stroke="#2B2320" strokeWidth="2.1" strokeLinecap="round" fill="none" />
+              </g>
             ) : (
-              <>
+              <g transform={eyeShift}>
                 <g className="credon-avatar-eye">
                   <ellipse cx="17.6" cy="19.2" rx="2.55" ry="3.05" fill="#2B2320" />
                   <circle cx="18.7" cy="18.1" r="1.05" fill="#FFFFFF" />
@@ -304,7 +364,42 @@ export function CredonAvatar({
                   <circle cx="31.5" cy="18.1" r="1.05" fill="#FFFFFF" />
                   <circle cx="29.7" cy="20.4" r="0.5" fill="#FFFFFF" opacity="0.8" />
                 </g>
-              </>
+              </g>
+            )}
+
+            {/* brows — state extras from the registry. Confused: one
+                brow raised, the other flat. Sorry: both brows slanting
+                down toward the centre. Only ever drawn over open eyes. */}
+            {stateDef.extras.includes("brows-confused") && eyeVariant !== "happy" && eyeVariant !== "closed" && (
+              <g stroke="#2B2320" strokeWidth="1.6" strokeLinecap="round" fill="none">
+                <path d="M14.5 13.2 Q17.6 11.6 20.5 13" />
+                <path d="M27.5 14.6 Q30.4 14.2 32.8 14.6" />
+              </g>
+            )}
+            {stateDef.extras.includes("brows-sorry") && eyeVariant !== "happy" && eyeVariant !== "closed" && (
+              <g stroke="#2B2320" strokeWidth="1.6" strokeLinecap="round" fill="none">
+                <path d="M14.5 12.5 L20 14.5" />
+                <path d="M33.5 12.5 L28 14.5" />
+              </g>
+            )}
+
+            {/* sweat drop — the sorry extra. A blue teardrop at the
+                top-right of the head, bobbing gently. */}
+            {stateDef.extras.includes("sweat-drop") && (
+              <path
+                className="credon-avatar-sweat"
+                d="M41 3.5 C43.2 6.8 43.8 9 41 10.8 C38.2 9 38.8 6.8 41 3.5 Z"
+                fill="#7FB8E8"
+              />
+            )}
+
+            {/* sparkles — the celebrating extra. Two gold stars that
+                twinkle while the avatar hops. */}
+            {stateDef.extras.includes("sparkles") && (
+              <g fill="#FFD166">
+                <path className="credon-avatar-sparkle" d="M7 6.5 L7.6 8.2 L9.3 8.8 L7.6 9.4 L7 11.1 L6.4 9.4 L4.7 8.8 L6.4 8.2 Z" />
+                <path className="credon-avatar-sparkle credon-avatar-sparkle-2" d="M41 9 L41.5 10.4 L42.9 10.9 L41.5 11.4 L41 12.8 L40.5 11.4 L39.1 10.9 L40.5 10.4 Z" />
+              </g>
             )}
 
             {/* the face mark: the official logo's white C-swirl, worn as
@@ -335,60 +430,10 @@ export function CredonAvatar({
               <circle cx="16" cy="16" r="2" fill="#FFFFFF" />
             </g>
 
-            {/* cap — the first look. Dome on the head, brim over the eyes,
-                centre seam for a stitched look. Refined for small sizes:
-                a sheen across the dome and a crisp edge stroke, so the
-                cap still reads as a cap at 44px instead of a dark blob,
-                plus a lighter top edge on the brim. */}
-            {resolvedLook === "cap" && (
-              <g>
-                <path
-                  d="M8.5 14.5 Q8.5 2 24 2 Q39.5 2 39.5 14.5 L39.5 15.5 L8.5 15.5 Z"
-                  fill="#2B2B30"
-                  stroke="#17171A"
-                  strokeWidth="0.6"
-                  strokeOpacity="0.5"
-                />
-                <ellipse cx="17" cy="7" rx="7" ry="2.8" fill="#FFFFFF" opacity="0.12" transform="rotate(-14 17 7)" />
-                <path d="M24 5.5 Q24 9.5 24 13.5" stroke="#FFFFFF" strokeWidth="0.9" strokeLinecap="round" fill="none" opacity="0.18" />
-                <rect x="5" y="13.5" width="38" height="4.2" rx="2.1" fill="#E08158" />
-                <path d="M7 14.2 H41" stroke="#F5A97F" strokeWidth="0.8" strokeLinecap="round" fill="none" opacity="0.7" />
-                <circle cx="24" cy="3.5" r="1.6" fill="#F5A97F" />
-              </g>
-            )}
-
-            {/* stylish hair — the second look. A swept fringe hugging the
-                top of the head, sweeping down to the right with a flicked
-                tip, plus one tuft flicking up off the dome. Same stroke
-                language as the cap (dark fill, hairline edge, sheen,
-                strand lines). The fringe's lowest point stays above the
-                eyes (tops ~16), so it never covers them, and the C smile
-                below is untouched. At 44px it reads as a dark swept
-                fringe, not a blob or a helmet. */}
-            {resolvedLook === "hair" && (
-              <g>
-                <path
-                  d="M8.8 15.8 C8.8 6.8 15 3.2 24 3.2 C32.5 3.2 38.6 6.4 39.2 14.6 C37.8 12.6 36.2 13.4 34.6 12.4 C33.4 14.6 31 12.6 28.6 13.8 C26.4 12.4 23.4 14.4 20.8 13 C18.4 14.8 15.4 12.6 13.2 13.8 C11.4 14.8 10 14.4 8.8 15.8 Z"
-                  fill="#2E211A"
-                  stroke="#17110D"
-                  strokeWidth="0.6"
-                  strokeOpacity="0.5"
-                />
-                {/* flicked tuft rising off the dome to the right */}
-                <path
-                  d="M28.5 7.8 C31.5 3.2 35.8 1 41 2.2 C39.2 3.8 37.4 5.6 36 8.2 C33.5 7.6 30.8 7.4 28.5 7.8 Z"
-                  fill="#2E211A"
-                  stroke="#17110D"
-                  strokeWidth="0.6"
-                  strokeLinejoin="round"
-                  strokeOpacity="0.5"
-                />
-                <ellipse cx="17.5" cy="6.8" rx="6.5" ry="2.4" fill="#FFFFFF" opacity="0.12" transform="rotate(-14 17.5 6.8)" />
-                {/* two strand lines following the sweep */}
-                <path d="M13 6.5 Q20 4.5 28 6" stroke="#FFFFFF" strokeWidth="0.8" strokeLinecap="round" fill="none" opacity="0.14" />
-                <path d="M15 10 Q22 8.5 30 10.5" stroke="#FFFFFF" strokeWidth="0.7" strokeLinecap="round" fill="none" opacity="0.1" />
-              </g>
-            )}
+            {/* the look overlay — one <g> from the registry (see
+                credon-avatar-registry.tsx). Adding a look is one
+                registry entry; this file never changes for a new look. */}
+            {LookArt && <LookArt />}
           </g>
 
           {/* working scene: little laptop in front, Credon typing */}
@@ -434,6 +479,41 @@ export function CredonAvatar({
             <circle cx="12" cy="11" r="1.5" fill="#E08158" />
             {/* tiny sparkle */}
             <path d="M19 5.2 L19.6 6.2 L20.6 6.8 L19.6 7.4 L19 8.4 L18.4 7.4 L17.4 6.8 L18.4 6.2 Z" fill="#F5A623" />
+          </svg>
+        </span>
+      )}
+
+      {/* Thinking: a thought bubble with three pulsing dots, floating
+          top-right like the reaction bubble — same overlay pattern, no
+          backdrop-filter anywhere near it. */}
+      {stateDef.extras.includes("thought-bubble") && (
+        <span
+          className="credon-avatar-thought pointer-events-none absolute"
+          style={{ width: "42%", height: "42%", top: "-14%", right: "-14%" }}
+          aria-hidden
+        >
+          <svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="12" cy="10.5" r="9.5" fill="#FFFFFF" stroke="#E08158" strokeWidth="1.2" />
+            <circle cx="8.5" cy="10.5" r="1.6" fill="#E08158" className="credon-avatar-thought-dot" />
+            <circle cx="12" cy="10.5" r="1.6" fill="#E08158" className="credon-avatar-thought-dot credon-avatar-thought-dot-2" />
+            <circle cx="15.5" cy="10.5" r="1.6" fill="#E08158" className="credon-avatar-thought-dot credon-avatar-thought-dot-3" />
+            <circle cx="7" cy="19" r="1.6" fill="#FFFFFF" stroke="#E08158" strokeWidth="0.8" />
+            <circle cx="4.5" cy="21.5" r="1.1" fill="#FFFFFF" stroke="#E08158" strokeWidth="0.8" />
+          </svg>
+        </span>
+      )}
+
+      {/* Sleeping: a Z that floats up and fades, looping while the net
+          is off. Two Zs in one bubble for depth. */}
+      {stateDef.extras.includes("zzz") && (
+        <span
+          className="credon-avatar-zzz pointer-events-none absolute"
+          style={{ width: "32%", height: "32%", top: "-14%", right: "-8%" }}
+          aria-hidden
+        >
+          <svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M4 6 L14 6 L6 13 L14 13" stroke="#5B8DEF" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+            <path d="M13 15 L19 15 L14 20 L19 20" stroke="#5B8DEF" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" fill="none" opacity="0.7" />
           </svg>
         </span>
       )}
@@ -484,6 +564,96 @@ export function CredonAvatar({
         .credon-avatar-react {
           animation: credon-avatar-react-pop 1.2s ease-out both;
           filter: drop-shadow(0 1px 2px rgba(58, 30, 16, 0.25));
+        }
+        /* ── states: one class per registry state (bodyClass). Every
+           state is a real animation, never a static swap. ── */
+        .credon-avatar-thinking {
+          animation: credon-avatar-think-sway 3s ease-in-out infinite;
+        }
+        .credon-avatar-thought {
+          filter: drop-shadow(0 1px 2px rgba(58, 30, 16, 0.2));
+        }
+        .credon-avatar-thought-dot {
+          animation: credon-avatar-thought-pulse 1.2s ease-in-out infinite;
+        }
+        .credon-avatar-thought-dot-2 {
+          animation-delay: 0.2s;
+        }
+        .credon-avatar-thought-dot-3 {
+          animation-delay: 0.4s;
+        }
+        .credon-avatar-sleeping {
+          animation: credon-avatar-breathe 3.2s ease-in-out infinite;
+        }
+        .credon-avatar-zzz {
+          animation: credon-avatar-zzz-float 2.4s ease-out infinite;
+        }
+        .credon-avatar-celebrating {
+          animation: credon-avatar-celebrate-hop 0.7s ease infinite;
+        }
+        .credon-avatar-celebrating .credon-avatar-sparkle {
+          transform-box: fill-box;
+          transform-origin: center;
+          animation: credon-avatar-sparkle-twinkle 0.9s ease-in-out infinite;
+        }
+        .credon-avatar-celebrating .credon-avatar-sparkle-2 {
+          animation-delay: 0.45s;
+        }
+        .credon-avatar-confused {
+          animation: credon-avatar-confused-tilt 2.2s ease-in-out infinite;
+        }
+        .credon-avatar-sorry {
+          animation: credon-avatar-sorry-bow 2.4s ease-in-out infinite;
+        }
+        .credon-avatar-sorry .credon-avatar-sweat {
+          transform-box: fill-box;
+          transform-origin: center;
+          animation: credon-avatar-sweat-bob 1.6s ease-in-out infinite;
+        }
+        .credon-avatar-happy {
+          animation: credon-avatar-happy-bob 1s ease-in-out infinite;
+        }
+        @keyframes credon-avatar-think-sway {
+          0%, 100% { transform: rotate(-2deg) translateY(0); }
+          50% { transform: rotate(2deg) translateY(-1px); }
+        }
+        @keyframes credon-avatar-thought-pulse {
+          0%, 100% { opacity: 0.35; }
+          50% { opacity: 1; }
+        }
+        @keyframes credon-avatar-breathe {
+          0%, 100% { transform: scale(1); }
+          50% { transform: scale(1.025); }
+        }
+        @keyframes credon-avatar-zzz-float {
+          0% { opacity: 0; transform: translateY(4px); }
+          25% { opacity: 1; }
+          100% { opacity: 0; transform: translateY(-6px); }
+        }
+        @keyframes credon-avatar-celebrate-hop {
+          0%, 100% { transform: translateY(0); }
+          40% { transform: translateY(-4px); }
+          60% { transform: translateY(0); }
+        }
+        @keyframes credon-avatar-sparkle-twinkle {
+          0%, 100% { opacity: 0.3; transform: scale(0.8) rotate(0deg); }
+          50% { opacity: 1; transform: scale(1.15) rotate(20deg); }
+        }
+        @keyframes credon-avatar-confused-tilt {
+          0%, 100% { transform: rotate(-1.5deg); }
+          50% { transform: rotate(1.5deg); }
+        }
+        @keyframes credon-avatar-sorry-bow {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(1px); }
+        }
+        @keyframes credon-avatar-sweat-bob {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(1.2px); }
+        }
+        @keyframes credon-avatar-happy-bob {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(-2px); }
         }
         @keyframes credon-avatar-idle-bob {
           0%, 100% { transform: translateY(0); }

@@ -366,5 +366,38 @@ class TestHealthCheckProbes(unittest.TestCase):
         self.assertEqual(result["error"], "missing_api_key")
 
 
+class TestAgentTemperature(_MeshPatchedTestCase):
+    """Agent calls run at temperature=0 so a re-run regenerates the same
+    plan/code — the run_code approval binds to the exact code text, so
+    sampling variance alone used to make an approved run un-runnable
+    (new code → new approval card, forever). Chat calls keep provider
+    defaults (no temperature sent)."""
+
+    def test_agent_calls_send_temperature_zero(self):
+        mock_post = _mock_post_factory({
+            "deepseek": ("error", 402),
+            "groq": ("ok", "print(1)"),
+        })
+        with _env(**_keys_env()), patch(
+            "app.services.models.requests.post", side_effect=mock_post
+        ):
+            text = generate_agent_sync(MESSAGES)
+        self.assertEqual(text, "print(1)")
+        self.assertTrue(mock_post.calls)
+        for call in mock_post.calls:
+            self.assertEqual(call["json"].get("temperature"), 0)
+
+    def test_chat_calls_omit_temperature(self):
+        mock_post = _mock_post_factory({"deepseek": ("ok", "Paris")})
+        with _env(**_keys_env()), patch(
+            "app.services.models.requests.post", side_effect=mock_post
+        ):
+            text = generate_sync(MESSAGES)
+        self.assertEqual(text, "Paris")
+        self.assertTrue(mock_post.calls)
+        for call in mock_post.calls:
+            self.assertNotIn("temperature", call["json"])
+
+
 if __name__ == "__main__":
     unittest.main()

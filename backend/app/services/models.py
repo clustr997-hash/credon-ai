@@ -638,6 +638,11 @@ def generate_agent_sync(messages: list[dict[str, str]]) -> str:
     honestly — never by treating a fallback as a real answer. No retry
     here: the caller retries with a shorter prompt, which is the retry
     that helps.
+
+    Calls run at temperature=0: agent plans and code must be
+    reproducible across re-runs, because the run_code approval binds to
+    the exact code text — with sampling on, an approved run would
+    regenerate different code and ask for a fresh approval forever.
     """
     deadline = time.time() + AGENT_TOTAL_TIMEOUT_SEC
     for candidate in _cloud_retry_candidates(AGENT_MODEL):
@@ -645,7 +650,8 @@ def generate_agent_sync(messages: list[dict[str, str]]) -> str:
         if remaining <= 0:
             break
         timeout = min(AGENT_TIMEOUT_SEC, max(5, int(remaining)))
-        text = _generate_cloud_sync(messages, candidate, timeout=timeout)
+        text = _generate_cloud_sync(messages, candidate, timeout=timeout,
+                                    temperature=0)
         if text.strip():
             return text.strip()
     print("[Credon] agent model call returned no usable text")
@@ -701,7 +707,8 @@ def cloud_retry_candidates(chosen: str) -> list[str]:
     return _cloud_retry_candidates(chosen)
 
 
-def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35) -> str:
+def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35,
+                         temperature: float | None = None) -> str:
     from . import mesh
 
     provider = _cloud_provider_for_model(model)
@@ -715,14 +722,22 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: in
     tokens = mesh.estimate_tokens(payload_text)
     started = time.time()
     try:
+        body: dict[str, Any] = {
+            "model": _cloud_api_model(model),
+            "messages": messages,
+            "stream": False,
+        }
+        if temperature is not None:
+            # Agent calls pass temperature=0 so a re-run regenerates the
+            # same plan/code — the run_code approval binds to the exact
+            # code text, so sampling variance alone used to make an
+            # approved run un-runnable (new code → new approval, forever).
+            # Chat callers leave this unset and keep provider defaults.
+            body["temperature"] = temperature
         resp = requests.post(
             f"{base_url.rstrip('/')}/chat/completions",
             headers=_provider_headers(provider, api_key),
-            json={
-                "model": _cloud_api_model(model),
-                "messages": messages,
-                "stream": False,
-            },
+            json=body,
             timeout=timeout,
         )
         if resp.status_code in (429, 500, 502, 503):
