@@ -149,12 +149,12 @@ def _scrub_secret(text: str, api_key: str) -> str:
 
 
 def _provider_check_generation(
-    name: str, key_env: str, default_base: str, api_model: str
+    name: str, key_env: str, default_base: str, api_model: str, max_tokens: int = 5
 ) -> dict[str, object]:
     """Readiness probe that tests REAL generation, not just the key.
 
     First the /models probe (key validity), then a tiny real completion
-    ("Reply with the single word OK.", max_tokens 5). ok is True only
+    ("Reply with the single word OK.", max_tokens). ok is True only
     when the model actually generates non-empty text — a /models 200
     stays green even when completions fail (e.g. DeepSeek returns 402
     insufficient balance only on /chat/completions). Keys are scrubbed
@@ -189,7 +189,7 @@ def _provider_check_generation(
                 "messages": [
                     {"role": "user", "content": "Reply with the single word OK."}
                 ],
-                "max_tokens": 5,
+                "max_tokens": max_tokens,
                 "temperature": 0,
             },
             timeout=15,
@@ -285,6 +285,10 @@ def _provider_check_groq() -> dict[str, object]:
     # Same real-generation probe as DeepSeek, with the Groq free-tier
     # default model — so /health/providers reports honestly whether the
     # first fallback lane is alive.
+    # max_tokens=128 (not 5): openai/gpt-oss-20b is a reasoning model —
+    # with only 5 tokens it spends the whole budget on hidden reasoning
+    # and returns empty visible text, so the probe wrongly reports
+    # "empty completion". 128 gives it room to reason and still answer.
     from app.services.models import _cloud_api_model, _groq_default_model
 
     return _provider_check_generation(
@@ -292,6 +296,7 @@ def _provider_check_groq() -> dict[str, object]:
         "GROQ_API_KEY",
         "https://api.groq.com/openai/v1",
         _cloud_api_model(_groq_default_model()),
+        max_tokens=128,
     )
 
 

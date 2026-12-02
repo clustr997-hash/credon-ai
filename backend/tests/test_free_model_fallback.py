@@ -313,7 +313,9 @@ class TestHealthCheckProbes(unittest.TestCase):
         groq_calls = [c for c in mock_post.calls if c["provider"] == "groq"]
         self.assertEqual(len(groq_calls), 1)
         self.assertEqual(groq_calls[0]["json"]["model"], "openai/gpt-oss-20b")
-        self.assertEqual(groq_calls[0]["json"]["max_tokens"], 5)
+        # 128, not 5: gpt-oss-20b reasons first, so a 5-token probe budget
+        # returns empty visible text on the live model.
+        self.assertEqual(groq_calls[0]["json"]["max_tokens"], 128)
 
     def test_groq_probe_401_reports_auth_failed(self):
         mock_post = _mock_post_factory({"groq": ("error", 401)})
