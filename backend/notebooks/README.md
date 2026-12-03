@@ -122,7 +122,21 @@ wins if it scores clearly higher **and** its answers read better. If
 best-of-5 clearly helps (delta > ~0.05), consider adding it to serving
 later — it costs 5× the inference compute.
 
-### What is deliberately NOT in this bake-off
+### Kaggle variant — `credon_base_bakeoff_kaggle.ipynb`
+
+Same notebook, adapted for Kaggle's free GPU (30 hrs/week, T4 x2, 12-hour
+sessions) after Colab's free GPU quota refused a T4 twice on 2 Dec 2026.
+The Colab version is untouched. Differences: `unsloth[kaggle-new]`
+install, results to `/kaggle/working/credon-bakeoff/` (download from the
+notebook Output tab), and — the important one — model weights download to
+**scratch disk** (`/tmp/hf-cache`) and are **purged after each model**,
+because Kaggle saves only 20 GB in `/kaggle/working` while one
+full-precision download is 17–25 GB. A disk guard skips (explicitly, with
+the reason recorded) any model that cannot fit. Kaggle settings before
+running: Accelerator **GPU T4 x2**, Internet **ON** (needs a
+phone-verified account); run with **Save & Run All**. Gemma 4 12B is a
+gated repo — if its download fails with 401/403, add an `HF_TOKEN` Kaggle
+Secret after accepting the Gemma licence on Hugging Face.
 
 - Fine-tuning: the winner is chosen first, then v1 trains on 500
   examples with the pilot notebook's recipe.
