@@ -7,6 +7,7 @@ import { Markdown } from "./markdown";
 import { AgentPanel } from "./agent-panel";
 import { RequestError } from "./request-error";
 import { CredonAvatar } from "@/components/credon-avatar";
+import type { CredonState } from "@/components/credon-avatar-registry";
 import { getRate, onSpeakingChange, setRate, TTS_RATES } from "@/lib/speech";
 import {
   IconBrain,
@@ -343,6 +344,8 @@ export function ChatMessage({
   index,
   streaming,
   ackKey = 0,
+  avatarState,
+  isLatestUser = false,
   onRegenerate,
   onFeedback,
   onSuggestion,
@@ -361,6 +364,21 @@ export function ChatMessage({
    * workspace passes the current key only to the latest user message,
    * so exactly one chip ever shows. */
   ackKey?: number;
+  /** The workspace's resolved avatar state (registry's
+   * resolveAvatarState) — the chip mirrors it, so the avatar on the
+   * latest user message REACTS with the run instead of sitting as a
+   * static image: thinking while the model reasons, working at its
+   * laptop while a job runs, celebrating when the answer lands,
+   * confused on an error, sorry when Credon can't do something,
+   * sleeping when the net is off. Same state the header avatar
+   * shows; the ack (ackKey) only adds the ~1.2s happy bounce/bubble
+   * on top. When omitted the chip is idle. */
+  avatarState?: CredonState;
+  /** True only for the latest user message: the chip renders on that
+   * bubble whenever it is the latest one — so the reaction is there
+   * after a reload too, not only in the session it was sent in — and
+   * never on older user messages, so there is never a row of avatars. */
+  isLatestUser?: boolean;
   onRegenerate?: () => void;
   onFeedback?: (rating: "up" | "down", reason?: string) => void;
   onSuggestion?: (s: string) => void;
@@ -482,20 +500,29 @@ export function ChatMessage({
             style={{ background: "var(--accent-soft)", color: "var(--text)" }}
           >
             {message.text}
-            {/* Credon's acknowledgement, ON the message: a small avatar
-              chip pinned to the bubble's bottom-left corner. It pops /
-              bounces once when the message is sent (ackKey), smiles with
-              its own mini C-mark bubble for ~1.2s, then sits quietly as
-              the "got it" mark — only on the latest user message, never
-              in the header, never a row of avatars. pointer-events-none
-              so it can never block the Edit button or text selection. */}
-            {ackKey > 0 && (
+            {/* Credon's reaction, ON the message: a small avatar chip
+              pinned to the bubble's bottom-left corner, on the latest
+              user message only. It is the registry avatar, not a static
+              image: it takes the workspace's resolved `avatarState`, so
+              it reacts with the run — thinking (thought bubble) while
+              the model reasons, working (laptop, typing) while a job
+              runs, celebrating (hops + sparkles) when the answer lands,
+              confused on an error, sorry when Credon can't do something,
+              sleeping when the net is off — the same state the header
+              avatar shows. On a send (ackKey) it first does the ~1.2s
+              ack bounce + happy eyes + its own mini C-mark bubble, then
+              settles into the live state. The look follows the stored
+              look, so changing it in the Activity panel or by a chat
+              command ("wear the wizard hat") changes this chip too.
+              pointer-events-none so it can never block the Edit button
+              or text selection. */}
+            {isLatestUser && (
               <span
                 className="pointer-events-none absolute -bottom-2.5 -left-2.5"
                 title="Credon got it"
                 aria-hidden
               >
-                <CredonAvatar size={26} ackKey={ackKey} />
+                <CredonAvatar size={26} state={avatarState ?? "idle"} ackKey={ackKey} />
               </span>
             )}
           </div>
@@ -522,7 +549,14 @@ export function ChatMessage({
   const attached = messageFiles(message);
 
   return (
-    <div className="message-bubble group pr-10">
+    <div className="message-bubble group">
+      {/* No pr-10 here: the assistant column is full-width by design.
+        A 40px right inset used to leave a dead strip on the right at
+        phone width (390px) — sources, chips and answer text all stopped
+        ~56px short of the edge while the left only had px-4. The user
+        bubble keeps its pl-10 (it is right-aligned); the assistant side
+        needs no mirror inset. Desktop readability still comes from the
+        max-w-3xl column in workspace.tsx. */}
       {/* One Credon only: the top-middle avatar is the presence. The
         per-message avatar + "Credon" heading were a second Credon, so
         they are gone. The confidence chip is gone too — it showed HIGH

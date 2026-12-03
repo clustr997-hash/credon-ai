@@ -120,7 +120,7 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"   - Complex/multi-part questions: 500-1000+ words with thorough breakdown\n"
         f"4. If sources are weak, say so and suggest refinement. Never mention 'sources say' - just state facts naturally\n"
         f"5. For math: show steps in LaTeX ($...$ or $$...$$)\n"
-        f"6. End with 3 follow-up suggestions under '**You might also want to know:**'\n"
+        f"6. End with 3 follow-up suggestions under '**You might also want to know:**' — each one must stay on the SAME subject and the SAME meaning of every word as the answer above it. Name the subject in the suggestion (e.g. 'Amazon Ergo') instead of using a bare word from the question. NEVER drift to another meaning of a shared word: if the answer is about Amazon Ergo the AI model, do NOT suggest the Ergo stool, an Ergo hair brush, or any other product that happens to share the name 'Ergo'. A suggestion that could belong to a different topic is worse than no suggestion.\n"
         f"7. CRITICAL language rule: Match the user's language exactly.\n"
         f"   - If user writes in English → respond in English\n"
         f"   - If user writes in Hinglish (Hindi+English in Latin script) → respond in Hinglish\n"

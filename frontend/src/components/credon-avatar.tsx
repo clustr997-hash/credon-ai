@@ -58,7 +58,13 @@ import { useEffect, useId, useState } from "react";
  *   The ack lives ON the user's message now (a small CredonAvatar chip
  *   attached to the just-sent user bubble in message.tsx), NOT on the
  *   header avatar: the header passes no ackKey, so it keeps only the
- *   idle bob/blink, the working scene, and the status line.
+ *   idle bob/blink, the working scene, and the status line. The chip
+ *   also takes `state` — the workspace passes its resolved avatarState,
+ *   so the same chip that acks a send then shows thinking/working while
+ *   the run streams and celebrates (or looks confused/sorry) on the
+ *   outcome, instead of sitting as a static image. The chip renders on
+ *   the latest user message only (message.tsx `isLatestUser`), so the
+ *   reaction is there after a reload too, and never a row of avatars.
  *
  * Small-size notes: no detail below ~2 units in the 48-unit viewBox
  * (nothing that vanishes under 44px), no text inside the avatar. The
@@ -73,7 +79,10 @@ import { useEffect, useId, useState } from "react";
  *   <CredonAvatar size={44} state={avatarState} />          — header / panel, live (state from
  *                                                              resolveAvatarState in the registry)
  *   <CredonAvatar size={44} state="sleeping" />             — asleep, net off
- *   <CredonAvatar size={26} ackKey={ackKey} />              — reaction chip on a user message
+ *   <CredonAvatar size={26} state={avatarState} ackKey={ackKey} /> — reaction chip on the latest
+ *     user message: mirrors the workspace's resolved state, so it reacts
+ *     with the run (thinking / working / celebrating / confused / sorry /
+ *     sleeping); ackKey only drives the ~1.2s ack bounce/bubble on a send.
  */
 
 import { CREDON_LOOKS, CREDON_STATES, isCredonLook } from "./credon-avatar-registry";

@@ -233,14 +233,23 @@ export function Workspace() {
   }, []);
   const avatarState = resolveAvatarState({ streaming, stage, online: isOnline, mood: transientMood });
 
-  /* ── floating header: get out of the way while reading ──
-   * The header floats (absolute) over the message list, so at 44px +
-   * status line it covered lines of text while scrolling — Swapnil's
-   * 22:11 screenshots show "Good luck, Sroth…" and "Coverage 0.70…"
-   * hidden behind the avatar pill. Once the list is scrolled down past
-   * the header's own height, the header collapses to a small
-   * low-opacity chip: the avatar scales down, the status line folds
-   * away, the side controls fade. Scroll back near the top — or start
+  /* ── header: in flow, get out of the way while reading ──
+   * The header used to float (absolute) over the message list, so at
+   * 44px + status line it covered lines of text while scrolling —
+   * Swapnil's 22:11 screenshots show "Good luck, Sroth…" and
+   * "Coverage 0.70…" hidden behind the avatar pill, and the 20:30
+   * screenshot shows an answer's first lines cut by the "Ready" card:
+   * the list's pt-24 only cleared the header at scrollTop 0, and the
+   * collapse below only kicked in past 72px, so any small scroll (or
+   * any scroll at all while streaming, which forced the header full)
+   * slid text underneath the solid-background card. It is in flow now:
+   * a normal row above the message list that reserves its own height,
+   * so no message text can ever slide underneath it, at any scroll
+   * position, on any width. Once the list is scrolled down past
+   * 72px the header still collapses to a small low-opacity chip —
+   * the avatar scales down, the status line folds away, the side
+   * controls fade — purely to give back room while reading, not to
+   * avoid covering text. Scroll back near the top — or start
    * streaming, when the working state must be visible — and the full
    * header comes back. Tap still opens Activity in both states, and
    * the hamburger / settings pills stay reachable. Pure CSS + the
@@ -340,7 +349,7 @@ export function Workspace() {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages]);
 
-  /* collapse the floating header once the reader has scrolled past it
+  /* collapse the header once the reader has scrolled past it
    * (see HEADER_COLLAPSE_AT above). rAF-throttled so a fast fling
    * doesn't re-render every scroll event; state only flips when the
    * compactness actually changes. */
@@ -910,6 +919,15 @@ export function Workspace() {
     const base = await getLiveApiBase();
     let thinkStart = 0;
     let got = false;
+    // SSE `token` / `thinking_token` events carry DELTA fragments, not
+    // cumulative text (backend chat_stream yields one event per model
+    // token) — so each fragment must be APPENDED to a local accumulator
+    // and the accumulated text patched in. The old code patched
+    // `text: event.content`, replacing the whole answer with the latest
+    // fragment, so when the stream ended the message held only the last
+    // token — usually "." — until a refresh reloaded the saved answer.
+    let answer = "";
+    let thinkingText = "";
     await streamSSE(
       "/api/v1/chat/stream",
       {
@@ -940,9 +958,18 @@ export function Workspace() {
           case "thinking":
           case "thinking_token":
             if (!thinkStart) thinkStart = Date.now();
-            patch({ thinkingStreaming: event.type === "thinking_token", thinking: String(event.content ?? "") });
+            if (event.type === "thinking_token") {
+              thinkingText += String(event.content ?? "");
+              patch({ thinkingStreaming: true, thinking: thinkingText });
+            } else {
+              // Full-content `thinking` event (e.g. cached thinking):
+              // replace, and keep the accumulator in sync.
+              thinkingText = String(event.content ?? "");
+              patch({ thinkingStreaming: false, thinking: thinkingText });
+            }
             break;
           case "thinking_done":
+            thinkingText = String(event.content ?? thinkingText);
             patch({ thinkingStreaming: false, thinking: event.content ?? undefined, thinkDurationSec: thinkStart ? Math.round((Date.now() - thinkStart) / 1000) : undefined });
             break;
           case "sources":
@@ -955,13 +982,29 @@ export function Workspace() {
             // the old setStage(null) here dropped the status back to a
             // generic "working" for the whole answer.
             setStage("generating");
-            patch({ text: String(event.content ?? "") });
+            answer += String(event.content ?? "");
+            patch({ text: answer });
             break;
-          case "done":
-            patch({ streaming: false, thinkingStreaming: false, confidence: event.confidence, suggestions: event.suggestions ?? [], metadata: event.metadata, files: event.files ?? [] });
+          case "done": {
+            // Commit the finished answer at once: prefer the backend's
+            // final text (the exact answer it saved — the same text a
+            // refresh would show), else the accumulated stream. This is
+            // the flush that makes the completed answer render with no
+            // refresh.
+            const finalText = typeof event.answer === "string" && event.answer ? event.answer : answer;
+            patch({
+              streaming: false,
+              thinkingStreaming: false,
+              confidence: event.confidence,
+              suggestions: event.suggestions ?? [],
+              metadata: event.metadata,
+              files: event.files ?? [],
+              ...(finalText ? { text: finalText } : {}),
+            });
             // The job landed — celebrate for a couple of seconds.
             flashMood("celebrating");
             break;
+          }
         }
       },
       signal,
@@ -1656,14 +1699,17 @@ export function Workspace() {
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col">
-        {/* floating header — NOT a strip: fully transparent sides, no
-          background fill, no bottom border. It floats over the chat
-          (absolute) so the messages show behind/around it; the message
-          list carries top padding so nothing ever hides underneath.
-          pointer-events-none on the bar itself so taps on empty space
-          reach the chat — only the actual controls take taps. The
-          controls are small blurred pills so they stay legible over
-          scrolling messages without becoming a bar again.
+        {/* header — NOT a strip: fully transparent sides, no
+          background fill, no bottom border. It is IN FLOW, a normal
+          row above the message list that reserves its own height — it
+          used to float (absolute) over the chat, and the solid
+          "Ready" card covered the first lines of an answer whenever
+          the list was scrolled even slightly (the 20:30 screenshot:
+          "...alize and ...ine retail ...nces." cut by the card), or
+          at any scroll while streaming. In flow it can never cover
+          message text, at any scroll position or phone width. The
+          controls are small blurred pills so they stay legible without
+          becoming a bar again.
           ONE Credon: avatar top-middle, live status line under it, tap
           opens Activity. No per-message avatars anywhere. The button is
           ONE mount — the live bundle was audited for the 4-avatar bug
@@ -1678,13 +1724,13 @@ export function Workspace() {
           paint — to four avatars.
           READING MODE: once the list is scrolled down past 72px the
           header collapses to a small low-opacity chip (avatar scaled
-          to ~27px, status line folded away, side pills faded) so it
-          never covers message text while scrolling; it springs back
-          to full size at the top of the list or while streaming. Only
-          the inner visuals shrink — the button itself keeps its full
-          48px hit area in both states, so the tap target never drops
-          below 44px. Tap still opens Activity in both states. */}
-        <header className="pointer-events-none absolute inset-x-0 top-0 z-30 px-3 py-2">
+          to ~27px, status line folded away, side pills faded) to give
+          back room while reading; it springs back to full size at the
+          top of the list or while streaming. Only the inner visuals
+          shrink — the button itself keeps its full 48px hit area in
+          both states, so the tap target never drops below 44px. Tap
+          still opens Activity in both states. */}
+        <header className="shrink-0 px-3 py-2">
           <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
             <div className={`pointer-events-auto flex items-center justify-start pt-2 transition-opacity duration-300 ${headerFull ? "" : "opacity-60"}`}>
               <button
@@ -1744,7 +1790,7 @@ export function Workspace() {
         {/* messages */}
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
           {messages.length === 0 ? (
-            <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-24">
+            <div className="mx-auto w-full max-w-3xl px-4 pb-10 pt-6">
               <EmptyStateHero name={displayName} onPick={(q) => (mode === "agent" ? setQuery(q) : void send(q))} mode={mode} sessions={sessions} subjects={memory.subjects} />
               <SkillsPanel
                 onRunSkill={(req) => void handleRunSkill(req)}
@@ -1755,7 +1801,7 @@ export function Workspace() {
               />
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-7 px-4 pb-10 pt-24">
+            <div className="mx-auto w-full max-w-3xl space-y-7 px-4 pb-10 pt-6">
               {messages.map((message, index) => (
                 <div key={`${message.timestamp}-${index}`}>
                   <ChatMessage
@@ -1763,6 +1809,8 @@ export function Workspace() {
                     index={index}
                     streaming={streaming}
                     ackKey={message.role === "user" && index === lastUserIndex ? avatarAckKey : 0}
+                    avatarState={avatarState}
+                    isLatestUser={message.role === "user" && index === lastUserIndex}
                     onRegenerate={!message.streaming && index === messages.length - 1 && message.role === "assistant" ? regenerate : undefined}
                     onFeedback={!message.streaming ? giveFeedback : undefined}
                     onSuggestion={(s) => void send(s)}

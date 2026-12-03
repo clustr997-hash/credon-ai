@@ -2287,7 +2287,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
             style_hints=style_hints or None,
         )
         answer = _clean_answer(fast_answer)
-        suggestions = extract_suggestions(answer)
+        suggestions = extract_suggestions(answer, query=cleaned_query)
         answer = trim_answer_suggestions(answer)
         instant_confidence: Literal["high", "medium", "low"] = "low" if _is_honest_fallback(answer) else "high"
         save_message(payload.user_id, payload.session_id, "assistant", answer)
@@ -2401,7 +2401,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
         answer, arbitration_source = model_answer, "model"
 
     # Extract suggestions + trim from selected answer
-    suggestions = extract_suggestions(answer)
+    suggestions = extract_suggestions(answer, query=cleaned_query)
     answer = trim_answer_suggestions(answer)
 
     # Cross-check answer quality
@@ -2995,7 +2995,7 @@ def chat_stream(payload: ChatRequest):
             style_hints=style_hints or None,
         )
         answer_text = _clean_answer(fast_answer)
-        suggestions = extract_suggestions(answer_text)
+        suggestions = extract_suggestions(answer_text, query=cleaned_query)
         answer_text = trim_answer_suggestions(answer_text)
         instant_confidence = "low" if _is_honest_fallback(answer_text) else "high"
         save_message(payload.user_id, payload.session_id, "assistant", answer_text)
@@ -3163,7 +3163,7 @@ def chat_stream(payload: ChatRequest):
             yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"
 
         # Extract suggestions before trimming
-        suggestions = extract_suggestions(answer_text)
+        suggestions = extract_suggestions(answer_text, query=cleaned_query)
         answer_text = trim_answer_suggestions(answer_text)
 
         # Cross-check answer quality
@@ -3211,7 +3211,7 @@ def chat_stream(payload: ChatRequest):
             **({'suggested_skill': skill_hint} if skill_hint else {}),
             **(_image_response_metadata() if images_payload else {}),
         }
-        yield f"data: {_json.dumps({'type': 'done', 'latency_ms': elapsed, 'confidence': adj_confidence, 'suggestions': suggestions, 'metadata': done_metadata})}\n\n"
+        yield f"data: {_json.dumps({'type': 'done', 'answer': answer_text, 'latency_ms': elapsed, 'confidence': adj_confidence, 'suggestions': suggestions, 'metadata': done_metadata})}\n\n"
 
     return StreamingResponse(_stream_events(), media_type="text/event-stream")
 

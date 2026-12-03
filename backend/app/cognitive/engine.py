@@ -237,7 +237,21 @@ class CognitiveEngine:
         m = _re.search(r"You might also want to know:(.*?)$", answer, _re.S | _re.I)
         if m:
             items = _re.findall(r"^[-*\d.\s]+(.+)$", m.group(1), _re.M)
-            return [i.strip()[:120] for i in items if len(i.strip()) > 8][:3]
+            parsed = [i.strip()[:120] for i in items if len(i.strip()) > 8][:3]
+            # Same relevance filter as the main chat path: the model can
+            # drift to another sense of a shared word (e.g. "Ergo stool"
+            # for Amazon Ergo the AI model). Drop drifted items; the
+            # generic fallbacks below are topic-neutral, so they stay.
+            try:
+                from app.services.answer_validator import filter_suggestions
+                kept = filter_suggestions(parsed, query, answer)
+                if kept:
+                    return kept
+            except Exception:
+                return parsed
+            # All parsed items drifted off-topic: fall through to the
+            # generic topic-neutral fallbacks below rather than showing
+            # a wrong-topic suggestion.
         base = (query[:60] + " ") if query else ""
         return [f"Go deeper: {base}step by step".strip()[:120],
                 "Show me a concrete example",

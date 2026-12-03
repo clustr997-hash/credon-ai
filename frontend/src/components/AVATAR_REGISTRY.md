@@ -85,6 +85,19 @@ confused / sorry / happy, flashed ~2.5s by the workspace via
 `flashMood`) > streaming (thinking stage → thinking, else working)
 > offline → sleeping > idle.
 
+**Where the resolved state shows:** the workspace calls
+`resolveAvatarState()` once and passes the one result to all three
+places, so they can never disagree — the header avatar (44px, with
+the status line), the Activity panel preview (56px), and the
+reaction chip on the **latest user message only** (`message.tsx`,
+`avatarState` + `isLatestUser` props). The chip is the only
+per-message avatar; older user messages never get one. The look is
+the same everywhere too: every `CredonAvatar` reads the stored look
+(`loadCredonLook` + `LOOK_CHANGED_EVENT`), so switching looks in the
+Activity panel or by a chat command ("wear the wizard hat") changes
+the header, the panel, and the message chip at once — no second
+picker, no per-surface look state.
+
 The header status line follows the same source of truth:
 `credonStatusText(stage, streaming, online)` reads "Sleeping — net
 is off" when offline and idle.
@@ -122,6 +135,20 @@ run outcomes for the avatar.
 - **One preview + labelled buttons, never a thumbnail row.** The
   picker shows a single 72px preview and one button per look. The
   4-avatar row must never come back.
+- **The header is in flow — never float it over the chat again.**
+  The header is a normal row above the message list that reserves
+  its own height. It used to be `absolute` over the scrollport, and
+  its solid-background "Ready" card covered the first lines of an
+  answer whenever the list was scrolled even slightly (the list's
+  pt-24 only cleared it at scrollTop 0, and the collapse only kicked
+  in past 72px — plus streaming forced it full at any scroll). In
+  flow it can never cover message text, at any scroll position or
+  phone width. The collapse-on-scroll stays, but only to give back
+  room while reading.
+- **The message chip is the only per-message avatar, and only on
+  the latest user message.** It renders when `isLatestUser` is true
+  and mirrors the workspace's resolved `avatarState` — never a
+  static image, never on older user messages, never a row of them.
 - **No `backdrop-filter: blur` on any element containing an
   animating avatar.** The old 4-avatar ghost-copy bug was a paint
   artefact of exactly that combination (Android Chrome). The header
