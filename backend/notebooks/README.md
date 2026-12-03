@@ -223,3 +223,28 @@ Ollama and serve it through the backend's existing Ollama route
   validated only (nbformat valid, dataset loads 500 lines, formatting
   matches the pilot, all URLs return 200). Model loading, training,
   and eval run only on a Colab GPU.
+
+### Kaggle variant — `credon_qlora_v1_kaggle.ipynb`
+
+Same v1 run, adapted for Kaggle's free GPU (30 hrs/week, T4 x2,
+12-hour sessions) after Colab's free GPU quota refused a T4 twice on
+2 Dec 2026. The Colab version is untouched. Base model is the
+bake-off winner, **Granite 4.2 8B** (`ibm-granite/granite-4.2-8b`,
+mean F1 0.353) — Granite only, with a clear error for anything else.
+Loader is plain transformers + PEFT, no Unsloth: Unsloth's Granite
+path is disabled and its patcher assumes tied weights, which is
+false for Granite 4.2. Differences from the Colab version: outputs
+to `/kaggle/working/credon-v1/` (download from the notebook Output
+tab), model weights download to scratch disk (`/tmp/hf-cache`, with
+a hard stop if under 20 GB free — training cannot proceed without
+the model), per-device batch 1 × grad-accum 8 (safer on the 15 GB
+T4), and re-run guards so a finished adapter is re-used for eval
+and a finished eval is re-used instead of regenerating. Kaggle
+settings before running: Accelerator **GPU T4 x2**, Internet **ON**
+(phone-verified account — Shinde090907); run with **Save & Run
+All**. Total time roughly **60–120 minutes** (~2 hrs of the 30
+hrs/week quota). A plain `.py` script version
+(`credon_qlora_v1_kaggle.py`, same cells in order) ships alongside
+as a fallback if the GitHub-raw import ever fails. GPU steps are
+untested until this run — dry-run validated only, as for the Colab
+version.
