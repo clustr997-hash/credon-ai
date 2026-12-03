@@ -1,7 +1,12 @@
 import type { Metadata } from "next";
 import { MetaPage } from "@/components/meta-page";
 
-export const metadata: Metadata = { title: "About Credon" };
+export const metadata: Metadata = {
+  title: "About Credon",
+  description:
+    "Credon is one person's own AI, built by Swapnil: an assistant that does finished work instead of just chatting — research with real sources, exam prep, document reading, and small jobs carried out end to end.",
+  alternates: { canonical: "/about" },
+};
 
 export default function AboutPage() {
   return (
@@ -30,11 +35,11 @@ export default function AboutPage() {
       <h2>Learning to be its own mind</h2>
       <p>
         The plan is for Credon to learn from its own training data, not just rent answers from
-        other models. A first dataset of 100 teacher-written examples — concepts, study plans,
-        cited research and Hinglish answers — is being distilled now, with a 50-question blind
-        test set that is never trained on. A small pilot fine-tune (Qwen3-8B, QLoRA) is running
-        on a free Colab GPU as the first step. When that model is ready, it takes over from the
-        temporary engine.
+        other models. A first dataset of 500 teacher-written examples — concepts, study plans,
+        cited research and Hinglish answers — is complete, with a 50-question blind test set
+        that is never trained on. A bake-off on a free Kaggle GPU picked Granite 4.2 8B as the
+        base model, and the first QLoRA fine-tune is running there now. When that model is
+        ready, it takes over from the temporary engine.
       </p>
 
       <h2>What Credon is for</h2>

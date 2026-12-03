@@ -72,6 +72,18 @@ class NotificationTestRequest(BaseModel):
     body: str = Field(min_length=1, max_length=400)
 
 
+class TranscriptFile(BaseModel):
+    """A file attached to a transcript message (generated PDF, built
+    page…). Saved with the message so the download chip survives a
+    reload — previously files only rode the live SSE `done` event."""
+    path: str = ""
+    size: int = 0
+    preview: str = ""
+    download_url: str = ""
+    preview_url: str = ""
+    modified: str = ""
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     text: str
@@ -80,6 +92,7 @@ class ChatMessage(BaseModel):
     confidence: str = ""
     sources: list[Source] = []
     images: list[ImageResult] = []
+    files: list[TranscriptFile] = []
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

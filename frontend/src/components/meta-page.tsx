@@ -28,7 +28,7 @@ export function MetaPage({
           </Link>
         </nav>
       </header>
-      <main className="mx-auto max-w-3xl px-5 py-14">
+      <main id="main" className="mx-auto max-w-3xl px-5 py-14">
         <h1 className="font-display text-4xl tracking-tight md:text-5xl">{title}</h1>
         {updated && <p className="mt-3 text-[13px] text-stone-500">Last updated: {updated}</p>}
         <div className="legal-body mt-10 space-y-8 text-[15px] leading-[1.8] text-stone-700 [&_a]:font-medium [&_a]:text-[#b4552e] [&_a:hover]:underline [&_h2]:mt-10 [&_h2]:font-display [&_h2]:text-2xl [&_h2]:tracking-tight [&_h2]:text-stone-900 [&_li]:mb-2 [&_strong]:font-semibold [&_strong]:text-stone-900 [&_ul.list]:list-disc [&_ul.list]:space-y-1 [&_ul.list]:pl-6">

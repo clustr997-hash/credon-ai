@@ -4,7 +4,7 @@ description: Review pasted code for bugs, logic errors, and security issues, wit
 when_to_use: "review my code", "find bugs in this code", "check this code for problems", "debug my code"
 inputs: pasted code (+ language, optional)
 outputs: bug list + security notes + concrete fixes
-route: POST /api/v1/agent/run (code-review plan)
+route: POST /api/v1/agent/run (generic agent plan)
 mode: agent
 ---
 # Code Review

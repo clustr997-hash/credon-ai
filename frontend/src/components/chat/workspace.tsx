@@ -7,10 +7,13 @@ import { firebaseAuth } from "@/lib/firebase-client";
 import {
   backendProbeOk,
   backendReachable,
+  fetchUserProfile,
   getLiveApiBase,
   markBackendUnreachable,
+  migrateGuestSessions,
   newSessionId,
   resetBackendProbe,
+  saveUserProfile,
   streamSSE,
   type AgentStep,
   type Message,
@@ -43,10 +46,9 @@ import { ChatMessage, EmptyStateHero, TypingIndicator } from "./message";
 import { AgentPanel, ScheduleDialog } from "./agent-panel";
 import { AgentWorkspace } from "./agent-workspace";
 import { ArtifactPanel } from "./artifact-panel";
-import { PreviewModal, type PreviewTarget } from "./preview-modal";
+import { PreviewModal, previewUrlForFile, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
-import { credonStatusText, saveCredonLook } from "@/components/credon-avatar";
-import { CredonMark } from "@/components/logo";
+import { CredonAvatar, credonStatusText, saveCredonLook } from "@/components/credon-avatar";
 import { CREDON_LOOKS, matchLookCommand, resolveAvatarState } from "@/components/credon-avatar-registry";
 import type { CredonState } from "@/components/credon-avatar-registry";
 import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
@@ -62,6 +64,7 @@ const STAGE_LABELS: Record<string, string> = {
   searching: "Searching sources…",
   evaluating: "Evaluating sources…",
   thinking: "Thinking…",
+  working: "Working…",
   generating: "Composing answer…",
   composing: "Polishing response…",
 };
@@ -72,9 +75,31 @@ const TIMELINE_LABELS: Record<string, string> = {
   searching: "Searching the web",
   evaluating: "Checking sources",
   thinking: "Thinking",
+  working: "Working",
   generating: "Writing your answer",
   composing: "Polishing your answer",
 };
+
+/** Tool-event kinds that PAUSE an agent run mid-flight instead of
+ * finishing it. The backend ends the SSE stream with a `done` event
+ * right after emitting one of these (agent.py: the ASK gates —
+ * plan_approval, approval_required — and the ask-a-question
+ * options_request), so `streaming`/`stage` go quiet while the job is
+ * actually unfinished: steps still pending/running, an approval or
+ * question card on screen. A `denied` event is NOT a pause — the run
+ * was refused outright, so the job is over and "Ready" is honest. */
+const PAUSE_EVENT_NAMES = new Set(["approval_required", "plan_approval", "options_request"]);
+
+/** True when an agent turn is paused on the user: it emitted a pause
+ * event and its steps are unfinished. Checked against the latest
+ * message, so a finished run (all steps done) or a later chat turn
+ * never counts as paused. */
+function agentIsPaused(agent: NonNullable<Message["agent"]> | null | undefined): boolean {
+  if (!agent) return false;
+  const paused = (agent.toolEvents ?? []).some((e) => PAUSE_EVENT_NAMES.has(e.name));
+  if (!paused) return false;
+  return (agent.steps ?? []).some((s) => s.status === "pending" || s.status === "running");
+}
 
 type Attachment = { file: File; kind: "image" | "pdf"; text?: string; objectUrl?: string; unreadable?: boolean };
 
@@ -119,12 +144,27 @@ export function Workspace() {
   const [query, setQuery] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [stage, setStage] = useState<string | null>(null);
+  /* Pre-run work with a real label: reading a pasted page or an
+   * attached file happens BEFORE setStreaming(true) (the assistant
+   * message doesn't exist yet), so without this the avatar sat on
+   * "Ready" for the whole ingest — seconds of real work with a fake
+   * idle. While set, the avatar shows the thinking scene and the
+   * header shows this exact label; cleared the moment the run starts.
+   * Never a fake "working": it is only set around the two real awaits
+   * in send() (link read, file ingest). */
+  const [preparing, setPreparing] = useState<string | null>(null);
   /* Live run timeline for the Activity panel: one entry per stage the
    * run actually went through, with the time it started. Completed
    * steps stay visible for the rest of the chat; a new run starts a
    * fresh timeline. Never invented — only real stage changes land here. */
   const [runTimeline, setRunTimeline] = useState<ActivityStep[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  /* Paused-agent flag, set synchronously by engineAgent's `tool`
+   * handler when the backend pauses the run on the user and read by
+   * its `done` handler — a ref, not state, because the `done` event
+   * can arrive in the same SSE batch before React has re-rendered the
+   * tool event into messages. Reset at the start of every send(). */
+  const agentPausedRef = useRef(false);
   // Latest messages, readable after an awaited send() resolves: state
   // itself may not have flushed yet, so the skill-result check below
   // reads the ref instead of the stale closure value.
@@ -181,7 +221,6 @@ export function Workspace() {
       window.removeEventListener("offline", off);
     };
   }, []);
-  const [web, setWeb] = useState(true);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
@@ -233,7 +272,40 @@ export function Workspace() {
       if (moodTimerRef.current) clearTimeout(moodTimerRef.current);
     };
   }, []);
-  const avatarState = resolveAvatarState({ streaming, stage, online: isOnline, mood: transientMood });
+  /* ── avatar state + header status: the ONE derivation ──
+   * The old code fed resolveAvatarState only `streaming` + `stage`,
+   * and both go quiet the moment an SSE stream ends — so the avatar
+   * fell back to idle/"Ready" in three situations where Credon was
+   * NOT actually free:
+   *  1. Pre-run work: reading a pasted page / attached file happens
+   *     before setStreaming(true). `preparing` covers it — the avatar
+   *     shows thinking and the header names the real job.
+   *  2. Paused agent run: the backend ends the stream with `done`
+   *     right after an approval/question event while steps are still
+   *     pending. `agentAwaiting` covers it — the header says "Waiting
+   *     for you…" instead of "Ready". The avatar animation stays idle
+   *     (the engine really isn't computing) but the LABEL never claims
+   *     the job is done. Checked against the latest message only, so
+   *     a later chat turn clears it.
+   *  3. Stale "running" steps from an interrupted run: those are fixed
+   *     at the source (useAgentWorkspace live-gates them to pending),
+   *     so they never reach this derivation as "working".
+   * "Ready" therefore shows only when nothing is streaming, nothing
+   * is being prepared, and no agent turn is paused on the user — i.e.
+   * truly idle. `headerStatus` is the single string the header AND
+   * the Activity panel render, so the two can never contradict. */
+  const lastMsg = messages[messages.length - 1];
+  const agentAwaiting = !streaming && agentIsPaused(lastMsg?.agent);
+  const avatarBusy = streaming || preparing !== null;
+  const headerStatus =
+    preparing ??
+    (agentAwaiting ? "Waiting for you…" : credonStatusText(stage, streaming, isOnline));
+  const avatarState = resolveAvatarState({
+    streaming: avatarBusy,
+    stage: preparing ? "thinking" : stage,
+    online: isOnline,
+    mood: transientMood,
+  });
 
   /* ── header: in flow, get out of the way while reading ──
    * The header used to float (absolute) over the message list, so at
@@ -289,6 +361,15 @@ export function Workspace() {
         setIsGuest(false);
         setUser(firebaseUser);
         setUserId(firebaseUser.uid);
+        // Guest → signed-in migration: chats started under the guest id
+        // (localStorage credon-uid) move onto the Firebase uid once, so
+        // they don't vanish the moment the user signs in. Idempotent
+        // server-side; the localStorage swap below stops repeat calls.
+        const guestId = localStorage.getItem("credon-uid");
+        if (guestId && guestId !== firebaseUser.uid) {
+          localStorage.setItem("credon-uid", firebaseUser.uid);
+          void migrateGuestSessions(guestId, firebaseUser.uid).catch(() => {});
+        }
       } else if (!guest) {
         router.replace("/login");
         return;
@@ -308,6 +389,30 @@ export function Workspace() {
     if (!userId) return;
     setCurrentSession((prev) => prev || newSessionId());
 
+    // Server profile is the source of truth for the name: the Profile
+    // modal used to save it only to localStorage, so it never showed on
+    // another device. Local values win where set; server fills gaps.
+    void fetchUserProfile(userId)
+      .then((p) => {
+        // Fallback (round-4 item 7): a signed-in user who never saved a
+        // profile has an empty server profile AND an empty memory, so
+        // Settings → Your Profile showed Name "—". The Firebase
+        // displayName is the real name — seed it so the profile never
+        // shows all-blank for a signed-in user. Role / Subjects have
+        // no account fallback and stay blank until typed, never invented.
+        const fallbackName = p.name || user?.displayName || "";
+        if (!fallbackName && !p.role && !p.subjects && !p.language && !p.notes) return;
+        setMemory((prev) => ({
+          ...prev,
+          name: prev.name || fallbackName,
+          role: prev.role || p.role,
+          subjects: prev.subjects || p.subjects,
+          language: prev.language || p.language,
+          notes: prev.notes || p.notes,
+        }));
+      })
+      .catch(() => {});
+
     void getLiveApiBase().then(async (base) => {
       const reachable = backendReachable();
       if (reachable) {
@@ -322,8 +427,12 @@ export function Workspace() {
           /* direct mode */
         }
         fetch(`${base}/api/v1/chats/${encodeURIComponent(userId)}`)
-          .then((r) => r.json())
-          .then((list) => setSessions(Array.isArray(list) ? list : []))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((list) => {
+            // A failed refresh must never wipe the sidebar: only apply
+            // when the server actually returned a session list.
+            if (Array.isArray(list)) setSessions(list);
+          })
           .catch(() => {});
       }
       if (directAvailable()) {
@@ -431,7 +540,15 @@ export function Workspace() {
     try {
       const base = await getLiveApiBase();
       const r = await fetch(`${base}/api/v1/chats/${encodeURIComponent(userId)}/${id}`);
+      if (!r.ok) {
+        notify("Could not load that chat");
+        return;
+      }
       const data = await r.json();
+      if (!Array.isArray(data.messages)) {
+        notify("Could not load that chat");
+        return;
+      }
       const restored: Message[] = (data.messages || []).map((m: Record<string, unknown>) => ({
         role: m.role as Message["role"],
         text: String(m.text ?? ""),
@@ -439,6 +556,13 @@ export function Workspace() {
         sources: (m.sources as Source[]) || [],
         thinking: (m.thinking as string) || "",
         timestamp: Date.parse(String(m.created_at ?? "")) || Date.now(),
+        // Files + agent state ride the transcript now (chat_store saves
+        // them with the message): without these the PDF download chip
+        // and the agent workspace vanished on reload (round-4 live
+        // test, 3 Dec). The agent state lives in metadata.agent —
+        // ChatMessage carries metadata through unchanged.
+        files: (m.files as WorkspaceFile[]) || [],
+        agent: ((m.metadata as { agent?: Message["agent"] } | undefined)?.agent as Message["agent"]) || null,
       }));
       setMessages(restored);
       setCurrentSession(id);
@@ -492,10 +616,39 @@ export function Workspace() {
         setTimeout(() => setUploadStatus(null), 2600);
         setUploading(false);
       } else {
-        // Images: no in-browser OCR on this deployment, and the backend
-        // has no Tesseract binary on the free tier — mark it so the chip
-        // and preview say so instead of pretending the text was read.
-        att.unreadable = true;
+        // Images: read them through the backend at attach time, like
+        // PDFs — POST /ingest/image runs Groq vision first (no OCR key
+        // needed) and returns the transcribed text. Only mark the chip
+        // "no text" when that ingest actually comes back empty/failed.
+        // (Previously every image was marked unreadable up front, so
+        // the chip said "no text" even for a page full of text.)
+        if (backendReachable()) {
+          setUploading(true);
+          setUploadStatus(`Reading ${file.name}…`);
+          try {
+            const base = await getLiveApiBase();
+            const form = new FormData();
+            form.append("user_id", userId);
+            form.append("file", file);
+            const res = await fetch(`${base}/api/v1/ingest/image`, { method: "POST", body: form });
+            const data = await res.json();
+            const seen = String(data.vision_text || data.transcribed_text || data.image_context || data.ocr_text || "").trim();
+            if (seen) {
+              att.text = seen;
+              setUploadStatus(`${file.name} ready — ${seen.length.toLocaleString()} characters read`);
+            } else {
+              att.unreadable = true;
+              setUploadStatus(`No readable text in ${file.name} — try a clearer, well-lit photo. You can still preview it.`);
+            }
+          } catch {
+            att.unreadable = true;
+            setUploadStatus(`Couldn't read ${file.name} — the engine didn't answer. You can still preview it.`);
+          }
+          setTimeout(() => setUploadStatus(null), 2600);
+          setUploading(false);
+        } else {
+          att.unreadable = true;
+        }
       }
       setAttachments((prev) => [...prev, att]);
     }
@@ -685,6 +838,8 @@ export function Workspace() {
     // stays in the composer: extraction must finish first, so the text
     // below is complete when the message is sent.)
     if ((!text && attached.length === 0) || streaming || !authReady) return;
+    // A new run starts fresh — a previous run's pause no longer applies.
+    agentPausedRef.current = false;
     setAvatarAckKey((k) => k + 1); // avatar reacts the moment a message is sent — before the look-command / image-gen early returns, so every real send reacts
     if (!text) text = defaultInstructionFor(attached);
     // Skills run through Agent mode even when the composer is in chat mode.
@@ -705,6 +860,10 @@ export function Workspace() {
     const urlMatch = text.match(/https?:\/\/[^\s)]+/);
     let linkContext = "";
     if (urlMatch && backendReachable() && runMode !== "agent") {
+      // Real work before the run starts: the avatar must show it,
+      // not "Ready". Cleared right after — before the image-gen early
+      // return below, so no label can leak past this block.
+      setPreparing("Reading that page…");
       try {
         const base = await getLiveApiBase();
         setUploadStatus(`Reading ${new URL(urlMatch[0]).hostname}…`);
@@ -718,6 +877,7 @@ export function Workspace() {
       } catch {
         setUploadStatus(null);
       }
+      setPreparing(null);
     }
 
     /* image generation shortcut */
@@ -740,6 +900,10 @@ export function Workspace() {
      * reply. Attachments with browser text stay fire-and-forget so a
      * slow ingest never delays the chat. */
     if (attached.length > 0 && backendReachable()) {
+      // Real work before the run starts (vision/OCR ingest can take
+      // seconds): the avatar must show it, not "Ready". Cleared right
+      // after the await, before the run itself starts.
+      setPreparing("Reading your file…");
       const base = await getLiveApiBase().catch(() => null);
       if (base) {
         await Promise.all(
@@ -769,6 +933,7 @@ export function Workspace() {
           })
         );
       }
+      setPreparing(null);
     }
     // An unreadable attachment means Credon can't do the job for the
     // file — the sorry reaction, while the answer itself says so
@@ -835,12 +1000,17 @@ export function Workspace() {
     } finally {
       setStreaming(false);
       setStage(null);
+      setPreparing(null);
       abortRef.current = null;
       if (backendReachable()) {
         const base = await getLiveApiBase();
         fetch(`${base}/api/v1/chats/${encodeURIComponent(userId)}`)
-          .then((r) => r.json())
-          .then((list) => setSessions(Array.isArray(list) ? list : []))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((list) => {
+            // A failed refresh must never wipe the sidebar: only apply
+            // when the server actually returned a session list.
+            if (Array.isArray(list)) setSessions(list);
+          })
           .catch(() => {});
       }
     }
@@ -938,7 +1108,6 @@ export function Workspace() {
         query: text,
         language: "auto",
         model: selectedModel || null,
-        use_web: web,
         deep_think: mode === "think",
         code_mode: false,
         // The attached file's text, sent top-level AND in metadata: the
@@ -1001,6 +1170,13 @@ export function Workspace() {
               suggestions: event.suggestions ?? [],
               metadata: event.metadata,
               files: event.files ?? [],
+              // The backend's done event carries the final,
+              // answer-filtered sources (round-4: only sources that
+              // support a claim in the answer survive). Apply them
+              // here so the live display matches what a refresh shows
+              // — previously only the early `sources` event fed the
+              // panel, so filtered-out sources stayed visible live.
+              sources: event.sources ?? [],
               ...(finalText ? { text: finalText } : {}),
             });
             // The job landed — celebrate for a couple of seconds.
@@ -1167,7 +1343,6 @@ export function Workspace() {
         user_id: userId,
         session_id: currentSession,
         goal,
-        use_web: web,
         max_steps: 4,
         context,
         is_follow_up: messages.some((m) => m.agent),
@@ -1191,6 +1366,12 @@ export function Workspace() {
             });
             break;
           case "tool":
+            // A pause-kind tool event ends this stream with `done`
+            // while the job is unfinished — remember it synchronously
+            // (a ref: the `done` event can arrive before React has
+            // re-rendered the tool event into messages) so the `done`
+            // handler below doesn't celebrate a paused run.
+            if (PAUSE_EVENT_NAMES.has(String(event.name))) agentPausedRef.current = true;
             setMessages((prev) => {
               const next = [...prev];
               const idx = next.findIndex((m) => m.streaming);
@@ -1231,9 +1412,13 @@ export function Workspace() {
           }
           case "step_start":
             // The agent run is past planning once a step starts: move the
-            // live stage (header status + Activity timeline) to Thinking
-            // so it doesn't sit on "Planning…" for the whole run.
-            setStage("thinking");
+            // live stage (header status + Activity timeline) to "working"
+            // — the step is executing (research / browse / reason /
+            // code), so the avatar shows its working scene and the
+            // status reads "Working…". "Thinking" is the engine reasoning
+            // in chat mode, not an agent step running, and the stage must
+            // never sit on "Planning…" for the whole run.
+            setStage("working");
             setMessages((prev) => {
               const next = [...prev];
               const idx = next.findIndex((m) => m.streaming);
@@ -1272,11 +1457,14 @@ export function Workspace() {
             });
             break;
           case "file":
-            // A file being written is the agent producing output: move
-            // the live stage to "composing" so the Activity timeline
-            // shows a real step for it instead of sitting on
-            // "Thinking" until the run ends.
-            setStage("composing");
+            // A file being written is the agent producing output — the
+            // run is still working the job, so the live stage stays on
+            // "working" (the file itself shows in the Files pane and
+            // the terminal). It must NOT flip to "composing": that
+            // stage means polishing the final answer, which is not
+            // what a file write is, and the timeline would gain a fake
+            // "Polishing your answer" step mid-run.
+            setStage("working");
             setAgentFiles((prev) => {
               const exists = prev.find((f) => f.path === event.file.path);
               if (exists) return prev.map((f) => (f.path === event.file.path ? event.file : f));
@@ -1285,8 +1473,13 @@ export function Workspace() {
             break;
           case "done":
             patch({ streaming: false, text: event.answer ?? "", sources: event.sources ?? [], metadata: event.metadata, files: event.files ?? [] });
-            // The Agent job landed — celebrate for a couple of seconds.
-            flashMood("celebrating");
+            // The job landed — celebrate for a couple of seconds. But
+            // NOT when the run paused on the user (approval / question):
+            // the backend ends the stream with `done` right after a
+            // pause event while steps are unfinished, and celebrating
+            // an unfinished job is a fake completion. The header then
+            // shows "Waiting for you…" from the paused turn instead.
+            if (!agentPausedRef.current) flashMood("celebrating");
             if (voiceReplies && event.answer) speak(String(event.answer));
             break;
         }
@@ -1622,10 +1815,15 @@ export function Workspace() {
   }
 
   const lastMessage = messages[messages.length - 1];
-  /* Docked Agent Workspace: the latest agent run, fed by live state
-   * (agentFiles from real file events). Older agent runs keep their
-   * state in messages[] but no longer get an inline panel — the
-   * per-message mount in message.tsx was removed with this. */
+  /* Agent Workspace, mounted per agent turn (see the message list
+   * below): the workspace renders directly above its own answer,
+   * immediately after the user's message — never docked below the
+   * whole list, where the answer used to end up above it. The latest
+   * agent message is the live run: its Files pane merges the live
+   * file events (agentFiles) with the files its `done` event carried,
+   * deduped by path. Older agent turns keep only their own
+   * message.files, so a later run's files never leak into an earlier
+   * turn's workspace in scroll-back. */
   const latestAgentMessage = [...messages].reverse().find((m) => m.agent);
   /* The reaction chip lives on the just-sent user message: only the
    * latest user message gets the current ackKey; every earlier one gets
@@ -1726,11 +1924,11 @@ export function Workspace() {
           message text, at any scroll position or phone width. The
           controls are small blurred pills so they stay legible without
           becoming a bar again.
-          ONE Credon: the official logo top-middle, live status line
+          ONE Credon: the animated avatar top-middle, live status line
           under it, tap opens Activity. No per-message avatars anywhere. The button is
           ONE mount — the live bundle was audited for the 4-avatar bug
           (22:22 screenshots): the workspace chunk mounts exactly one
-          44px header logo, and no loop in the tree can produce four,
+          44px header avatar, and no loop in the tree can produce four,
           so the copies were a paint artefact of this button, the only
           element that combined backdrop-filter blur with an infinitely
           animating child. The button now has a solid background and NO
@@ -1739,12 +1937,15 @@ export function Workspace() {
           produce four avatars, so there is no longer any path — DOM or
           paint — to four avatars.
           READING MODE: once the list is scrolled down past 72px the
-          header collapses to a small low-opacity chip (logo scaled
+          header collapses to a small low-opacity chip (avatar scaled
           to ~27px, status line folded away, side pills faded) to give
           back room while reading; it springs back to full size at the
           top of the list or while streaming. Only the inner visuals
           shrink — the button itself keeps its full 48px hit area in
-          both states, so the tap target never drops below 44px. Tap
+          both states, so the tap target never drops below 44px. The
+          avatar keeps animating while collapsed: the collapse scales
+          this wrapper, never the avatar, so its own CSS animations
+          (bob, typing, sway, Z) keep running at ~27px. Tap
           still opens Activity in both states. */}
         <header className="shrink-0 px-3 py-2">
           <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
@@ -1777,15 +1978,25 @@ export function Workspace() {
               <span
                 className={`flex origin-top flex-col items-center gap-0.5 transition-all duration-300 ease-out ${headerFull ? "scale-100 opacity-100" : "scale-[0.62] opacity-80"}`}
               >
-                {/* Round-3 phone fix: the top card shows the official
-                  Credon logo (orange swirl C), not the smiley avatar —
-                  Swapnil's screenshot showed the smiley under "Ready". */}
-                <CredonMark size={44} />
+                {/* Round-4 phone fix: the animated 3D avatar is back
+                  at the top — round 3 had swapped it for the static
+                  official logo and Swapnil reported the lost animation
+                  as a regression. The logo stays the brand mark on
+                  landing / favicon / auth; this header is the living
+                  character, driven by the resolved avatarState
+                  (thinking / writing / working / idle / sleeping /
+                  celebrating / confused / sorry / happy). It keeps
+                  animating in the collapsed state too: the collapse
+                  only scales this wrapper, never the avatar itself. */}
+                <CredonAvatar size={44} state={avatarState} />
+                {/* One status string for the whole app (headerStatus):
+                  preparing / waiting / the real stage / "Ready" only
+                  when truly idle. Never a second copy. */}
                 <span
                   className={`max-w-[62vw] truncate overflow-hidden text-center text-[11.5px] transition-all duration-300 ${headerFull ? "max-h-5 opacity-100" : "max-h-0 opacity-0"}`}
-                  style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
+                  style={{ color: avatarBusy || agentAwaiting ? "var(--accent-text)" : "var(--text-faint)" }}
                 >
-                  {credonStatusText(stage, streaming, isOnline)}
+                  {headerStatus}
                 </span>
               </span>
             </button>
@@ -1823,6 +2034,53 @@ export function Workspace() {
             <div className="mx-auto w-full max-w-3xl space-y-7 px-4 pb-10 pt-6">
               {messages.map((message, index) => (
                 <div key={`${message.timestamp}-${index}`}>
+                  {/* Agent turn order: workspace FIRST, answer below.
+                    The assistant message carries the run's agent state
+                    (plan / step / file events fold into message.agent
+                    while it streams), so the workspace mounts here —
+                    directly after the user's message — and stays
+                    visible while the agent works; the answer streams
+                    in underneath it. Non-agent messages have no
+                    .agent, so they render exactly as before. */}
+                  {message.agent && (
+                    <AgentPanel
+                      agent={message.agent}
+                      streaming={Boolean(message.streaming)}
+                      files={
+                        message === latestAgentMessage
+                          ? [
+                              ...new Map(
+                                [...(message.files ?? []), ...agentFiles].map(
+                                  (f) => [f.path, f] as const
+                                )
+                              ).values(),
+                            ]
+                          : [...(message.files ?? [])]
+                      }
+                      sources={message.sources ?? []}
+                      reportText={message.text}
+                      onSchedule={() => setScheduleOpen(true)}
+                      onPreviewFile={async (file) => {
+                        // Built HTML (game / tool): open it in the preview
+                        // modal, where it actually runs and can be shared.
+                        // The inline URL comes from the backend
+                        // (preview_url) or is derived from the download
+                        // URL (+inline=1); the share link IS the playable
+                        // page, served by Credon's own backend.
+                        const base = await getLiveApiBase();
+                        const rel = file.preview_url ?? (file.download_url ? previewUrlForFile(file.download_url) : undefined);
+                        if (!rel) return;
+                        const abs = `${base}${rel}`;
+                        setPreviewTarget({ kind: "html", name: file.path.split("/").pop() || file.path, url: abs, shareUrl: abs });
+                      }}
+                      // One-tap resume after a plan approval (round-4
+                      // final sweep): re-sends the same goal in agent
+                      // mode, which consumes the stored approval and
+                      // executes — the user no longer has to re-type
+                      // the goal by hand after tapping Approve.
+                      onRunApproved={(goal) => void send(goal, { forceMode: "agent" })}
+                    />
+                  )}
                   <ChatMessage
                     message={message}
                     index={index}
@@ -1847,16 +2105,6 @@ export function Workspace() {
                   )}
                 </div>
               ))}
-              {latestAgentMessage?.agent && (
-                <AgentWorkspace
-                  agent={latestAgentMessage.agent}
-                  streaming={Boolean(latestAgentMessage.streaming)}
-                  files={agentFiles}
-                  sources={latestAgentMessage.sources ?? []}
-                  reportText={latestAgentMessage.text}
-                  onSchedule={() => setScheduleOpen(true)}
-                />
-              )}
             </div>
           )}
         </div>
@@ -1885,8 +2133,6 @@ export function Workspace() {
           streaming={streaming}
           mode={mode}
           onModeChange={setMode}
-          web={web}
-          onWebChange={setWeb}
           models={models}
           selectedModel={selectedModel}
           onSelectModel={setSelectedModel}
@@ -1918,8 +2164,6 @@ export function Workspace() {
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        webSearch={web}
-        onWebSearchChange={setWeb}
         voiceReplies={voiceReplies}
         onVoiceRepliesChange={toggleVoice}
         models={models}
@@ -1950,10 +2194,25 @@ export function Workspace() {
         onSaveMemory={(m) => {
           setMemory(m);
           localStorage.setItem("credon-memory", JSON.stringify(m));
+          // Also save to the server profile so the name (and the rest)
+          // survives reloads on other devices instead of living only
+          // in this browser's localStorage.
+          void saveUserProfile(userId, m).catch(() => {});
           notify("Memory updated");
         }}
       />
-      <KnowledgeModal open={knowledgeOpen} onClose={() => setKnowledgeOpen(false)} userId={userId} />
+      <KnowledgeModal
+        open={knowledgeOpen}
+        onClose={() => setKnowledgeOpen(false)}
+        userId={userId}
+        onOpenDocument={(doc) => {
+          // Library row → canvas: the document opens as an artifact,
+          // where Refine is always available (round-4 live test: the
+          // rows were dead <li>s and Refine was unreachable).
+          setKnowledgeOpen(false);
+          setArtifact({ role: "assistant", text: doc.text, timestamp: Date.now(), sources: [] });
+        }}
+      />
       <TasksModal open={tasksOpen} onClose={() => setTasksOpen(false)} onNotify={notify} />
       <ScheduleDialog
         open={scheduleOpen}
@@ -1966,7 +2225,7 @@ export function Workspace() {
       <AvatarPanel
         open={avatarPanelOpen}
         onClose={() => setAvatarPanelOpen(false)}
-        status={credonStatusText(stage, streaming, isOnline)}
+        status={headerStatus}
         working={streaming}
         avatarState={avatarState}
         activity={avatarActivity}

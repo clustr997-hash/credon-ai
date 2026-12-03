@@ -1,7 +1,12 @@
 import type { Metadata } from "next";
 import { MetaPage } from "@/components/meta-page";
 
-export const metadata: Metadata = { title: "Privacy policy" };
+export const metadata: Metadata = {
+  title: "Privacy policy",
+  description:
+    "What Credon stores about you, in plain language: sign-in data, guest chats, profile and memory, uploaded files, and feedback — and that Credon never sells your data.",
+  alternates: { canonical: "/privacy" },
+};
 
 export default function PrivacyPage() {
   return (

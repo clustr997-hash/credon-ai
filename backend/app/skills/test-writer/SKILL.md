@@ -4,7 +4,7 @@ description: Write unit tests for pasted code, run them, and report pass/fail. U
 when_to_use: "write tests for my code", "add unit tests", "test this function", "write test cases for this code"
 inputs: pasted code or a function to test
 outputs: test files + a run report (pass/fail)
-route: POST /api/v1/agent/run (test-writer plan)
+route: POST /api/v1/agent/run (generic agent plan)
 mode: agent
 ---
 # Test Writer
@@ -16,6 +16,9 @@ mode: agent
    the function.
 3. Run the tests and report the real result — pass/fail counts and any
    failure output. If a test fails because the code is buggy, say so and
-   point at the bug; do not quietly weaken the test.
+   point at the bug; do not quietly weaken the test. Running code needs
+   one approval tap on the plan card first (the run_code step is
+   approval-gated): the first run ends at the approval card, so tell
+   the user to approve once and send the goal again to see the run report.
 4. Needs a working model to write and run the tests. If no model is live,
    say so honestly instead of faking test files or a run report.

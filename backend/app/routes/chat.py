@@ -6,6 +6,7 @@ import json as _json
 import logging
 from collections import OrderedDict
 from threading import Lock
+from urllib.parse import urlparse
 from app.models.schemas import (
     ChatMessage,
     ChatRequest,
@@ -14,6 +15,7 @@ from app.models.schemas import (
     ChatTranscriptResponse,
     ImageResult,
     Source,
+    TranscriptFile,
     FeedbackRequest,
     NotificationTokenRequest,
     NotificationTestRequest,
@@ -35,6 +37,7 @@ from app.services.generation_v2 import (
 from app.services.pipeline import generate_pipeline_stream
 from app.services.models import list_available_models
 from app.services.retrieval_v2 import retrieve_sources, search_images
+from app.services.decision_policy import is_about_me_query, should_search_web
 from app.services.credon_brain import (
     answer_self_question,
     credon_answer,
@@ -48,6 +51,10 @@ from app.services.answer_validator import (
     validate_answer,
     extract_suggestions,
     trim_answer_suggestions,
+    sanitize_unverified_model_claims,
+    finalize_truncated_answer,
+    strip_empty_sections,
+    strip_filler,
 )
 from app.services.push_store import save_user_push_token
 from app.services.push_notify import send_test_push
@@ -106,6 +113,110 @@ def _with_user_profile(query: str, metadata: dict[str, Any]) -> str:
     if not profile:
         return query
     return f"{profile}\n\nUser request: {query}"
+
+
+_PROFILE_BLOCK_RE = re.compile(
+    r"\[USER_PROFILE\].*?\[/USER_PROFILE\]", re.IGNORECASE | re.DOTALL
+)
+
+
+def _strip_user_profile_block(query: str) -> str:
+    """Remove a [USER_PROFILE]...[/USER_PROFILE] block from a query.
+
+    Local copy of the same helper in retrieval_v2 (which also strips
+    the block as defence-in-depth): this module must not import new
+    names from retrieval_v2, because the backend test suite stubs
+    that module with only retrieve_sources/search_images, and an
+    extra import breaks collection of every test file that imports
+    this router.
+    """
+    cleaned = _PROFILE_BLOCK_RE.sub(" ", query or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _profile_name_terms(metadata: dict[str, Any]) -> frozenset[str]:
+    """Words of the user's own name, from the saved profile.
+
+    These words must NEVER count as relevance between a question and a
+    source: a LinkedIn profile of a same-name stranger shares exactly
+    the name and nothing else, and without this exclusion it scores
+    as "relevant" and gets shown — and worse, woven into "your
+    expertise" (round-4 PDF, Q1–Q3).
+    """
+    raw = metadata.get("user_profile")
+    name = raw.get("name") if isinstance(raw, dict) else None
+    if not isinstance(name, str):
+        return frozenset()
+    return frozenset(
+        w.lower() for w in re.findall(r"[A-Za-z]{2,}", name)
+    )
+
+
+def _is_profile_like_source(source: dict[str, Any]) -> bool:
+    """True for social-profile pages (LinkedIn / Instagram / GitHub /
+    Facebook / Blogger profiles). These are not sources for a question
+    unless the question explicitly asks about that platform or person."""
+    url = str(source.get("url") or "").lower()
+    host = urlparse(url).hostname or ""
+    return any(
+        host == d or host.endswith("." + d)
+        for d in (
+            "linkedin.com", "instagram.com", "facebook.com",
+            "github.com", "x.com", "twitter.com", "blogger.com",
+        )
+    )
+
+
+def _about_me_answer(
+    query: str,
+    metadata: dict[str, Any],
+    target_language: str,
+) -> str:
+    """Answer an about-me question ONLY from the user's own saved
+    profile — never from web results about same-name strangers.
+
+    If no subjects/role are saved, say so honestly and ask for them
+    instead of inventing expertise from a stranger's LinkedIn page
+    (round-4 PDF, Q2: Deloitte / PitchBook / Java attributed to him).
+    """
+    raw = metadata.get("user_profile")
+    profile = raw if isinstance(raw, dict) else {}
+    subjects = str(profile.get("subjects") or "").strip()
+    role = str(profile.get("role") or "").strip()
+    name = str(profile.get("name") or "").strip()
+    if target_language == "hinglish":
+        if subjects:
+            return (
+                f"Aapke saved subjects hain: {subjects}. "
+                + (f"Aapka role/goal: {role}. " if role else "")
+                + "Batao kis subject par baat karni hai — main usi par focus karunga."
+            )
+        if role:
+            return (
+                f"Aapka saved role/goal hai: {role}. "
+                "Aapke subjects abhi save nahi hain — bata do, phir main unhi par baat karunga."
+            )
+        return (
+            "Aapke subjects abhi save nahi hain, isliye main guess nahi karunga. "
+            "Apne subjects bata do (ya Profile → Personal memory me save karo) "
+            "aur main unhi par baat karunga."
+        )
+    if subjects:
+        return (
+            f"Your saved subjects are: {subjects}. "
+            + (f"Your role/goal: {role}. " if role else "")
+            + "Tell me which subject you want to dig into and I'll focus on that."
+        )
+    if role:
+        return (
+            f"Your saved role/goal is: {role}. "
+            "Your subjects aren't saved yet — tell me them and I'll talk about those."
+        )
+    return (
+        "Your subjects aren't saved yet, so I won't guess them. "
+        "Tell me your subjects (or save them in Profile → Personal memory) "
+        "and I'll talk about those."
+    )
 
 
 def _response_cache_key(
@@ -703,7 +814,20 @@ def _clean_answer(text: str) -> str:
     out = re.sub(r"(?is)<plan\b[^>]*>.*?</plan>", "", out)
     out = re.sub(r"(?is)</?plan\b[^>]*>", "", out)
     out = re.sub(r"(?im)^\s*(Intent verified|Missing Information|Did I answer the user's actual question|Did I ignore important context|Am I repeating myself|Can this answer be shorter|Is a table better|Should I ask a follow-up question)\s*:?[^\n]*\n?", "", out)
-    out = re.sub(r"\[(\d+)\]", "", out)
+    # Citation markers only: "[1]" after a space or punctuation, or at
+    # a line start. The old blanket `\[(\d+)\]` also ate code ("a[0]"
+    # became "a", "arr[1][2]" became "arr") and years ("[2024]").
+    # An index is attached to an identifier or a "]", a year has 4
+    # digits, and a real citation index is 1–2 digits — all three
+    # stay intact now.
+    out = re.sub(r"(?<![\w\]\)])\[(\d{1,2})\]", "", out)
+    # Headings with nothing under them (a trailing "## Key points",
+    # or one heading straight after another) render as bare labels.
+    out = strip_empty_sections(out)
+    # Vacuous openers/closers ("As an AI language model…", "I hope this
+    # helps!") — the stream path never ran the filler gate (round-4
+    # Track 2), so strip them here before the answer is shown/saved.
+    out = strip_filler(out)
     out = re.sub(r"\n{3,}", "\n\n", out)
     return out.strip()
 
@@ -750,7 +874,11 @@ def _merge_sources(primary: list[dict[str, Any]], secondary: list[dict[str, Any]
     return merged
 
 
-def _query_source_overlap_score(query: str, source: dict[str, str]) -> float:
+def _query_source_overlap_score(
+    query: str,
+    source: dict[str, str],
+    excluded_terms: frozenset[str] | None = None,
+) -> float:
     def _domain_score(url: str) -> float:
         u = (url or "").lower()
         if u.startswith("credon://knowledge/"):
@@ -765,13 +893,25 @@ def _query_source_overlap_score(query: str, source: dict[str, str]) -> float:
             return 0.74
         return 0.5
 
-    query_words = set(re.findall(r"\w{4,}", query.lower()))
+    # The user's own name words never count as overlap: without this,
+    # a same-name stranger's LinkedIn profile "matches" any question
+    # asked by a user called Swapnil Shinde (round-4 PDF, Q1–Q3).
+    excluded = excluded_terms or frozenset()
+    query_words = {
+        w for w in re.findall(r"\w{4,}", query.lower()) if w not in excluded
+    }
     combined = f"{source.get('title', '')} {source.get('snippet', '')}"
     source_words = set(re.findall(r"\w{4,}", combined.lower()))
     if not query_words or not source_words:
         return 0.0
 
     overlap = len(query_words & source_words) / max(len(query_words), 1)
+    # Zero shared words with the question means zero relevance — no
+    # amount of snippet length or domain trust rescues it. The old
+    # scorer gave any https URL 0.74 domain points, so a profile page
+    # sharing nothing with the question still scored ~0.35 and passed.
+    if overlap == 0:
+        return 0.0
     snippet = source.get("snippet", "")
     title = source.get("title", "")
     url = source.get("url", "")
@@ -793,7 +933,22 @@ def _query_source_overlap_score(query: str, source: dict[str, str]) -> float:
     return max(0.0, min(1.0, base - noise_penalty))
 
 
-def _evaluate_sources(query: str, sources: list[dict[str, str]], keep: int = 8) -> tuple[list[dict[str, str]], dict[str, float | int]]:
+def _evaluate_sources(
+    query: str,
+    sources: list[dict[str, str]],
+    keep: int = 8,
+    excluded_terms: frozenset[str] | None = None,
+) -> tuple[list[dict[str, str]], dict[str, float | int]]:
+    """Keep only sources that actually relate to the question.
+
+    Drops, in order: social-profile pages (unless the question is
+    explicitly about that platform/person), and anything sharing no
+    meaningful word with the question (the user's name never counts).
+    Returns [] when nothing survives — there is no fallback to "the
+    least-bad sources anyway": a study plan with zero relevant sources
+    shows NO sources section at all, instead of seven strangers'
+    LinkedIn profiles (round-4 PDF, Q1/Q3).
+    """
     if not sources:
         return [], {
             "input_sources": 0,
@@ -803,20 +958,38 @@ def _evaluate_sources(query: str, sources: list[dict[str, str]], keep: int = 8) 
             "dropped_low_quality": 0,
         }
 
+    query_low = query.lower()
+    platform_asked = any(
+        token in query_low
+        for token in ("linkedin", "github", "instagram", "facebook", "twitter")
+    )
+    candidates = [
+        s for s in sources
+        if platform_asked or not _is_profile_like_source(cast(dict[str, Any], s))
+    ]
+    dropped_profiles = len(sources) - len(candidates)
+    if not candidates:
+        return [], {
+            "input_sources": len(sources),
+            "selected_sources": 0,
+            "avg_score": 0.0,
+            "min_selected_score": 0.0,
+            "dropped_low_quality": len(sources),
+            "dropped_profile_sources": dropped_profiles,
+        }
+
     scored: list[tuple[float, dict[str, str]]] = []
-    for source in sources:
-        score = _query_source_overlap_score(query, source)
+    for source in candidates:
+        score = _query_source_overlap_score(query, source, excluded_terms)
         scored.append((score, source))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     quality_threshold = 0.12 if len(scored) >= 4 else 0.08
     selected = [item[1] for item in scored[:keep] if item[0] >= quality_threshold]
-    if not selected:
-        selected = [item[1] for item in scored[: min(keep, len(scored))]]
 
     top_scores = [item[0] for item in scored[: min(keep, len(scored))]]
     avg_score = sum(top_scores) / max(len(top_scores), 1)
-    min_selected_score = min(top_scores[: len(selected)]) if selected else 0.0
+    min_selected_score = min([item[0] for item in scored[: len(selected)]]) if selected else 0.0
     dropped_low_quality = sum(1 for item in scored[:keep] if item[0] < quality_threshold)
 
     diagnostics: dict[str, float | int] = {
@@ -825,8 +998,76 @@ def _evaluate_sources(query: str, sources: list[dict[str, str]], keep: int = 8) 
         "avg_score": round(avg_score, 4),
         "min_selected_score": round(float(min_selected_score), 4),
         "dropped_low_quality": dropped_low_quality,
+        "dropped_profile_sources": dropped_profiles,
     }
     return selected, diagnostics
+
+
+_ANSWER_FILTER_STOPWORDS = frozenset(
+    """about above after again against all also among and any are because been before being below between
+    both but can could did does doing down during each few for from further had has have having here how
+    into more most other over same should some such than that their them then there these they this those
+    through under until upon very was were what when where which while with within without would your you
+    answer question exam please give given make made take show shows step steps first second next last
+    part key main important example examples list following below above""".split()
+)
+
+
+def _meaningful_stems(text: str, excluded_terms: frozenset[str] | None = None) -> set[str]:
+    """Stemmed content words (len >= 4) of a text, minus stopwords and
+    the user's name words. Used to check a source against the answer."""
+    excluded = excluded_terms or frozenset()
+    stems: set[str] = set()
+    for word in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        if len(word) < 4 or word in _ANSWER_FILTER_STOPWORDS or word in excluded:
+            continue
+        stem = word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith("ss") else word
+        stems.add(stem)
+    return stems
+
+
+def _filter_sources_by_answer(
+    answer: str,
+    sources: list[dict[str, Any]],
+    query: str,
+    excluded_terms: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep only sources that actually support a claim in the answer.
+
+    A source survives when its title/snippet shares at least two
+    meaningful terms with the final answer (one, when the answer is
+    short). The attached document always survives — it is the source
+    the user sent, not a search result. Everything else that shares
+    nothing with what Credon actually said is dropped: the Q4 export
+    listed a facial-feminization-surgery video, an IP patent PDF, a
+    GitHub gist and a Purdue dissertation list under practice
+    questions about Sustainable Happiness — none of them supports a
+    single claim in that answer.
+    """
+    if not sources:
+        return []
+    answer_terms = _meaningful_stems(answer, excluded_terms)
+    question_terms = _meaningful_stems(query, excluded_terms)
+    short_answer = len(answer.split()) < 40
+    kept: list[dict[str, Any]] = []
+    for source in sources:
+        if str(source.get("url") or "") == "" and str(source.get("title") or "") == "Attached document":
+            kept.append(source)
+            continue
+        source_terms = _meaningful_stems(
+            f"{source.get('title', '')} {source.get('snippet', '')}",
+            excluded_terms,
+        )
+        shared_with_answer = source_terms & answer_terms
+        # A source about the question's subject that the answer also
+        # uses is supporting it; a source sharing only question words
+        # the answer never used is decoration.
+        shared_subject = shared_with_answer & question_terms
+        if len(shared_with_answer) >= 2 and (shared_subject or len(shared_with_answer) >= 3):
+            kept.append(source)
+        elif short_answer and len(shared_with_answer) >= 1 and shared_subject:
+            kept.append(source)
+    return kept
 
 
 def _extract_reply_context(query: str, reply_to: str | None) -> tuple[str, str, bool]:
@@ -1138,14 +1379,21 @@ def _mentions_attached_file(query: str) -> bool:
 def _unreadable_document_reply(note: dict[str, str], target_language: str) -> str:
     name = note["name"]
     if note["kind"] == "image":
+        # The note only exists when the upload path already tried to
+        # read the image (Groq vision first, OCR as a complement) and
+        # got nothing back — so say what was tried and what to do next
+        # instead of the old "vision didn't return a description",
+        # which hid whether anything had even been attempted.
         if target_language == "hinglish":
             return (
-                f"Main aapki image **{name}** yahan dekh sakta hoon, lekin main ise abhi padh nahi paaya — "
-                "vision service ne iska description nahi diya. Dobara upload karke dekho, ya batao image ke baare mein kya jaanna hai."
+                f"Main aapki image **{name}** yahan dekh sakta hoon, lekin usmein likha text abhi padh nahi paaya — "
+                "image ko padhne ki koshish ki gayi, par koi readable text nahi mila. "
+                "Saaf, achhi roshni wali photo dobara upload karke dekho, ya batao image mein kya likha hai / kya jaanna hai."
             )
         return (
-            f"I can see your image **{name}** here, but I couldn't read this image just now — "
-            "the vision service didn't return a description. Try re-uploading it, or tell me what you want to know about it."
+            f"I can see your image **{name}** here, but I couldn't read the text in it just now — "
+            "it was sent to be read and no readable text came back. "
+            "Try re-uploading a clearer, well-lit photo of the page, or tell me what's written in it / what you want to know about it."
         )
     if target_language == "hinglish":
         return (
@@ -1229,16 +1477,35 @@ def _pdf_request_topic(query: str) -> str:
     generating garbage."""
     q = query.strip()
     q = re.sub(r"(?i)^\s*(please\s+)?(make|create|generate|give\s+me|build|download|prepare|write)\s+", "", q)
-    q = re.sub(r"(?i)\b(a|an|the)\s+(pdf|cheat[- ]?sheet|quiz|notes?)\b", "", q)
-    q = re.sub(r"(?i)\b(pdf|cheat[- ]?sheet|quiz|notes?)\b", "", q)
-    q = re.sub(r"(?i)^\s*(on|of|about|for|as)\s+", "", q)
+    # The topic starts at the first "on / of / about" — everything
+    # before it is the request format ("a PDF cheat-sheet"), everything
+    # after it is the TOPIC, even when it names a format: in "Make a
+    # cheat-sheet on how to create a cheat-sheet quickly" the second
+    # "cheat-sheet" is the subject, and the old global strip removed
+    # it, leaving "how to create quickly" — which is why that sheet
+    # drifted to creating websites and Minecraft builds. "for" only
+    # introduces the topic when no on/of/about is present ("make a
+    # pdf for HVAC"), because "for me" precedes "on" in requests like
+    # "a quiz for me on Thermodynamics".
+    m = re.search(r"(?i)\b(on|of|about)\b\s+", q)
+    if m:
+        q = q[m.end():]
+    else:
+        m = re.search(r"(?i)\bfor\b\s+", q)
+        if m:
+            q = q[m.end():]
+        else:
+            # No preposition: the topic follows the format words
+            # directly ("Make a cheat-sheet Photosynthesis").
+            q = re.sub(r"(?i)^\s*(a|an|the)\s+(pdf|cheat[- ]?sheet|quiz|notes?)\b", "", q)
+            q = re.sub(r"(?i)^\s*(pdf|cheat[- ]?sheet|quiz|notes?)\b", "", q)
     q = re.sub(r"(?i)\s+(for me|please)\s*$", "", q)
     q = re.sub(r"\s+", " ", q)
     q = re.sub(r"[?.!]+$", "", q).strip(" \t-–—:")
     q = q.strip()[:80]
     # A dangling reference ("make a pdf of that") is not a topic — the
     # caller asks for one instead of generating garbage.
-    if q.lower() in {"that", "this", "it", "them", "those", "these", "one"}:
+    if q.lower() in {"that", "this", "it", "them", "those", "these", "one", "me"}:
         return ""
     return q
 
@@ -1873,11 +2140,30 @@ def chat(payload: ChatRequest) -> ChatResponse:
     # SYSTEM message only — never into the user-visible query text.
     style_hints = str(intent_meta.get("style_hints", "") or "")
     working_query = _with_user_profile(working_query, payload.metadata)
+    # ORDER 1 — no user-facing web-search toggle anymore: the backend
+    # decides per question (decision_policy.should_search_web). The
+    # request's use_web is IGNORED — a stale client sending use_web
+    # must not be able to force a name search. The decision is made
+    # once, up front, so the cache key and every branch below agree.
+    auto_use_web, _auto_search_reason = should_search_web(
+        cleaned_query,
+        has_pdf=bool(_document_context_from_payload(payload)),
+        has_attachment=has_attachment_marker,
+    )
+    # ORDER 2a — retrieval NEVER sees the [USER_PROFILE] block: the
+    # name in it turned every question into a search for the user's
+    # name (round-4 PDF: seven same-name LinkedIn/Instagram/GitHub
+    # profiles as "sources" for a study plan). The model still gets
+    # the profile in working_query; retrieval gets the question only.
+    # retrieve_sources strips the block again as defence-in-depth.
+    retrieval_query = _strip_user_profile_block(working_query)
+    # The user's name words never count as source relevance (2b).
+    name_terms = _profile_name_terms(payload.metadata)
     cache_key = _response_cache_key(
         user_id=payload.user_id,
         query=cleaned_query,
         language=target_language,
-        use_web=payload.use_web,
+        use_web=auto_use_web,
         deep_think=payload.deep_think,
         code_mode=code_mode_active,
         detail_pref=str(intent_meta.get("detail_preference", "default")),
@@ -1886,7 +2172,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
         answer_style=answer_style,
     )
 
-    agent_plan = manager_plan(cleaned_query, use_web=payload.use_web, deep_think=payload.deep_think, code_mode=payload.code_mode)
+    agent_plan = manager_plan(cleaned_query, use_web=auto_use_web, deep_think=payload.deep_think, code_mode=payload.code_mode)
 
     followup_mode = (
         _is_contextual_followup(cleaned_query)
@@ -2170,6 +2456,25 @@ def chat(payload: ChatRequest) -> ChatResponse:
             metadata={"routing": {"selected_route": "personal_fallback", "reason": "profile_query", "score": 1.0}},
         )
 
+    # ORDER 2d — "Why aren't you talking about my subject" and other
+    # about-me questions: answer ONLY from the user's own saved
+    # profile, with NO web sources. The shipped defect answered from
+    # same-name strangers' LinkedIn/GitHub profiles and attributed
+    # Deloitte / PitchBook / Java / Spring Boot expertise to him.
+    if is_about_me_query(cleaned_query):
+        about_me = _about_me_answer(cleaned_query, payload.metadata, target_language)
+        save_message(payload.user_id, payload.session_id, "assistant", about_me)
+        elapsed = int((perf_counter() - start) * 1000)
+        return ChatResponse(
+            answer=about_me,
+            language=target_language,
+            confidence="high",
+            sources=[],
+            images=[],
+            latency_ms=elapsed,
+            metadata={"routing": {"selected_route": "about_me_profile_only", "reason": "about_me_uses_saved_profile_only", "score": 1.0}},
+        )
+
     # Self-referential questions ("What do you do", "Who are you") are
     # answered deterministically and never trigger web search — search
     # engines return a song/person/company of that name, never Credon.
@@ -2271,7 +2576,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
             metadata={"routing": {"selected_route": "greeting_shortcut", "reason": "simple_greeting_or_intro", "score": 1.0}},
         )
 
-    instant_mode = (not payload.use_web) and (not payload.deep_think)
+    instant_mode = (not auto_use_web) and (not payload.deep_think)
     if instant_mode:
         # No Brain shortcut: the real model answers, even with web off.
         # If it cannot, generate_grounded_answer returns an honest fallback.
@@ -2311,14 +2616,14 @@ def chat(payload: ChatRequest) -> ChatResponse:
 
     has_model = _has_available_model()
 
-    quick_knowledge = _tag_sources(retrieve_knowledge_context(payload.user_id, working_query, top_k=3), "knowledge") if not _is_greeting(cleaned_query) else []
+    quick_knowledge = _tag_sources(retrieve_knowledge_context(payload.user_id, retrieval_query, top_k=3), "knowledge") if not _is_greeting(cleaned_query) else []
     if quick_knowledge:
-        quick_knowledge, _ = _evaluate_sources(cleaned_query, quick_knowledge, keep=3)
+        quick_knowledge, _ = _evaluate_sources(cleaned_query, quick_knowledge, keep=3, excluded_terms=name_terms)
     quick_score, quick_reason, quick_diagnostics = _routing_score(
         working_query,
         quick_knowledge,
         has_model=has_model,
-        use_web=payload.use_web,
+        use_web=auto_use_web,
     )
     quick_route = _should_try_brain_first(cleaned_query) and quick_score >= 0.78
 
@@ -2327,6 +2632,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
         brain_answer = credon_answer(working_query, sources=quick_knowledge or None, target_language=target_language)
         if brain_answer:
             answer = _clean_answer(brain_answer)
+            quick_knowledge = _filter_sources_by_answer(answer, quick_knowledge, cleaned_query, name_terms)
             save_message(payload.user_id, payload.session_id, "assistant", answer)
             learn_from_conversation(cleaned_query, answer, "high")
             elapsed = int((perf_counter() - start) * 1000)
@@ -2343,24 +2649,25 @@ def chat(payload: ChatRequest) -> ChatResponse:
     _log_routing("model_generation", quick_reason, quick_score, quick_diagnostics)
 
     retrieval_allowed = not _is_greeting(cleaned_query)
-    master_mode_active = payload.use_web and payload.deep_think and code_mode_active
+    master_mode_active = auto_use_web and payload.deep_think and code_mode_active
     use_web = (
-        payload.use_web
+        auto_use_web
         and retrieval_allowed
         and not is_personal_query(cleaned_query)
+        and not is_about_me_query(cleaned_query)
         and not followup_mode
         and not _is_pdf_reference_query(cleaned_query)
         and (not code_mode_active or master_mode_active)
     )
     chosen_model = payload.model or _choose_internal_model(cleaned_query, use_web)
 
-    knowledge_results = _tag_sources(retrieve_knowledge_context(payload.user_id, working_query, top_k=4 if payload.deep_think else 3), "knowledge") if retrieval_allowed else []
+    knowledge_results = _tag_sources(retrieve_knowledge_context(payload.user_id, retrieval_query, top_k=4 if payload.deep_think else 3), "knowledge") if retrieval_allowed else []
     web_results = _tag_sources(retrieve_sources(
-        working_query,
+        retrieval_query,
         max_results=_web_result_budget(cleaned_query, deep_think=payload.deep_think),
     ), "web") if use_web else []
     merged_results = _merge_sources(knowledge_results, web_results)
-    results, eval_diag = _evaluate_sources(cleaned_query, merged_results)
+    results, eval_diag = _evaluate_sources(cleaned_query, merged_results, excluded_terms=name_terms)
 
     # Attached document grounds the answer first (see the document branch
     # above): the file the user sent outranks web results.
@@ -2417,6 +2724,12 @@ def chat(payload: ChatRequest) -> ChatResponse:
     if _is_honest_fallback(answer):
         confidence = "low"
 
+    # ORDER 2b — only sources that support a claim in the FINAL answer
+    # are shown or saved. Everything downstream (response, cache,
+    # transcript, chat-export PDF) reads `results` from here, so a
+    # filtered-out source can never resurface in the export.
+    results = _filter_sources_by_answer(answer, results, cleaned_query, name_terms)
+    eval_diag = {**eval_diag, "selected_sources_after_answer_filter": len(results)}
     sources_payload = _source_payload(results)
     route_meta = {
         "routing": {
@@ -2500,11 +2813,21 @@ def chat_stream(payload: ChatRequest):
     # SYSTEM message only — never into the user-visible query text.
     style_hints = str(intent_meta.get("style_hints", "") or "")
     working_query = _with_user_profile(working_query, payload.metadata)
+    # ORDER 1 — same auto-decision as the sync endpoint: the request's
+    # use_web is ignored; the backend decides per question.
+    auto_use_web, _auto_search_reason = should_search_web(
+        cleaned_query,
+        has_pdf=bool(_document_context_from_payload(payload)),
+        has_attachment=has_attachment_marker,
+    )
+    # ORDER 2a — retrieval never sees the [USER_PROFILE] block.
+    retrieval_query = _strip_user_profile_block(working_query)
+    name_terms = _profile_name_terms(payload.metadata)
     cache_key = _response_cache_key(
         user_id=payload.user_id,
         query=cleaned_query,
         language=target_language,
-        use_web=payload.use_web,
+        use_web=auto_use_web,
         deep_think=payload.deep_think,
         code_mode=code_mode_active,
         detail_pref=str(intent_meta.get("detail_preference", "default")),
@@ -2513,7 +2836,7 @@ def chat_stream(payload: ChatRequest):
         answer_style=answer_style,
     )
 
-    agent_plan = manager_plan(cleaned_query, use_web=payload.use_web, deep_think=payload.deep_think, code_mode=payload.code_mode)
+    agent_plan = manager_plan(cleaned_query, use_web=auto_use_web, deep_think=payload.deep_think, code_mode=payload.code_mode)
 
     followup_mode = (
         _is_contextual_followup(cleaned_query)
@@ -2683,6 +3006,7 @@ def chat_stream(payload: ChatRequest):
             generate_notes_pdf,
             generate_pyq_pdf,
             normalize_cheat_sheet_points,
+            parse_cheat_sheet_json,
         )
 
         q_lower = cleaned_query.lower()
@@ -2705,6 +3029,7 @@ def chat_stream(payload: ChatRequest):
                 answer,
                 confidence=cast(Literal["high", "medium", "low"], confidence),
                 sources=src_payload,
+                files=file_infos,
                 metadata={"routing": {"selected_route": route, "reason": "make_pdf_request", "score": 1.0}},
             )
             elapsed = int((perf_counter() - start) * 1000)
@@ -2738,7 +3063,11 @@ def chat_stream(payload: ChatRequest):
             ]
             from_doc = True
         else:
-            sources = retrieve_sources(topic, max_results=3 if kind != "notes" else 5) if payload.use_web else []
+            # No user toggle anymore: the backend decides whether the
+            # PDF topic needs the web (a "latest …" topic searches;
+            # a plain topic is built from knowledge).
+            _pdf_needs_web, _ = should_search_web(topic)
+            sources = retrieve_sources(topic, max_results=3 if kind != "notes" else 5) if _pdf_needs_web else []
             from_doc = False
         doc_note = " I built it from the document you attached." if from_doc else ""
         from datetime import datetime as _dt
@@ -2779,6 +3108,25 @@ def chat_stream(payload: ChatRequest):
                     for item in (parsed.get("quiz") or [])
                     if isinstance(item, dict) and str(item.get("question") or "").strip()
                 ][:10]
+            if len(points) < 3:
+                # Lenient retry: the model may have used a different
+                # key spelling ("cheatsheetpoints"), a trailing comma,
+                # or prose around the JSON — all of which the strict
+                # extractor rejects. Without this the raw JSON fell
+                # through to a notes PDF and printed literally
+                # (shipped notes-how-to-create-quickly.pdf).
+                tolerant = parse_cheat_sheet_json(raw or "")
+                if tolerant:
+                    points = normalize_cheat_sheet_points(tolerant.get("cheat_sheet_points")) or points
+                    how_to_use = str(tolerant.get("how_to_use") or "") or how_to_use
+                    tolerant_mistakes = [str(m) for m in (tolerant.get("common_mistakes") or []) if str(m).strip()]
+                    common_mistakes = tolerant_mistakes or common_mistakes
+                    tolerant_quiz = [
+                        {"question": str(item.get("question") or "").strip()[:400], "answer": str(item.get("answer") or "").strip()[:400]}
+                        for item in (tolerant.get("quiz") or [])
+                        if isinstance(item, dict) and str(item.get("question") or "").strip()
+                    ][:10]
+                    quiz = tolerant_quiz or quiz
             if len(points) < 3 or (kind == "quiz" and len(quiz) < 5):
                 # Second chance: the model may have answered in markdown
                 # sections instead of JSON — the agent's extractor parses those.
@@ -2892,6 +3240,19 @@ def chat_stream(payload: ChatRequest):
 
         return StreamingResponse(_personal_events(), media_type="text/event-stream")
 
+    # ORDER 2d — about-me questions: saved profile only, no web, no
+    # sources (same rule as the sync endpoint).
+    if is_about_me_query(cleaned_query):
+        about_me = _about_me_answer(cleaned_query, payload.metadata, target_language)
+        save_message(payload.user_id, payload.session_id, "assistant", about_me)
+        elapsed = int((perf_counter() - start) * 1000)
+
+        def _about_me_events():
+            yield f"data: {_json.dumps({'type': 'token', 'content': about_me})}\n\n"
+            yield f"data: {_json.dumps({'type': 'done', 'confidence': 'high', 'sources': [], 'images': [], 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'about_me_profile_only_stream', 'reason': 'about_me_uses_saved_profile_only', 'score': 1.0}}})}\n\n"
+
+        return StreamingResponse(_about_me_events(), media_type="text/event-stream")
+
     # Self-referential questions ("What do you do", "Who are you") are
     # answered deterministically and never trigger web search — search
     # engines return a song/person/company of that name, never Credon.
@@ -2988,7 +3349,7 @@ def chat_stream(payload: ChatRequest):
 
         return StreamingResponse(_greeting_events(), media_type="text/event-stream")
 
-    instant_mode = (not payload.use_web) and (not payload.deep_think)
+    instant_mode = (not auto_use_web) and (not payload.deep_think)
     if instant_mode:
         # No Brain shortcut: the real model answers, even with web off.
         # If it cannot, generate_grounded_answer returns an honest fallback.
@@ -3020,14 +3381,14 @@ def chat_stream(payload: ChatRequest):
 
     has_model = _has_available_model()
 
-    quick_knowledge = _tag_sources(retrieve_knowledge_context(payload.user_id, working_query, top_k=3), "knowledge") if not _is_greeting(cleaned_query) else []
+    quick_knowledge = _tag_sources(retrieve_knowledge_context(payload.user_id, retrieval_query, top_k=3), "knowledge") if not _is_greeting(cleaned_query) else []
     if quick_knowledge:
-        quick_knowledge, _ = _evaluate_sources(cleaned_query, quick_knowledge, keep=3)
+        quick_knowledge, _ = _evaluate_sources(cleaned_query, quick_knowledge, keep=3, excluded_terms=name_terms)
     quick_score, quick_reason, quick_diagnostics = _routing_score(
         working_query,
         quick_knowledge,
         has_model=has_model,
-        use_web=payload.use_web,
+        use_web=auto_use_web,
     )
     quick_route = _should_try_brain_first(cleaned_query) and quick_score >= 0.78
     if quick_route:
@@ -3036,6 +3397,7 @@ def chat_stream(payload: ChatRequest):
         if brain_answer:
             thinking = credon_think(working_query, sources=quick_knowledge or None) if payload.deep_think else ""
             answer_text = _clean_answer(brain_answer)
+            quick_knowledge = _filter_sources_by_answer(answer_text, quick_knowledge, cleaned_query, name_terms)
             source_payload = _source_payload(quick_knowledge)
             save_message(
                 payload.user_id, payload.session_id, "assistant", answer_text,
@@ -3058,11 +3420,12 @@ def chat_stream(payload: ChatRequest):
     _log_routing("model_generation_stream", quick_reason, quick_score, quick_diagnostics)
 
     retrieval_allowed = not _is_greeting(cleaned_query)
-    master_mode_active = payload.use_web and payload.deep_think and code_mode_active
+    master_mode_active = auto_use_web and payload.deep_think and code_mode_active
     use_web = (
-        payload.use_web
+        auto_use_web
         and retrieval_allowed
         and not is_personal_query(cleaned_query)
+        and not is_about_me_query(cleaned_query)
         and not followup_mode
         and not _is_pdf_reference_query(cleaned_query)
         and (not code_mode_active or master_mode_active)
@@ -3088,17 +3451,17 @@ def chat_stream(payload: ChatRequest):
 
     def _stream_events_inner():
         results = []
-        knowledge_results = _tag_sources(retrieve_knowledge_context(payload.user_id, working_query, top_k=4 if payload.deep_think else 3), "knowledge") if retrieval_allowed else []
+        knowledge_results = _tag_sources(retrieve_knowledge_context(payload.user_id, retrieval_query, top_k=4 if payload.deep_think else 3), "knowledge") if retrieval_allowed else []
         if use_web:
             yield f"data: {_json.dumps({'type': 'status', 'stage': 'searching', 'message': 'Searching knowledge sources...'})}\n\n"
             web_results = _tag_sources(retrieve_sources(
-                working_query,
+                retrieval_query,
                 max_results=_web_result_budget(cleaned_query, deep_think=payload.deep_think),
             ), "web")
             merged_results = _merge_sources(knowledge_results, web_results)
-            results, eval_diag = _evaluate_sources(cleaned_query, merged_results)
+            results, eval_diag = _evaluate_sources(cleaned_query, merged_results, excluded_terms=name_terms)
         else:
-            results, eval_diag = _evaluate_sources(cleaned_query, knowledge_results)
+            results, eval_diag = _evaluate_sources(cleaned_query, knowledge_results, excluded_terms=name_terms)
 
         # Attached document grounds the answer first (see the document
         # branch above): the file the user sent outranks web results.
@@ -3147,6 +3510,7 @@ def chat_stream(payload: ChatRequest):
         full_answer: list[str] = []
         token_budget_sec = 15 if not payload.deep_think else 45
         budget_started = perf_counter()
+        truncated_by_budget = False
         for token in generate_pipeline_stream(
             query=working_query,
             sources=results,
@@ -3159,9 +3523,28 @@ def chat_stream(payload: ChatRequest):
             full_answer.append(token)
             yield f"data: {_json.dumps({'type': 'token', 'content': token})}\n\n"
             if (perf_counter() - budget_started) >= token_budget_sec and len("".join(full_answer).strip()) >= 120:
+                # The time budget fired mid-generation: the answer is
+                # cut off, usually mid-sentence. Flag it so the final
+                # text is repaired (not silently left dangling) below.
+                truncated_by_budget = True
                 break
 
         answer_text = _clean_answer("".join(full_answer))
+
+        # Anti-hallucination guard (round 3) applies to the streamed
+        # path too: generate_grounded_answer sanitizes, but this path
+        # goes through generate_pipeline_stream, which never did — an
+        # invented model comparison streamed live would otherwise be
+        # saved and shown as-is. The frontend's `done` handler
+        # replaces the accumulated tokens with this final text, so the
+        # cleaned answer is what the user ends up seeing (and what a
+        # refresh shows).
+        answer_text, removed_claims = sanitize_unverified_model_claims(
+            answer_text, results, query=cleaned_query
+        )
+
+        if truncated_by_budget:
+            answer_text = finalize_truncated_answer(answer_text)
 
         # If the model returned empty/degraded, say so honestly.
         if not answer_text or len(answer_text.strip()) < 20:
@@ -3180,10 +3563,27 @@ def chat_stream(payload: ChatRequest):
             working_query, answer_text, results, thinking, chosen_model, confidence
         )
 
+        if removed_claims:
+            # The model invented a model/spec the sources never
+            # mention, so the answer was doctored after the fact —
+            # never report it as confident, the same stance
+            # validate_answer takes for unverified models.
+            adj_confidence = "low"
+
         # Same rule as the non-stream path: an honest fallback answer is
         # never "high" confidence, however many sources were retrieved.
         if _is_honest_fallback(answer_text):
             adj_confidence = "low"
+
+        # ORDER 2b — final answer filter (same rule as the sync path).
+        # The early 'sources' event already went out with the
+        # query-filtered list; the SAVED sources and the `done` event
+        # carry the answer-filtered list, which is what a refresh and
+        # the chat-export PDF show. (Frontend follow-up: the done
+        # handler must apply event.sources — see the round-4 report.)
+        results = _filter_sources_by_answer(answer_text, results, cleaned_query, name_terms)
+        eval_diag = {**eval_diag, "selected_sources_after_answer_filter": len(results)}
+        sources_payload = _source_payload(results)
 
         save_message(
             payload.user_id, payload.session_id, "assistant", answer_text,
@@ -3220,7 +3620,7 @@ def chat_stream(payload: ChatRequest):
             **({'suggested_skill': skill_hint} if skill_hint else {}),
             **(_image_response_metadata() if images_payload else {}),
         }
-        yield f"data: {_json.dumps({'type': 'done', 'answer': answer_text, 'latency_ms': elapsed, 'confidence': adj_confidence, 'suggestions': suggestions, 'metadata': done_metadata})}\n\n"
+        yield f"data: {_json.dumps({'type': 'done', 'answer': answer_text, 'latency_ms': elapsed, 'confidence': adj_confidence, 'sources': sources_payload, 'suggestions': suggestions, 'metadata': done_metadata})}\n\n"
 
     return StreamingResponse(_stream_events(), media_type="text/event-stream")
 
@@ -3281,6 +3681,24 @@ def get_user_transcript(user_id: str, session_id: str) -> ChatTranscriptResponse
         ]
         raw_meta = item.get("metadata")
         meta: dict[str, Any] = cast(dict[str, Any], raw_meta) if isinstance(raw_meta, dict) else {}
+        raw_files_any = item.get("files")
+        raw_files: list[dict[str, Any]] = []
+        if isinstance(raw_files_any, list):
+            for file_item_obj in cast(list[object], raw_files_any):
+                if isinstance(file_item_obj, dict):
+                    raw_files.append(cast(dict[str, Any], file_item_obj))
+        files = [
+            TranscriptFile(
+                path=str(file_item.get("path", "")),
+                size=int(file_item.get("size", 0) or 0),
+                preview=str(file_item.get("preview", "")),
+                download_url=str(file_item.get("download_url", "")),
+                preview_url=str(file_item.get("preview_url", "")),
+                modified=str(file_item.get("modified", "")),
+            )
+            for file_item in raw_files
+            if "path" in file_item
+        ]
         messages.append(ChatMessage(
             role=cast(Literal["user", "assistant"], item.get("role", "assistant")),
             text=item.get("text", ""),
@@ -3289,6 +3707,7 @@ def get_user_transcript(user_id: str, session_id: str) -> ChatTranscriptResponse
             confidence=item.get("confidence", ""),
             sources=sources,
             images=images,
+            files=files,
             metadata=meta,
         ))
     return ChatTranscriptResponse(user_id=user_id, session_id=session_id, messages=messages)

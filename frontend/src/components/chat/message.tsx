@@ -65,11 +65,27 @@ function useAnswerProseStyles() {
 
 export type FeedbackReason = (typeof FEEDBACK_REASONS)[number]["id"];
 
+/* Human labels for the internal route ids — the chip used to render
+ * the raw id ("make pdf", "model generation stream"), which reads
+ * like a debug label. Internal routes with no user-facing meaning
+ * render nothing. */
+const ROUTE_LABELS: Record<string, string | null> = {
+  make_pdf: "PDF ready",
+  make_pdf_failed: "PDF failed",
+  make_pdf_no_topic: null,
+  document_unreadable: "Attachment unreadable",
+  response_cache_stream: null,
+  model_generation_stream: null,
+  agent_run_v2: "Agent run",
+};
+
 function routeChip(message: Message): string | null {
   const meta = message.metadata as Record<string, unknown> | undefined;
   const routing = meta?.routing as { selected_route?: string; reason?: string } | undefined;
   if (!routing?.selected_route) return null;
-  const route = routing.selected_route.replace(/_/g, " ");
+  const routeId = routing.selected_route;
+  const route = ROUTE_LABELS[routeId] ?? routeId.replace(/_/g, " ");
+  if (route === null) return null;
   const seconds = message.thinkDurationSec;
   const sources = message.sources?.length ?? 0;
   const bits = [route];
@@ -80,6 +96,11 @@ function routeChip(message: Message): string | null {
 
 function shouldOpenAsArtifact(message: Message): boolean {
   if (!message.text) return false;
+  // A message with files (a PDF, a built page) is a document even
+  // when the reply text is short ("Here's your PDF…") — previously
+  // only long/code-heavy answers qualified, so Refine was unreachable
+  // from short cheat-sheet chats (round-4 live test, 3 Dec).
+  if (messageFiles(message).length > 0) return true;
   const codeBlocks = (message.text.match(/```/g) || []).length / 2;
   return message.text.length > 2600 || codeBlocks >= 2 || /^##\s+Slide\s/im.test(message.text);
 }
@@ -485,16 +506,26 @@ export function ChatMessage({
           >
             {message.text}
           </div>
-          {!streaming && onEdit && (
+          {/* Copy sits next to Edit on the user's own prompt — the
+            same copyText (clipboard + execCommand fallback, "Copied"
+            feedback) as the answer copy button. It renders whenever
+            the message is finished, even when no onEdit handler was
+            passed, so a prompt can always be copied. */}
+          {!streaming && (
             <div className="msg-action-row mt-1 flex justify-end">
-              <button
-                onClick={() => setEditing(true)}
-                className="msg-action-btn flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] hover:bg-white/5"
-                style={{ color: "var(--text-faint)" }}
-              >
-                <IconPencil size={12} />
-                Edit
-              </button>
+              <ActionBtn label={copied ? "Copied" : "Copy prompt"} onClick={copyText}>
+                {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
+              </ActionBtn>
+              {onEdit && (
+                <button
+                  onClick={() => setEditing(true)}
+                  className="msg-action-btn flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] hover:bg-white/5"
+                  style={{ color: "var(--text-faint)" }}
+                >
+                  <IconPencil size={12} />
+                  Edit
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -522,9 +553,10 @@ export function ChatMessage({
         on wrong answers (the "Answers" reply about answers.com) and on
         fallback synthesis, so it was a fake signal, not information. */}
 
-      {/* The Agent Workspace now docks once below the messages
-        (workspace.tsx) instead of mounting inside every agent
-        message — one workspace per run, fed by live state. */}
+      {/* The Agent Workspace mounts in workspace.tsx, directly above
+        this answer inside the same agent turn (right after the user's
+        message) — never inside this component, so there is exactly
+        one workspace per agent run, and the answer always follows it. */}
 
       <ThinkingBlock
         thinking={message.thinking || ""}

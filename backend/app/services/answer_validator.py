@@ -301,6 +301,42 @@ def detect_unverified_model_claims(
     return claims
 
 
+_FALSE_IDENTITY_RE = re.compile(
+    r"(?i)\b(?:gpt|deepseek)[\s-]*(?:derived|based|powered)|"
+    r"built on (?:gpt|deepseek)|powered by (?:gpt|deepseek)|"
+    r"derived from (?:gpt|deepseek)"
+)
+
+
+def _strip_false_identity_claims(answer: str) -> tuple[str, bool]:
+    """Strip sentences that falsely describe Credon as GPT/DeepSeek-
+    derived. Credon is its own AI; Groq/DeepSeek are only temporary
+    compute engines (round-4 live test: the model called itself a
+    'GPT-derived engine from DeepSeek'). Returns (cleaned, removed)."""
+    removed = False
+    kept: list[str] = []
+    for line in answer.split("\n"):
+        if line.strip().startswith("|"):
+            # Table cell: drop only the offending sentence fragment.
+            cells = line.split("|")
+            new_cells = []
+            for cell in cells:
+                if _FALSE_IDENTITY_RE.search(cell):
+                    removed = True
+                    cell = _FALSE_IDENTITY_RE.sub("", cell).strip()
+                new_cells.append(cell)
+            kept.append("|".join(new_cells))
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", line)
+        kept_sentences = [s for s in sentences if s.strip() and not _FALSE_IDENTITY_RE.search(s)]
+        if len(kept_sentences) != len([s for s in sentences if s.strip()]):
+            removed = True
+        if kept_sentences:
+            kept.append(" ".join(kept_sentences))
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return cleaned, removed
+
+
 def sanitize_unverified_model_claims(
     answer: str,
     sources: list[dict[str, Any]],
@@ -314,8 +350,14 @@ def sanitize_unverified_model_claims(
     though the rows never name it. When nothing is unverified the
     answer is returned unchanged.
     """
+    answer, identity_removed = _strip_false_identity_claims(answer)
     claims = detect_unverified_model_claims(answer, sources, query=query)
     if not claims:
+        if identity_removed:
+            answer += (
+                "\n\n> Note: I removed a false claim about what Credon is "
+                "built on — Credon is its own AI."
+            )
         return answer, []
     token_sets = [_model_tokens(c["model"]) for c in claims]
 
@@ -385,6 +427,337 @@ def _appropriate_length(query: str, answer: str) -> bool:
     return True
 
 
+# ── Filler stripping + ungrounded specific claims (round 4, Track 2) ──
+#
+# Two small, honest shape gates. Neither judges quality and neither
+# invents anything:
+#   * strip_filler removes vacuous openers/closers the model emits
+#     ("As an AI language model…", "I hope this helps!") — sentences
+#     that carry no information. It is deterministic, only touches a
+#     leading/trailing sentence, and returns the answer unchanged when
+#     nothing matches.
+#   * detect_ungrounded_specific_claims flags prices, benchmark scores
+#     and release dates stated with NO sources attached. With sources
+#     it stays silent (the sources are the grounding); without sources
+#     a specific number is an unverified claim, not knowledge.
+# What is deliberately NOT here: a "quality score". A numeric score
+# that always says 9/10 would be slop with a badge on it, so there
+# is none — the gates either remove vacuous text or flag a concrete,
+# checkable problem.
+
+# Leading sentences that are pure filler: the whole sentence goes.
+# Anchored at the start of the answer (after an optional single
+# heading + blank lines — a filler opener under a title is still a
+# filler opener). Each pattern consumes exactly one sentence.
+_FILLER_OPENER_RES = (
+    re.compile(r"as an ai language model\b[^.!?\n]*[.!?]", re.IGNORECASE),
+    re.compile(r"as a language model\b[^.!?\n]*[.!?]", re.IGNORECASE),
+    re.compile(r"in today'?s (?:fast-paced world|digital age|world)\b[^.!?\n]*[.!?]", re.IGNORECASE),
+    re.compile(r"in this (?:article|blog post|post)\b[^.!?\n]*[.!?]", re.IGNORECASE),
+)
+
+# Trailing sentences that add nothing: the whole sentence goes. A
+# plain "In conclusion, …" is NOT in this list — it can be real
+# structure (the Research Paper style asks for a Conclusion); only
+# the vacuous "in conclusion, it is important to note that…" is.
+_FILLER_CLOSER_RES = (
+    re.compile(r"in conclusion,?\s+it is important to note that\b[^.!?\n]*[.!?]\s*$", re.IGNORECASE),
+    re.compile(r"i hope this helps( you)?!?\s*$", re.IGNORECASE),
+    re.compile(r"hope this helps!?\s*$", re.IGNORECASE),
+    re.compile(r"let me know if you have any( more)? questions?!?\s*$", re.IGNORECASE),
+    re.compile(r"feel free to ask( if you have any( more)? questions?)?!?\s*$", re.IGNORECASE),
+    re.compile(
+        r"if you have any( more)? questions,?\s+(?:feel free to|don't hesitate to|do not hesitate to)\s+"
+        r"(?:ask|reach out)[^.!?\n]*[.!?]\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+# Prefixes that pad a sentence without adding meaning: only the
+# prefix goes, the content after it stays (and is re-capitalised).
+# "It is important to note that the fee is ₹500." -> "The fee is ₹500."
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:it is important to note that|it's important to note that|"
+    r"it should be noted that|please note that)\s+",
+    re.IGNORECASE,
+)
+
+_ATX_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+\S.*$")
+
+
+def _split_leading_heading(text: str) -> tuple[str, str]:
+    """Split off a leading heading block (blank lines + one ATX heading
+    + blank lines) so a filler opener sitting under a title is still
+    found. Returns (prefix, body)."""
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i < len(lines) and _ATX_HEADING_LINE_RE.match(lines[i].strip()):
+        i += 1
+        while i < len(lines) and not lines[i].strip():
+            i += 1
+    # Join keeps the trailing newline of the last prefix line, so the
+    # blank line between heading and body survives the round trip.
+    return ("\n".join(lines[:i]) + "\n") if i else "", "\n".join(lines[i:])
+
+
+def strip_filler(answer: str) -> str:
+    """Remove vacuous filler openers/closers from an answer.
+
+    Only a leading sentence (after an optional heading) or a trailing
+    sentence is ever removed, and only when it matches a known-vacuous
+    pattern in full; a "please note that" prefix is cut while keeping
+    the sentence's content. Code-fenced answers are left alone, and
+    stripping never empties the answer — if the whole answer is one
+    filler sentence, it is kept. Returns the answer unchanged,
+    byte for byte, when nothing matches.
+    """
+    if not answer or not answer.strip():
+        return answer
+    # A code-first answer has no prose opener/closer to strip.
+    if answer.lstrip().startswith("```"):
+        return answer
+    # Never strip a closer from inside an unclosed code fence: the
+    # "last sentence" there is code, not prose.
+    fence_open = answer.count("```") % 2 == 1
+
+    prefix, body = _split_leading_heading(answer)
+    text = body
+    changed = False
+
+    # Leading filler sentences (a model can stack two).
+    for _ in range(2):
+        stripped = text.lstrip()
+        leading_ws = text[: len(text) - len(stripped)]
+        for rx in _FILLER_OPENER_RES:
+            m = rx.match(stripped)
+            if m and stripped[m.end() :].strip():
+                text = leading_ws + stripped[m.end() :].lstrip()
+                changed = True
+                break
+        else:
+            break
+
+    # Vacuous prefix on the (new) first sentence — content stays.
+    m = _FILLER_PREFIX_RE.match(text.lstrip())
+    if m:
+        rest = text.lstrip()[m.end() :]
+        if rest.strip():
+            text = rest[:1].upper() + rest[1:]
+            changed = True
+
+    # Trailing filler sentences.
+    if not fence_open:
+        # A trailing "> Note:" blockquote (e.g. the sanitizer's
+        # removal note) is transparent: a filler closer sitting just
+        # before it is still the answer's last real sentence.
+        note_tail = ""
+        m_note = re.search(r"\n\n(> Note:.*)$", text, re.DOTALL)
+        if m_note:
+            note_tail = "\n\n" + m_note.group(1)
+            text = text[: m_note.start()]
+        for _ in range(2):
+            for rx in _FILLER_CLOSER_RES:
+                m = rx.search(text)
+                if m and text[: m.start()].strip():
+                    text = text[: m.start()].rstrip()
+                    changed = True
+                    break
+            else:
+                break
+        if note_tail:
+            text = text.rstrip() + note_tail
+
+    if not changed:
+        return answer
+    out = (prefix + text).strip()
+    return out if out else answer
+
+
+def _strip_code_spans(text: str) -> str:
+    """Remove fenced code blocks and inline code / LaTeX spans so a
+    number inside code or maths is never read as a factual claim."""
+    out = re.sub(r"(?s)```.*?```", " ", text)
+    out = re.sub(r"`[^`\n]+`", " ", out)
+    # Paired $...$ is LaTeX maths ("$5$"), not a price: a real price
+    # ("$5") has no closing $. A "$5-$10" range loses its first half
+    # to this — accepted, documented limit.
+    out = re.sub(r"\$[^$\n]{1,60}\$", " ", out)
+    return out
+
+
+# A price/amount stated as fact ("costs ₹499", "$999", "Rs 2,000").
+_MONEY_RE = re.compile(
+    r"(?:[₹$€£¥]\s?\d[\d,]*(?:\.\d+)?"
+    r"|\bRs\.?\s?\d[\d,]*(?:\.\d+)?"
+    r"|\b\d[\d,]*(?:\.\d+)?\s?(?:rupees|dollars|USD|INR|EUR)\b)",
+    re.IGNORECASE,
+)
+# A benchmark-style score ("72.0 out of 100", "scores 58.0",
+# "benchmark … 57.8"). Bare percentages are NOT here — the existing
+# hallucination marker already flags those.
+_SCORE_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:out of\s+\d+|/\s*100)\b"
+    r"|\bbenchmark\b[^.!?\n]{0,50}?\b\d+(?:\.\d+)?\b",
+    re.IGNORECASE,
+)
+# A release/founding date stated as fact ("launched in March 2025").
+_RELEASE_RE = re.compile(
+    r"\b(?:launched|released|founded|announced|published|introduced)\b"
+    r"[^.!?\n]{0,60}?\b(?:January|February|March|April|May|June|July|"
+    r"August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|"
+    r"Jul|Aug|Sep|Oct|Nov|Dec|(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def detect_ungrounded_specific_claims(
+    answer: str, sources: list[dict[str, Any]]
+) -> list[str]:
+    """Flag specific claims (prices, benchmark scores, release dates)
+    made with no sources attached.
+
+    Returns [] when sources exist — the sources are the grounding, and
+    the per-claim model guard + hallucination markers cover the rest —
+    and when the answer is code/math (numbers inside fences, inline
+    code or LaTeX are not claims). Each flag names the matched claim
+    so a human can check it; no flag is ever a verdict on its own,
+    it only says "nothing here backs this number up".
+    """
+    if not answer or not answer.strip() or sources:
+        return []
+    prose = _strip_code_spans(answer)
+    if not prose.strip():
+        return []
+    flags: list[str] = []
+    seen: set[str] = set()
+
+    def _add(kind: str, match: str) -> None:
+        snippet = re.sub(r"\s+", " ", match).strip()
+        if len(snippet) > 40:
+            snippet = snippet[:37] + "…"
+        key = (kind, snippet.lower())
+        if key in seen:
+            return
+        seen.add(key)
+        flags.append(
+            f"States a {kind} ({snippet}) with no sources attached — "
+            "verify before trusting it"
+        )
+
+    for m in _MONEY_RE.finditer(prose):
+        _add("price/amount", m.group(0))
+    for m in _SCORE_RE.finditer(prose):
+        _add("benchmark score", m.group(0))
+    for m in _RELEASE_RE.finditer(prose):
+        _add("release date", m.group(0))
+    return flags
+
+
+# ── Slop phrasing (round 4, Track 2 — Taste / Impeccable) ───────
+#
+# Taste is specific, intentional and distinctive; slop is generic,
+# templated and impressive-sounding. These phrases are the tells:
+# near-always filler when they appear in an answer, almost never
+# the most specific way to say the thing. The list is deliberately
+# tight — ordinary formal words ("moreover", "crucial", "landscape")
+# are NOT in it, so a flag means something.
+#
+# detect_slop_phrasing only REPORTS, in order of appearance, deduped,
+# skipping code/math. It never edits text (cutting a word mid-sentence
+# breaks grammar) and never affects valid/confidence: a cliché is a
+# P3 polish finding, not a P0/P1 correctness failure. The matching
+# prompt rule lives in generation_v2._system_prompt ("PLAIN COPY, NO
+# AI CLICHÉS") — the detector is the check that the rule held.
+_SLOP_PHRASES = (
+    "delve into",
+    "delve",
+    "in the realm of",
+    "a testament to",
+    "plays a pivotal role",
+    "plays a crucial role",
+    "in today's digital age",
+    "it is worth noting",
+    "it's worth noting",
+    "tapestry",
+    "nestled",
+    "boasts",
+    "bustling",
+    "vibrant",
+    "embark on a journey",
+    "embark",
+    "seamless",
+    "cutting-edge",
+    "game-changer",
+    "game changer",
+    "ever-evolving",
+    "a myriad of",
+    "plethora",
+    "dive into",
+    "let's dive in",
+    "diving into",
+    "unlock the potential",
+)
+
+
+def detect_slop_phrasing(answer: str) -> list[str]:
+    """Find generic AI-cliché phrases in an answer.
+
+    Returns the matched phrases in order of first appearance,
+    deduped. Code and maths are skipped (a variable named `tapestry`
+    is not slop). When a short phrase sits inside a longer match
+    ("delve" inside "delve into") only the longer one is reported.
+    Returns [] for clean text. Informational only — see the P3 note
+    in validate_answer.
+    """
+    if not answer or not answer.strip():
+        return []
+    prose = _strip_code_spans(answer)
+    if not prose.strip():
+        return []
+    # Every match as (start, end, phrase), longest phrase first so a
+    # longer match claims its span before a shorter one inside it.
+    matches: list[tuple[int, int, str]] = []
+    for phrase in sorted(_SLOP_PHRASES, key=len, reverse=True):
+        pattern = re.compile(r"\b" + re.escape(phrase) + r"\b", re.IGNORECASE)
+        for m in pattern.finditer(prose):
+            matches.append((m.start(), m.end(), phrase.lower()))
+    matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    found: list[str] = []
+    claimed: list[tuple[int, int]] = []
+    for start, end, phrase in matches:
+        if any(s <= start and end <= e for s, e in claimed):
+            continue  # inside an already-claimed longer match
+        claimed.append((start, end))
+        if phrase not in found:
+            found.append(phrase)
+    return found
+
+
+def clean_final_answer(
+    answer: str,
+    sources: list[dict[str, Any]],
+    query: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """One-call final polish for answers that bypass the chat paths.
+
+    The agent's final answer (routes/agent.py) is composed straight
+    from generate_agent_sync and never passes through the chat
+    sanitizer, so it needs this: filler first (so a trailing "I hope
+    this helps!" is still trailing when it is stripped — the
+    sanitizer's note would otherwise land after it), then strip
+    unverified model claims, then headings left empty by either
+    strip. Returns (cleaned_answer, removed_model_claims). Each step
+    is a no-op when there is nothing to remove, so a clean answer
+    passes through unchanged.
+    """
+    cleaned = strip_filler(answer)
+    cleaned, claims = sanitize_unverified_model_claims(cleaned, sources or [], query=query)
+    cleaned = strip_empty_sections(cleaned)
+    return cleaned, claims
+
+
 def validate_answer(
     query: str,
     answer: str,
@@ -407,6 +780,13 @@ def validate_answer(
                 answer invalid and asks for a grounded rewrite),
             "needs_grounded_rewrite": bool,
             "length_ok": bool,
+            "slop_markers": list[str] (generic AI-cliché phrases found
+                in the answer — see detect_slop_phrasing; informational
+                only, never affects valid/confidence),
+            "quality_findings": list[dict] (every finding ranked by
+                severity, Impeccable-style: P0 invented model — blocks;
+                P1 specific claim with no sources — blocks; P3 slop
+                phrasing — polish only),
             "diagnostics": {
                 "model": str,
                 "source_count": int,
@@ -431,6 +811,13 @@ def validate_answer(
             + (" (stated with a benchmark score)" if claim["has_score"] else "")
         )
 
+    # Specific numbers with no sources at all: a price, a benchmark
+    # score or a release date stated as fact when nothing was
+    # retrieved is unverified, not knowledge. With sources this stays
+    # silent — the sources are the grounding.
+    ungrounded_specific = detect_ungrounded_specific_claims(answer, sources)
+    hallucination_flags.extend(ungrounded_specific)
+
     # Confidence calibration
     if relevancy >= 0.5 and coverage >= 0.4 and not hallucination_flags:
         confidence = "high"
@@ -449,6 +836,44 @@ def validate_answer(
         # the answer covers the sources.
         valid = False
         confidence = "low"
+    if ungrounded_specific:
+        # Same stance for a specific number stated with nothing
+        # backing it: never report it as confident.
+        valid = False
+        confidence = "low"
+
+    # Slop phrasing (Taste / Impeccable): generic AI clichés. P3 —
+    # polish only. They never change valid/confidence: a "delve" does
+    # not make an answer wrong, it makes it generic, and a gate that
+    # failed answers for style would teach the model to game the
+    # wording instead of the facts.
+    slop_markers = detect_slop_phrasing(answer)
+
+    # Ranked findings, Impeccable-style: the caller fixes P0 first.
+    # P0 invented model (blocks), P1 ungrounded specific claim
+    # (blocks), P3 slop phrasing (polish). hallucination_flags is
+    # kept unchanged for existing callers.
+    quality_findings: list[dict[str, Any]] = [
+        {
+            "severity": "P0",
+            "message": (
+                f"Invented model '{claim['model']}' — not in the retrieved sources"
+                + (" (stated with a benchmark score)" if claim["has_score"] else "")
+            ),
+        }
+        for claim in unverified_models
+    ] + [
+        {"severity": "P1", "message": flag} for flag in ungrounded_specific
+    ] + [
+        {
+            "severity": "P3",
+            "message": (
+                f"Slop phrasing: '{phrase}' — generic AI cliché; "
+                "say it specifically or cut it"
+            ),
+        }
+        for phrase in slop_markers
+    ]
 
     return {
         "valid": valid,
@@ -459,6 +884,8 @@ def validate_answer(
         "unverified_model_claims": unverified_models,
         "needs_grounded_rewrite": bool(unverified_models),
         "length_ok": length_ok,
+        "slop_markers": slop_markers,
+        "quality_findings": quality_findings,
         "diagnostics": {
             "model": model_used,
             "source_count": len(sources),
@@ -615,3 +1042,182 @@ def trim_answer_suggestions(answer: str) -> str:
 
     trimmed = "\n".join(lines[:cut_idx]).rstrip()
     return trimmed if trimmed else answer
+
+
+# ── Empty sections + truncated answers (round 4) ─────────────────
+#
+# Two shapes the model produces that read as broken on the phone:
+# a heading with nothing under it ("## Key points" as the last line,
+# or one heading straight after another), and an answer cut off
+# mid-sentence when the stream's token-time budget fires.
+
+_ATX_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
+_HR_ONLY_RE = re.compile(r"^(---|\*\*\*|___)\s*$")
+
+
+def strip_empty_sections(answer: str) -> str:
+    """Drop Markdown headings whose section has no content.
+
+    A heading is empty when everything under it — up to the next
+    heading or the end of the text — is blank (a lone horizontal rule
+    does not count as content). Headings inside fenced code blocks
+    are not headings and are left alone. When nothing is dropped the
+    answer is returned unchanged, byte for byte.
+    """
+    if not answer or "#" not in answer:
+        return answer
+    lines = answer.split("\n")
+
+    # Fence-aware heading scan: a "#" line inside ``` is code.
+    heading_idx: list[int] = []
+    in_fence = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _ATX_HEADING_RE.match(stripped):
+            heading_idx.append(i)
+    if not heading_idx:
+        return answer
+
+    empty: set[int] = set()
+    for pos, h in enumerate(heading_idx):
+        end = heading_idx[pos + 1] if pos + 1 < len(heading_idx) else len(lines)
+        has_content = False
+        inner_fence = False
+        for body in lines[h + 1 : end]:
+            stripped = body.strip()
+            if stripped.startswith("```"):
+                inner_fence = not inner_fence
+                continue
+            if not stripped or _HR_ONLY_RE.match(stripped):
+                continue
+            # Any other line — paragraph, list item, table row, code —
+            # is content, even inside a fence.
+            has_content = True
+            break
+        if not has_content:
+            empty.add(h)
+            # The section is only blanks / rules: drop those lines
+            # too, or a dangling "---" is left behind where the
+            # heading was.
+            for j in range(h + 1, end):
+                if not lines[j].strip() or _HR_ONLY_RE.match(lines[j].strip()):
+                    empty.add(j)
+
+    if not empty:
+        return answer
+    kept = [line for i, line in enumerate(lines) if i not in empty]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip() or answer
+
+
+_TRUNCATION_NOTE = (
+    "\n\n> Note: this answer was cut short — ask me to continue "
+    "and I'll pick up where it stopped."
+)
+
+
+def _last_line_complete(text: str) -> bool:
+    """True when the last non-blank line reads as a finished unit:
+    a sentence end, a heading, a table row, a closed code fence, or
+    a horizontal rule. Anything else is a fragment cut mid-thought."""
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return True
+    last = lines[-1].strip()
+    if _ATX_HEADING_RE.match(last):
+        return True
+    if last.startswith("|"):
+        # A table row is complete only when it closes with "|" AND
+        # carries as many cells as the header — a cut row may close
+        # early ("| 3 |" in a 2-column table) or lose its closing pipe.
+        if not last.endswith("|"):
+            return False
+        block = []
+        for ln in reversed(lines):
+            s = ln.strip()
+            if s.startswith("|"):
+                block.append(s)
+            else:
+                break
+        if len(block) >= 2:
+            header_cells = len([c for c in block[-1].strip().strip("|").split("|")])
+            last_cells = len([c for c in last.strip().strip("|").split("|")])
+            if last_cells < header_cells:
+                return False
+        return True
+    if last in {"```"} or last.startswith("```"):
+        return True
+    if _HR_ONLY_RE.match(last):
+        return True
+    return bool(re.search(r"[.!?][\"'”’)\]]*\s*$", last))
+
+
+# Split after a sentence terminator that starts a new sentence
+# (capital, quote, paren — not a digit, so "5.5" never splits, and
+# not a lowercase letter, so "e.g." and "vs." never split).
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"'(\[])")
+
+
+def _trim_line_to_last_sentence(line: str) -> str:
+    """Cut a cut-off line back to its last complete sentence.
+
+    "First sentence complete. Second sentence got cut mid-" becomes
+    "First sentence complete.". Returns "" when the line holds no
+    complete sentence at all (a lone fragment).
+    """
+    parts = _SENTENCE_SPLIT_RE.split(line)
+    if len(parts) <= 1:
+        return ""
+    return " ".join(parts[:-1])
+
+
+def finalize_truncated_answer(answer: str) -> str:
+    """Finish an answer the stream cut off mid-generation.
+
+    The caller knows the model was still generating (the token-time
+    budget fired) — this only repairs the shape, it never invents
+    content:
+    - an unclosed fenced code block is closed, so the rest of the
+      page does not render as code;
+    - a trailing fragment cut mid-sentence is dropped back to the
+      last complete line, so the user never reads a dangling
+      half-sentence (if the whole answer is one fragment, it is kept
+      whole — showing something beats showing nothing);
+    - a short honest note is appended, so the cut is visible and the
+      user knows to ask to continue.
+    An answer that already ends cleanly only gains the note.
+    """
+    if not answer or not answer.strip():
+        return answer
+    text = answer.rstrip()
+
+    # Cut inside a code block: close the fence, do not trim code
+    # lines (their last line may legitimately lack punctuation).
+    if text.count("```") % 2 == 1:
+        return text + "\n```" + _TRUNCATION_NOTE
+
+    # Drop at most the last line when it is a fragment: the budget
+    # cut can only break the final line — every line before it was
+    # fully generated, including period-less list items, so they stay.
+    # Within that line, cut back to the last complete sentence first
+    # ("First sentence complete. Second sentence got cut mid-" keeps
+    # its first sentence); only when the line holds no complete
+    # sentence is the whole line dropped. A list item without a full
+    # stop is dropped too: a cut list item is indistinguishable from
+    # a finished one, and a dangling half-item is the worse failure.
+    trimmed = text
+    if not _last_line_complete(trimmed):
+        lines = trimmed.split("\n")
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines:
+            cut = _trim_line_to_last_sentence(lines[-1])
+            if cut:
+                lines[-1] = cut
+            else:
+                lines.pop()
+        candidate = "\n".join(lines).rstrip()
+        trimmed = candidate if candidate.strip() else text
+    return trimmed + _TRUNCATION_NOTE

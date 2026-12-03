@@ -38,11 +38,7 @@ def _describe_pdf_images_with_vision(raw: bytes, max_images: int = 3) -> dict[st
     for img in images:
         vision = describe_image_bytes(
             img["data"],
-            prompt=(
-                "Describe everything visible in this scanned document page in detail. "
-                "Transcribe all readable text exactly, then describe any diagrams, "
-                "tables, handwriting, or other visual content."
-            ),
+            want_transcription=True,
             allow_synthesis=False,
         )
         if vision.get("description", "").strip():
@@ -250,8 +246,67 @@ async def ingest_pdf(
         "vision_text": (vision_info or {}).get("text", "") if vision_info else "",
         "vision_method": (vision_info or {}).get("method", "") if vision_info else "",
         "chars": parsed["chars"],
+        # Full extracted text (capped like document_context) so the
+        # Knowledge library can open the document in the canvas to
+        # refine it — previously the modal only ever got the filename,
+        # so its rows could never be opened (round-4 live test, 3 Dec).
+        "text": parsed["text"][:12000],
         **stats,
     }
+
+
+def _ocr_lines_missing_from_transcription(transcription: str, ocr_text: str) -> str:
+    """OCR lines the vision transcription does not already contain.
+
+    Vision and OCR read the same page, so most OCR lines duplicate the
+    transcription — storing both would double the text the answer is
+    built from. A line counts as already read when its normalised form
+    appears in the normalised transcription; the rest (usually lines
+    the vision model skipped or misread) are kept as a complement.
+    Comparison is normalised whitespace/case only, so an OCR typo still
+    counts as a new line rather than silently replacing good text.
+    """
+    if not ocr_text.strip():
+        return ""
+    normalised = " ".join((transcription or "").lower().split())
+    extra: list[str] = []
+    for line in ocr_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if " ".join(stripped.lower().split()) in normalised:
+            continue
+        extra.append(stripped)
+    return "\n".join(extra)
+
+
+def _combine_image_reading(vision: dict[str, Any], ocr_text: str) -> tuple[str, str, str, str]:
+    """Merge a vision reading + OCR text into storable/answerable text.
+
+    Returns ``(combined, transcription, context, ocr_extra)`` where
+    ``combined`` is what gets stored and sent to chat: the verbatim
+    transcription first, then any OCR lines vision missed, then the
+    image context (layout, diagrams, text↔visual relations). When the
+    model ignored the section markers, the whole description is the
+    context and there is no separate transcription — it is still real
+    observed content, just not quotable as the image's exact words.
+    """
+    description = (vision.get("description") or "").strip()
+    transcription = (vision.get("transcribed_text") or "").strip()
+    context = (vision.get("image_context") or "").strip()
+    if not transcription and description:
+        context = description
+    ocr_extra = _ocr_lines_missing_from_transcription(transcription, ocr_text)
+    parts: list[str] = []
+    if transcription:
+        parts.append(transcription)
+    if ocr_extra:
+        # Labelled only when it joins other content; on its own (OCR
+        # was the only reader) the text stands plain, as before.
+        parts.append(f"[Text also found by OCR:]\n{ocr_extra}" if parts else ocr_extra)
+    if context and context != transcription:
+        parts.append(f"[Image context:]\n{context}" if parts else context)
+    return "\n\n".join(parts), transcription, context, ocr_extra
 
 
 @router.post("/ingest/image")
@@ -260,11 +315,20 @@ async def ingest_image(
     file: UploadFile = File(...),
 ) -> IngestResponse:
     raw = await file.read()
-    # OCR first: on the free tier there is no Tesseract binary and no vision
-    # model, so most images yield no text — say so honestly instead of
-    # storing a placeholder sentence or a Brain-guessed description.
-    # Flag OFF: exactly today's call (local Tesseract if a binary exists,
-    # "" on Render). Flag ON + ocr_space engine: the cloud client instead.
+    # Vision FIRST: Groq vision (same free key the live backend already
+    # uses for chat) reads the image directly — no OCR.space key needed.
+    # The old order was OCR first with a vague "analyze this image"
+    # vision prompt as a fallback, so even when vision "succeeded" the
+    # reply was a paraphrase ("a page of science notes with a table")
+    # and none of the image's actual words ever reached the answer.
+    # Vision now transcribes verbatim (want_transcription=True); OCR
+    # runs as a complement and only adds lines vision missed.
+    vision = describe_image_bytes(raw, want_transcription=True, allow_synthesis=False)
+
+    # OCR complement — best effort, never fatal. Flag ON + ocr_space
+    # engine: the cloud client (needs CREDON_OCR_SPACE_API_KEY, still
+    # missing — only Swapnil can add it). Otherwise local Tesseract
+    # ("" on Render, where no binary exists).
     ocr_attempted = False
     ocr_error: str | None = None
     if ocr_client.is_ocr_enabled() and ocr_client.ocr_engine_name() == "ocr_space":
@@ -274,37 +338,14 @@ async def ingest_image(
         ocr_error = result.get("error")
     else:
         ocr_text = ocr_image_bytes(raw)
-    if ocr_text.strip():
-        document_id = f"img-{uuid4().hex[:10]}"
-        stats = ingest_knowledge_text(
-            user_id=user_id,
-            document_id=document_id,
-            text=ocr_text,
-            source_type="image",
-            filename=file.filename or "uploaded-image",
-        )
-        return {
-            "ok": True,
-            "filename": file.filename,
-            "document_id": document_id,
-            "chars": len(ocr_text),
-            "image_context": "",
-            "ocr_text": ocr_text,
-            "vision_method": "ocr_space" if ocr_attempted else "ocr_only",
-            "vision_warning": "",
-            **stats,
-        }
 
-    vision = describe_image_bytes(
-        raw, prompt="Analyze this uploaded image for chat context.", allow_synthesis=False
-    )
-    visual_context = vision.get("description", "")
-    if visual_context.strip():
+    combined, transcription, context, _ocr_extra = _combine_image_reading(vision, ocr_text)
+    if combined.strip():
         document_id = f"img-{uuid4().hex[:10]}"
         stats = ingest_knowledge_text(
             user_id=user_id,
             document_id=document_id,
-            text=visual_context,
+            text=combined,
             source_type="image",
             filename=file.filename or "uploaded-image",
         )
@@ -312,19 +353,41 @@ async def ingest_image(
             "ok": True,
             "filename": file.filename,
             "document_id": document_id,
-            "chars": len(visual_context),
-            "image_context": visual_context,
-            "ocr_text": "",
+            "chars": len(combined),
+            # Full reading, transcription first — what the frontend
+            # sends on as the document text for the answer.
+            "vision_text": combined,
+            "image_context": context,
+            # Verbatim words read off the image ("" when the model
+            # returned a description without a TRANSCRIPTION section).
+            "transcribed_text": transcription,
+            "ocr_text": ocr_text,
             "vision_method": vision.get("method", "ocr_only"),
             "vision_warning": vision.get("warning", ""),
             **stats,
         }
 
+    # Honest failure: name what was actually tried. The old message
+    # blamed Tesseract even when vision was the path that failed — on
+    # this deployment there is no Tesseract binary, so that blamed a
+    # tool that was never going to run and hid the real reason (no Groq
+    # key, rate limit, retired model, empty reply), which the warning
+    # carries.
+    vision_warning = (vision.get("warning") or "").strip()
     message = (
         f"No readable text could be extracted from {file.filename or 'image'}. "
-        "Text extraction from images needs Tesseract OCR, which is not installed on this deployment."
-        f"{_ocr_failure_note(ocr_attempted, ocr_error)}"
-        f"{_vision_failure_note({'attempted': True, 'warning': vision.get('warning', ''), 'method': vision.get('method', '')} if vision.get('warning') else None)}"
+        + (
+            f"The vision model did not return a reading of it ({vision_warning})"
+            if vision_warning
+            else "The vision model did not return a reading of it"
+        )
+        + "."
+        + (
+            f" OCR was also attempted but found no readable text.{f' ({ocr_error})' if ocr_error else ''}"
+            if ocr_attempted
+            else ""
+        )
+        + " Try a clearer, well-lit photo of the page, or re-upload it."
     )
     return {
         "ok": False,
@@ -332,10 +395,12 @@ async def ingest_image(
         "warning": message,
         "filename": file.filename,
         "chars": 0,
+        "vision_text": "",
         "image_context": "",
-        "ocr_text": "",
+        "transcribed_text": "",
+        "ocr_text": ocr_text,
         "vision_method": vision.get("method", "ocr_only"),
-        "vision_warning": vision.get("warning", ""),
+        "vision_warning": vision_warning,
     }
 
 

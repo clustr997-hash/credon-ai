@@ -31,12 +31,20 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://credonai.web.app"),
   title: {
     default: "Credon AI — Think deeper. Build faster.",
     template: "%s · Credon AI",
   },
   description:
     "Credon is an AI workspace that researches the web, reads your documents, writes and runs code, and reasons through hard problems — built for students, researchers and builders.",
+  alternates: {
+    canonical: "/",
+  },
+  robots: {
+    index: true,
+    follow: true,
+  },
   manifest: "/manifest.webmanifest",
   icons: {
     icon: "/credon-logo.svg",
@@ -47,10 +55,63 @@ export const metadata: Metadata = {
     apple: "/credon-avatar-icon.svg",
   },
   openGraph: {
-    title: "Credon AI",
-    description: "Research. Reason. Build. An agentic AI workspace.",
+    title: "Credon AI — Think deeper. Build faster.",
+    description:
+      "One question in. Finished work out. Credon researches the live web, reads your documents, and does the job — with sources you can check.",
+    url: "https://credonai.web.app",
+    siteName: "Credon AI",
+    locale: "en_US",
     type: "website",
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "Credon AI — One question in. Finished work out. Research · Reason · Build.",
+      },
+    ],
   },
+  twitter: {
+    card: "summary_large_image",
+    title: "Credon AI — Think deeper. Build faster.",
+    description:
+      "One question in. Finished work out. Credon researches the live web, reads your documents, and does the job — with sources you can check.",
+    images: ["/og-image.png"],
+  },
+};
+
+/* Structured data — only claims that are true and already stated on the
+ * site itself. No ratings, user counts, awards, or reviews: none exist. */
+const JSON_LD = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      name: "Credon AI",
+      url: "https://credonai.web.app",
+      description:
+        "Credon is an AI workspace that researches the live web, reads documents, writes and runs code, and reasons through hard problems — built for students, researchers and builders.",
+      founder: { "@type": "Person", name: "Swapnil" },
+    },
+    {
+      "@type": "WebSite",
+      name: "Credon AI",
+      url: "https://credonai.web.app",
+      description:
+        "Credon is an AI workspace that researches the live web, reads documents, writes and runs code, and reasons through hard problems.",
+      inLanguage: "en",
+    },
+    {
+      "@type": "SoftwareApplication",
+      name: "Credon AI",
+      url: "https://credonai.web.app",
+      applicationCategory: "UtilitiesApplication",
+      operatingSystem: "Web browser",
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+      description:
+        "Free AI workspace: research with live sources, exam prep, document reading, agent jobs, and an Answer Refinery that blends the best of several AI answers.",
+    },
+  ],
 };
 
 export default function RootLayout({
@@ -64,6 +125,13 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <body className="antialiased">
+        <a href="#main" className="skip-link">
+          Skip to content
+        </a>
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(JSON_LD) }}
+        />
         {children}
         <AppVersionCheck />
       </body>

@@ -158,6 +158,15 @@ export default function StatusPage() {
 
   return (
     <MetaPage title="Status">
+      {/* Static intro: prerendered, so a crawler (and a visitor on a slow
+          connection) sees what this page is before the live check loads. */}
+      <p className="mb-8 -mt-4 text-[15px] leading-relaxed text-stone-600">
+        Live status of Credon, read straight from the backend&apos;s own health
+        endpoints: whether the engine is up, which model providers are
+        responding, whether web search works, and whether storage is
+        connected. Nothing here is hardcoded green — a provider only shows as
+        up when it actually answers.
+      </p>
       {loading && rows.length === 0 ? (
         <p className="text-[15px] text-stone-500">Checking the live backend…</p>
       ) : (
@@ -235,12 +244,12 @@ export default function StatusPage() {
             <button
               onClick={() => void check()}
               disabled={loading}
-              className="rounded-xl bg-stone-900 px-5 py-2.5 text-[14px] font-medium text-white transition-all hover:-translate-y-px disabled:opacity-40"
+              className="rounded-xl bg-stone-900 px-5 py-2.5 text-[14px] font-medium text-white transition-transform hover:-translate-y-px disabled:opacity-40"
             >
               {loading ? "Checking…" : "Check again"}
             </button>
             {checkedAt && (
-              <p className="text-[13px] text-stone-500">Last checked at {checkedAt} (your device time).</p>
+              <p role="status" className="text-[13px] text-stone-500">Last checked at {checkedAt} (your device time).</p>
             )}
           </div>
           <p className="mt-6 text-[13px] leading-relaxed text-stone-500">

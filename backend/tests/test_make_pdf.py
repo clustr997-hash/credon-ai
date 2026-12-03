@@ -16,6 +16,7 @@ the tests clean up.
 """
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import sys
@@ -120,6 +121,19 @@ class TestMakePdfIntent(unittest.TestCase):
         self.assertEqual(_pdf_request_topic("Generate a quiz PDF about thermodynamics"), "thermodynamics")
         self.assertEqual(_pdf_request_topic("make pdf"), "")
         self.assertEqual(_pdf_request_topic("Make a PDF of that"), "")
+        # Round 4, defect B: a format word that IS the subject must
+        # survive — the old global strip left "how to create
+        # quickly", and the sheet drifted to creating websites and
+        # Minecraft builds instead of cheat-sheets.
+        self.assertEqual(
+            _pdf_request_topic("Make a cheat-sheet on how to create a cheat-sheet quickly"),
+            "how to create a cheat-sheet quickly",
+        )
+        self.assertEqual(
+            _pdf_request_topic("Create a quiz for me on Thermodynamics"),
+            "Thermodynamics",
+        )
+        self.assertEqual(_pdf_request_topic("make a pdf for me"), "")
 
 
 class TestMakePdfStream(unittest.TestCase):
@@ -190,6 +204,60 @@ class TestMakePdfStream(unittest.TestCase):
         self.assertEqual(done["metadata"]["routing"]["selected_route"], "make_pdf_no_topic")
         answer = next(e["content"] for e in events if e.get("type") == "token")
         self.assertIn("What should the PDF be about?", answer)
+
+    def test_alias_key_json_still_makes_a_cheat_sheet_not_raw_json_notes(self):
+        # Round 4, defect A: the shipped notes-how-to-create-quickly.pdf
+        # printed the model's raw JSON literally. The model used the
+        # key "cheatsheetpoints" (no underscores) with a trailing comma,
+        # so the strict extractor failed and the raw JSON fell through
+        # to a notes PDF. The lenient parse must recover it into a real
+        # cheat-sheet file instead.
+        alias_json = json.dumps(
+            {
+                "cheatsheetpoints": [
+                    {
+                        "title": "Pick one topic",
+                        "explanation": "A focused topic keeps the sheet usable and quick to revise.",
+                        "example": "Photosynthesis, not all of biology.",
+                    },
+                    {
+                        "title": "List the must-know points",
+                        "explanation": "Write down only the points you must remember for the exam or task.",
+                        "example": "Five formulas you always forget.",
+                    },
+                    {
+                        "title": "Keep it to one page",
+                        "explanation": "A cheat sheet you cannot scan in a minute is just notes.",
+                        "example": "One A4 page, front side only.",
+                    },
+                ],
+                "how_to_use": "Read one point, cover it, and say it back in your own words.",
+                "common_mistakes": ["Trying to cover everything."],
+            }
+        )
+        # Trailing comma inside the points array, as the model emitted it.
+        alias_json = alias_json.replace('"example": "One A4 page, front side only."}',
+                                        '"example": "One A4 page, front side only."},')
+        events = self._run_stream(
+            self._payload("Make a cheat-sheet on how to create a cheat-sheet quickly"),
+            alias_json,
+        )
+        done = [e for e in events if e.get("type") == "done"][0]
+        files = done.get("files") or []
+        self.assertEqual(len(files), 1)
+        # A cheat-sheet file — not the notes fallback that leaked JSON.
+        self.assertTrue(files[0]["path"].startswith("cheat-sheet-"), files[0]["path"])
+        self.assertFalse(files[0]["path"].startswith("notes-"))
+        from pypdf import PdfReader
+
+        written = WS_ROOT / "test-session-pdf" / files[0]["path"]
+        text = "\n".join(
+            (page.extract_text() or "") for page in PdfReader(io.BytesIO(written.read_bytes())).pages
+        )
+        self.assertNotIn('{"', text)
+        self.assertNotIn("cheatsheetpoints", text)
+        self.assertIn("Pick one topic", text)
+        self.assertIn("A focused topic keeps the sheet usable", text)
 
 
 if __name__ == "__main__":

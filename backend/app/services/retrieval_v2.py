@@ -22,6 +22,81 @@ from ddgs import DDGS  # type: ignore[import-untyped]
 
 _PAGE_TIMEOUT = 3
 
+# The [USER_PROFILE] block the chat route prepends to the model query
+# (name, role, subjects, ...) must NEVER reach a search engine: the
+# shaped query keeps the name words ("Swapnil Shinde") while dropping
+# most of the real question words, so the engine returns LinkedIn /
+# Instagram / GitHub profiles of same-name strangers as the "sources"
+# for a study plan. Strip it here as defence-in-depth — the chat route
+# also passes a profile-free query — so no caller can leak the name
+# into a search again, including the generation fallback.
+_PROFILE_BLOCK_RE = re.compile(
+    r"\[USER_PROFILE\].*?\[/USER_PROFILE\]", re.IGNORECASE | re.DOTALL
+)
+
+
+def strip_user_profile_block(query: str) -> str:
+    """Remove a [USER_PROFILE]...[/USER_PROFILE] block from a query."""
+    cleaned = _PROFILE_BLOCK_RE.sub(" ", query or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+# Site words DuckDuckGo glues onto the next title when it mashes
+# several results into one title field (no space, no separator):
+# "… - LinkedInSwapnil Shinde - Building …" or
+# "… photos and videosBlogger: User Profile: …".
+_TITLE_SITE_WORDS = (
+    "LinkedIn", "Instagram", "GitHub", "YouTube", "Facebook",
+    "Blogger", "Twitter", "Pinterest", "Reddit", "Medium",
+)
+_TITLE_GLUE_RE = re.compile(
+    r"(?:([a-z0-9])(LinkedIn|Instagram|GitHub|YouTube|Facebook|Blogger|Twitter|Pinterest|Reddit|Medium)"
+    r"|(LinkedIn|Instagram|GitHub|YouTube|Facebook|Blogger|Twitter|Pinterest|Reddit|Medium)([A-Z][a-z]))"
+)
+
+
+def _clean_source_title(title: str, url: str = "") -> str:
+    """Clean a search-engine title back to ONE readable title.
+
+    DuckDuckGo returns mashed titles for name / listing searches —
+    several result titles concatenated with no separator, e.g.
+    "Swapnil Shinde - Senior Business Analyst | Digital ... -
+    LinkedInSwapnil Shinde - Building internet of agents @Zynd |
+    LinkedInSwapnil Shinde - Data Analyst ...". That mash is what
+    landed verbatim in the shipped chat-export PDF. Cleaning rules:
+    cut at a glued site word ("LinkedInSwapnil", "videosBlogger"),
+    then if "..." is followed by a long second description, keep the
+    head plus a trailing " | Site" suffix when one exists. Clean
+    single titles pass through unchanged.
+    """
+    text = re.sub(r"\s+", " ", (title or "").strip())
+    if not text:
+        host = urlparse(url or "").hostname or ""
+        return host.removeprefix("www.") or "Web source"
+    # Cut at the first glued site word — the join point of two titles.
+    m = _TITLE_GLUE_RE.search(text)
+    if m:
+        cut = m.start(2) if m.group(2) else m.start(4)
+        text = text[:cut].rstrip(" |:,-")
+    # "..." followed by a long tail is a second title/description
+    # mashed in (a Facebook video description, a second profile).
+    # Keep the head; a trailing " | Site" suffix is the real source.
+    if "..." in text:
+        head, rest = text.split("...", 1)
+        head = head.strip()
+        rest = rest.strip()
+        if rest:
+            suffix = ""
+            sm = re.search(r"\|\s*([^|]{1,60})\s*$", rest)
+            if sm and len(rest) > 120:
+                suffix = f" | {sm.group(1).strip()}"
+            if len(rest) > 120 or "..." in rest:
+                text = (head + "..." + suffix).strip()
+    if len(text) > 150:
+        cut = text.rfind(" ", 0, 147)
+        text = (text[: cut if cut > 60 else 147]).rstrip(" |:,-") + "…"
+    return text or "Web source"
+
 
 def _is_complex_query(query: str) -> bool:
     q = query.lower().strip()
@@ -315,6 +390,11 @@ def retrieve_sources(query: str, max_results: int = 6) -> list[dict[str, Any]]:
     # hai" -> mechanical machines). The shaped query keeps the subject
     # words in order. If it returns too little, the raw query is retried
     # below and merged in.
+    #
+    # The query must NEVER carry the [USER_PROFILE] block here: it is
+    # model context, not search terms, and it turns every question into
+    # a search for the user's name (see strip_user_profile_block).
+    query = strip_user_profile_block(query)
     effective_query = query
     try:
         from app.services.credon_brain import subject_search_query
@@ -385,7 +465,7 @@ def retrieve_sources(query: str, max_results: int = 6) -> list[dict[str, Any]]:
 
     collected: list[dict[str, Any]] = []
     for item in merged_raw:
-        title = item.get("title") or "Untitled"
+        title = _clean_source_title(str(item.get("title") or "Untitled"), str(item.get("href") or item.get("url") or ""))
         url = item.get("href") or item.get("url") or ""
         snippet = item.get("body") or ""
         if not url:
@@ -572,7 +652,7 @@ def _wikipedia_fallback(query: str) -> list[dict[str, Any]]:
             if extract:
                 return [
                     {
-                        "title": data.get("title", "Wikipedia"),
+                        "title": _clean_source_title(str(data.get("title", "Wikipedia")), page_url),
                         "url": page_url,
                         "snippet": extract[:800],
                     }

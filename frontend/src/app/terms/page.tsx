@@ -1,7 +1,12 @@
 import type { Metadata } from "next";
 import { MetaPage } from "@/components/meta-page";
 
-export const metadata: Metadata = { title: "Terms of use" };
+export const metadata: Metadata = {
+  title: "Terms of use",
+  description:
+    "Terms for using Credon AI: a free personal project with no paid tier and no uptime guarantee — acceptable use, AI output, agent mode and the code sandbox, and availability.",
+  alternates: { canonical: "/terms" },
+};
 
 export default function TermsPage() {
   return (

@@ -560,7 +560,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("exam-prep")}
                         disabled={disabled || isRunning || !topic.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Make cheat-sheet + quiz"}
@@ -580,7 +580,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("research")}
                         disabled={disabled || isRunning || !topic.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Write the report"}
@@ -601,7 +601,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("build-tool")}
                         disabled={disabled || isRunning || !toolDesc.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Build it"}
@@ -622,7 +622,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("expense-calculator")}
                         disabled={disabled || isRunning}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Build my expense calculator"}
@@ -697,7 +697,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => void runRefinery()}
                         disabled={disabled || refRunning || !question.trim() || refAnswers.filter((a) => a.text.trim().length >= 20).length < 2}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {refRunning ? "Refining…" : "Refine the answers"}
@@ -812,7 +812,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("deep-research")}
                         disabled={disabled || isRunning || !topic.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Research in depth"}
@@ -837,7 +837,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("code-review")}
                         disabled={disabled || isRunning || !codeText.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Review my code"}
@@ -862,7 +862,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("test-writer")}
                         disabled={disabled || isRunning || !codeText.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Write the tests"}
@@ -887,7 +887,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => runAgentSkill("security-audit")}
                         disabled={disabled || isRunning || !codeText.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {isRunning ? "Running…" : "Audit this code"}
@@ -902,7 +902,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                   {skill.id === "csv-summarizer" && (
                     <div className="flex flex-col gap-2">
                       <label
-                        className="cursor-pointer rounded-lg border px-3 py-2 text-center text-[13px] font-medium"
+                        className="cursor-pointer flex min-h-11 items-center justify-center rounded-lg border px-3 py-2 text-center text-[13px] font-medium"
                         style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
                       >
                         {csvFileName ? `📄 ${csvFileName}` : "Choose a CSV file…"}
@@ -926,7 +926,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                       <button
                         onClick={() => void runCsvSkill()}
                         disabled={disabled || csvRunning || !csvText.trim()}
-                        className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                        className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                         style={{ background: "var(--accent)", color: "#fff" }}
                       >
                         {csvRunning ? "Summarising…" : "Summarise CSV"}
@@ -959,7 +959,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                           Read a document
                         </p>
                         <label
-                          className="cursor-pointer rounded-lg border px-3 py-2 text-center text-[13px] font-medium"
+                          className="cursor-pointer flex min-h-11 items-center justify-center rounded-lg border px-3 py-2 text-center text-[13px] font-medium"
                           style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
                         >
                           {docFile ? `📄 ${docFile.name}` : "Choose a .docx / .pptx / .xlsx file…"}
@@ -979,7 +979,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                         <button
                           onClick={() => void runDocRead()}
                           disabled={disabled || docReadRunning || !docFile}
-                          className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                          className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                           style={{ background: "var(--accent)", color: "#fff" }}
                         >
                           {docReadRunning ? "Reading…" : "Read the document"}
@@ -1043,7 +1043,7 @@ export function SkillsPanel({ onRunSkill, runningSkill = null, lastResult = null
                         <button
                           onClick={() => void runDocGenerate()}
                           disabled={disabled || docGenRunning || !docGenContent.trim()}
-                          className="rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
+                          className="min-h-11 rounded-lg px-3 py-2 text-[13px] font-medium disabled:opacity-40"
                           style={{ background: "var(--accent)", color: "#fff" }}
                         >
                           {docGenRunning ? "Making…" : `Download .${docGenFormat}`}

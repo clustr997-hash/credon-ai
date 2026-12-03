@@ -95,14 +95,18 @@ export function detectSpeechLang(text: string): "hi-IN" | "en-IN" {
 }
 
 /** Best voice for a language. Prefers an exact-lang local voice, then a
- *  named natural/Google voice, then any voice for that language. */
+ *  named natural/Google voice, then any voice for that language. When
+ *  the device has NO voice for the language, returns null instead of a
+ *  wrong-language voice — the browser's default for utterance.lang is
+ *  a better guess than e.g. a French voice reading Hindi. */
 export function pickVoice(lang: string): SpeechSynthesisVoice | null {
   if (!ttsSupported()) return null;
   const voices = window.speechSynthesis.getVoices();
   if (voices.length === 0) return null;
   const base = lang.split("-")[0].toLowerCase();
   const sameLang = voices.filter((v) => v.lang.toLowerCase().startsWith(base));
-  const pool = sameLang.length > 0 ? sameLang : voices;
+  if (sameLang.length === 0) return null;
+  const pool = sameLang;
   const score = (v: SpeechSynthesisVoice): number =>
     (v.lang.toLowerCase() === lang.toLowerCase() ? 4 : 0) +
     (v.localService ? 2 : 0) +
@@ -183,12 +187,23 @@ function chunkText(text: string, maxLen = 200): string[] {
     const s = raw.trim();
     if (!s) continue;
     if (s.length <= maxLen) { chunks.push(s); continue; }
-    // Long sentence: split on commas/semicolons, then hard-split if needed.
+    // Long sentence: split on commas/semicolons, then on word
+    // boundaries if needed — never mid-word (a hard slice turns e.g.
+    // "photosynthesis" into two nonsense words the voice misreads).
     for (const part of s.split(/(?<=[,;])\s+/)) {
       const p = part.trim();
       if (!p) continue;
       if (p.length <= maxLen) chunks.push(p);
-      else for (let i = 0; i < p.length; i += maxLen) chunks.push(p.slice(i, i + maxLen).trim());
+      else {
+        let rest = p;
+        while (rest.length > maxLen) {
+          let cut = rest.lastIndexOf(" ", maxLen);
+          if (cut <= 0) cut = maxLen; // one very long word: unavoidable
+          chunks.push(rest.slice(0, cut).trim());
+          rest = rest.slice(cut).trim();
+        }
+        if (rest) chunks.push(rest);
+      }
     }
   }
   return chunks;

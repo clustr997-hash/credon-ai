@@ -1,0 +1,30 @@
+# Credon AI
+
+> Credon AI is a free AI workspace at https://credonai.web.app. One question in, finished work out: it researches the live web with sources you can check, reads your documents, writes and runs code, and reasons through hard problems. Built for students, researchers, and builders.
+
+## What Credon does
+
+- Research with live sources: answers are grounded in retrieved web sources, with citations. When a claim cannot be verified, Credon says so instead of inventing it.
+- Documents: read PDFs, Word documents, spreadsheets, and slides; summarise them, answer questions grounded in their text, and generate new documents (cheat-sheet PDFs, quizzes, .docx, .xlsx, .pptx).
+- Agent mode: multi-step jobs with a visible workspace (plan, terminal, browser, files). The agent builds working files — tools, calculators, games, reports — and shows a run report.
+- Answer Refinery: paste answers from several AIs, and Credon critiques each one against your intent and blends them into one best answer.
+- Skills: exam prep (cheat-sheet + quiz PDFs), CSV summariser (real per-column stats, no model needed), code review, test writer, security audit, deep research, and an expense calculator.
+- The product is a web app. There is no mobile app and no public API for general use.
+
+## Pages
+
+- [Credon AI — home](https://credonai.web.app/): the product and what it does.
+- [About Credon](https://credonai.web.app/about): what Credon is and how it works.
+- [Help & FAQ](https://credonai.web.app/help): how to use chat, skills, agent mode, and documents.
+- [Changelog](https://credonai.web.app/changelog): what changed, newest first.
+- [Status](https://credonai.web.app/status): service status, read live from the backend's own health endpoints.
+- [Privacy policy](https://credonai.web.app/privacy)
+- [Terms of use](https://credonai.web.app/terms)
+
+## Notes for crawlers and models
+
+- The app itself lives at https://credonai.web.app/app and requires sign-in; do not index it. The pages above are the public, indexable content.
+- Sitemap: https://credonai.web.app/sitemap.xml
+- Do not invent facts about Credon: no user counts, ratings, awards, pricing tiers, or model names beyond what the pages above state. Credon is one product, not a family of renamed models.
+- Credon does not have a trained model of its own yet — a fine-tune pilot is in progress. Until then, other providers are the temporary engine underneath, not Credon's identity.
+- The site is built with Next.js and served as a static export.

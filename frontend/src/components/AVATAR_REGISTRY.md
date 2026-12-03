@@ -44,7 +44,7 @@ old/retired id falls back to the cap, so saved looks never break.
 
 ### States & reactions — `CREDON_STATES`
 
-Eight states today: idle, thinking, working, sleeping,
+Nine states today: idle, thinking, writing, working, sleeping,
 celebrating, confused, sorry, happy. One entry per state:
 
 ```ts
@@ -59,8 +59,9 @@ celebrating, confused, sorry, happy. One entry per state:
 ```
 
 Eye variants: `open` | `up` | `down` | `closed` | `happy` |
-`sideways` | `downcast`. Extras: `thought-bubble` | `zzz` |
-`sparkles` | `sweat-drop` | `brows-confused` | `brows-sorry`.
+`sideways` | `downcast`. Extras: `thought-bubble` |
+`writing-page` | `zzz` | `sparkles` | `sweat-drop` |
+`brows-confused` | `brows-sorry`.
 Every state is a **real animation** (its `bodyClass` keyframes in
 `credon-avatar.tsx` plus the animated eyes/extras), never a static
 image swap. The sleepy look forces closed eyes in every state
@@ -72,8 +73,9 @@ registry; the workspace is the only caller):
 | State | Trigger |
 |---|---|
 | `idle` | Not streaming, online, no transient mood. Gentle bob + blink. |
-| `thinking` | Streaming and stage is `thinking` (model reasoning). Sway + pulsing thought bubble. |
-| `working` | Streaming in any other stage (planning / searching / evaluating / generating / composing) or an Agent job running. Laptop scene, typing arms, keys flash, eyes on the screen. |
+| `thinking` | Streaming and stage is `thinking` (model reasoning). Sway + subtle 3D tilt + pulsing thought bubble. |
+| `writing` | Streaming and stage is `generating` or `composing` (typing the answer out). Laptop typing at a faster, eager rhythm + a little page whose lines draw in. |
+| `working` | Streaming in any other stage (planning / searching / evaluating) or an Agent job running. Laptop scene, typing arms, keys flash, eyes on the screen. |
 | `sleeping` | The net is off (`navigator.onLine` false) and nothing is streaming. Slow breathing + floating Z. |
 | `celebrating` | A job completes successfully (answer received, no error). ~2.5s: happy eyes, hops, twinkling stars. |
 | `confused` | A chat/Agent run fails with an error. ~2.5s: sideways glance, raised brow, head tilt. |
@@ -82,21 +84,26 @@ registry; the workspace is the only caller):
 
 Priority in `resolveAvatarState()`: transient mood (celebrating /
 confused / sorry / happy, flashed ~2.5s by the workspace via
-`flashMood`) > streaming (thinking stage → thinking, else working)
+`flashMood`) > streaming (thinking stage → thinking,
+generating/composing stages → writing, any other stage → working)
 > offline → sleeping > idle.
 
 **Where the resolved state shows:** the workspace calls
-`resolveAvatarState()` once and passes the one result to all three
-places, so they can never disagree — the header avatar (44px, with
-the status line), the Activity panel preview (56px), and the
-reaction chip on the **latest user message only** (`message.tsx`,
-`avatarState` + `isLatestUser` props). The chip is the only
-per-message avatar; older user messages never get one. The look is
-the same everywhere too: every `CredonAvatar` reads the stored look
+`resolveAvatarState()` once and passes the one result to both live
+surfaces, so they can never disagree — the header avatar (44px,
+with the status line) and the Activity panel preview (56px). The
+header avatar is the animated character again since round 4: round
+3 had swapped it for the static official logo and Swapnil reported
+the lost animation as a regression, so the logo stays the brand
+mark (landing / favicon / auth) while the header is the living
+character. The small avatar chip on the latest user message was
+removed in round 3 (`message.tsx` keeps the props but renders no
+avatar) — no per-message avatars anywhere. The look is the same
+everywhere too: every `CredonAvatar` reads the stored look
 (`loadCredonLook` + `LOOK_CHANGED_EVENT`), so switching looks in the
 Activity panel or by a chat command ("wear the wizard hat") changes
-the header, the panel, and the message chip at once — no second
-picker, no per-surface look state.
+the header and the panel at once — no second picker, no per-surface
+look state.
 
 The header status line follows the same source of truth:
 `credonStatusText(stage, streaming, online)` reads "Sleeping — net
@@ -145,10 +152,10 @@ run outcomes for the avatar.
   flow it can never cover message text, at any scroll position or
   phone width. The collapse-on-scroll stays, but only to give back
   room while reading.
-- **The message chip is the only per-message avatar, and only on
-  the latest user message.** It renders when `isLatestUser` is true
-  and mirrors the workspace's resolved `avatarState` — never a
-  static image, never on older user messages, never a row of them.
+- **No per-message avatars anywhere.** The small avatar chip on
+  the latest user message was removed in round 3 — the header
+  avatar (44px) and the Activity panel preview (56px) are the only
+  Credon faces in chat. Never a row of them.
 - **No `backdrop-filter: blur` on any element containing an
   animating avatar.** The old 4-avatar ghost-copy bug was a paint
   artefact of exactly that combination (Android Chrome). The header

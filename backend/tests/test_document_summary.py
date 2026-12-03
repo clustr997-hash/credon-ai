@@ -292,6 +292,27 @@ class TestExtractiveSummary(unittest.TestCase):
         self.assertEqual(_summarise_document("", "en"), "")
         self.assertEqual(_summarise_document("   ", "en"), "")
 
+    def test_vision_transcription_of_an_image_survives_summarising(self):
+        # Round 4 (image OCR/vision): the transcription the ingest
+        # path returns as vision_text rides to chat as document_context
+        # ("Document: <name>\n<vision_text>"). The summary branch
+        # answers from that text, so the image's words must survive
+        # summarising — the answer can then use them.
+        doc = (
+            "Document: notes.png\n"
+            "Photosynthesis Notes\n"
+            "Photosynthesis is the process by which green plants make Glucose "
+            "from Sunlight, Carbon dioxide and water.\n"
+            "Mitochondria | Respiration releases energy\n"
+            "Chlorophyll | Traps Sunlight\n\n"
+            "[Image context:]\n"
+            "A study-notes page with a table. The table lists cell parts in "
+            "the left column and their jobs in the right column."
+        )
+        out = _summarise_document(doc, "en")
+        for word in ("Photosynthesis", "Glucose", "Mitochondria", "Chlorophyll"):
+            self.assertIn(word, out)
+
 
 class TestUnreadableDocument(unittest.TestCase):
     def test_scanned_pdf_note_is_detected(self):
@@ -307,16 +328,20 @@ class TestUnreadableDocument(unittest.TestCase):
 
     def test_unreadable_image_reply_no_longer_claims_no_vision_model(self):
         # Groq vision is wired at ingest level now: an image ingest
-        # failure must not claim "I don't have a vision model".
+        # failure must not claim "I don't have a vision model". The
+        # reply says the image WAS sent to be read and nothing came
+        # back, and points at a clearer re-upload as the next step.
         reply = _unreadable_document_reply({"name": "photo.png", "kind": "image"}, "en")
         self.assertIn("photo.png", reply)
-        self.assertIn("couldn't read this image just now", reply)
-        self.assertIn("vision service didn't return a description", reply)
-        self.assertIn("Try re-uploading it", reply)
+        self.assertIn("couldn't read the text in it just now", reply)
+        self.assertIn("sent to be read", reply)
+        self.assertIn("clearer, well-lit photo", reply)
         self.assertNotIn("don't have a vision model", reply)
         self.assertNotIn("can't read pictures", reply)
+        self.assertNotIn("vision service didn't return a description", reply)
         hinglish = _unreadable_document_reply({"name": "photo.png", "kind": "image"}, "hinglish")
         self.assertNotIn("koi vision model nahi hai", hinglish)
+        self.assertIn("dobara upload", hinglish)
 
 
 class TestChatEndpointSummaryGrounding(unittest.TestCase):
@@ -385,10 +410,17 @@ class TestChatEndpointSummaryGrounding(unittest.TestCase):
         self.assertIn("OCR", resp.answer)
         mock_search.assert_not_called()
 
-    def test_unrelated_query_without_a_document_still_searches_web(self):
+    def test_unrelated_query_without_a_document_answers_from_knowledge(self):
         # Control: the branch is doc-gated, and the mocks are
-        # meaningful — an ordinary question with no attachment still
-        # runs the general path including web search.
+        # meaningful — an ordinary question with no attachment takes
+        # the general path, NOT the document branch.
+        #
+        # Round-4 Order 1 changed the second half of the old control:
+        # there is no user-facing web-search toggle anymore, and a
+        # stable knowledge question ("What is the capital of France?")
+        # is answered from knowledge WITHOUT a web search — the
+        # backend only searches for fresh/external facts, explicit
+        # requests, research reports, or head-to-head comparisons.
         with (
             patch("app.routes.chat.save_message"),
             patch("app.routes.chat.get_transcript", return_value=[]),
@@ -401,7 +433,8 @@ class TestChatEndpointSummaryGrounding(unittest.TestCase):
         ):
             resp = chat(self._payload(query="What is the capital of France?", document_context="", deep_think=False))
 
-        mock_search.assert_called()
+        mock_search.assert_not_called()
+        self.assertEqual(resp.answer, "canned model answer")
         self.assertNotEqual(resp.metadata["routing"]["selected_route"], "document_summary")
 
 

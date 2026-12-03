@@ -91,7 +91,7 @@ export type ScheduledJob = {
   last_run?: string;
   result_preview?: string;
 };
-export type WorkspaceFile = { path: string; size: number; preview: string; modified?: string; download_url?: string };
+export type WorkspaceFile = { path: string; size: number; preview: string; modified?: string; download_url?: string; preview_url?: string };
 
 export function resolveApiBase(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE?.trim();
@@ -320,4 +320,159 @@ export function getProviderStatus(): Promise<ProviderStatus> {
     }
   })();
   return providerStatusInFlight;
+}
+
+/* ── chat sessions / profile / scheduled jobs ─────────────────────
+ * Round-4 persistence fixes (Dec 2026): every call below goes
+ * through getLiveApiBase() — the probed live backend — never a raw
+ * NEXT_PUBLIC_API_BASE-or-localhost guess. The ScheduleDialog used
+ * to fetch `process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000"`
+ * directly, so on the production phone build its schedule calls went
+ * to localhost and silently failed. These helpers are the single
+ * place for session/profile/schedule traffic; callers check the
+ * boolean/array result instead of assuming success. A failed fetch
+ * returns a safe empty value — it never throws the caller's list
+ * away (the old `.then(r => r.json())` without an r.ok check let a
+ * single 500 wipe the sidebar to []). */
+
+export type UserProfile = {
+  name: string;
+  role: string;
+  subjects: string;
+  language: string;
+  notes: string;
+};
+
+export type StorageStatus = {
+  backend: "firestore" | "local_file";
+  durable: boolean;
+  firestore?: { configured?: boolean; ok?: boolean; error?: string };
+};
+
+async function apiJson(path: string, init?: RequestInit): Promise<unknown | null> {
+  try {
+    const base = await getLiveApiBase();
+    const res = await fetch(`${base}${path}`, { cache: "no-store", ...init });
+    if (!res.ok) return null;
+    return (await res.json()) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** All chat sessions for a user, newest first. [] when unreachable. */
+export async function fetchSessions(userId: string): Promise<SessionSummary[]> {
+  if (!userId) return [];
+  const data = await apiJson(`/api/v1/chats/${encodeURIComponent(userId)}`);
+  return Array.isArray(data) ? (data as SessionSummary[]) : [];
+}
+
+/** Transcript of one session: the raw `{ messages: [...] }` payload. */
+export async function fetchTranscript(
+  userId: string,
+  sessionId: string
+): Promise<{ messages: Array<Record<string, unknown>> } | null> {
+  if (!userId || !sessionId) return null;
+  const data = await apiJson(`/api/v1/chats/${encodeURIComponent(userId)}/${encodeURIComponent(sessionId)}`);
+  if (!data || typeof data !== "object" || !Array.isArray((data as { messages?: unknown }).messages)) return null;
+  return data as { messages: Array<Record<string, unknown>> };
+}
+
+export async function deleteChatSession(userId: string, sessionId: string): Promise<boolean> {
+  return (
+    (await apiJson(`/api/v1/chats/${encodeURIComponent(userId)}/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    })) !== null
+  );
+}
+
+export async function renameChatSession(userId: string, sessionId: string, preview: string): Promise<boolean> {
+  return (
+    (await apiJson(`/api/v1/chats/${encodeURIComponent(userId)}/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preview }),
+    })) !== null
+  );
+}
+
+/** Server-side profile (name, role, subjects…); empty profile when never saved. */
+export async function fetchUserProfile(userId: string): Promise<UserProfile> {
+  const empty: UserProfile = { name: "", role: "", subjects: "", language: "", notes: "" };
+  if (!userId) return empty;
+  const data = await apiJson(`/api/v1/profile/${encodeURIComponent(userId)}`);
+  const profile = (data as { profile?: Partial<UserProfile> } | null)?.profile;
+  if (!profile || typeof profile !== "object") return empty;
+  return {
+    name: typeof profile.name === "string" ? profile.name : "",
+    role: typeof profile.role === "string" ? profile.role : "",
+    subjects: typeof profile.subjects === "string" ? profile.subjects : "",
+    language: typeof profile.language === "string" ? profile.language : "",
+    notes: typeof profile.notes === "string" ? profile.notes : "",
+  };
+}
+
+export async function saveUserProfile(userId: string, profile: UserProfile): Promise<boolean> {
+  if (!userId) return false;
+  return (
+    (await apiJson(`/api/v1/profile/${encodeURIComponent(userId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(profile),
+    })) !== null
+  );
+}
+
+/** Move guest chats onto the signed-in Firebase uid after sign-in. */
+export async function migrateGuestSessions(
+  guestId: string,
+  userId: string
+): Promise<{ sessions_moved: number; messages_moved: number }> {
+  if (!guestId || !userId || guestId === userId) return { sessions_moved: 0, messages_moved: 0 };
+  const data = await apiJson("/api/v1/chats/migrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from_user_id: guestId, to_user_id: userId }),
+  });
+  const d = (data ?? {}) as { sessions_moved?: unknown; messages_moved?: unknown };
+  return {
+    sessions_moved: typeof d.sessions_moved === "number" ? d.sessions_moved : 0,
+    messages_moved: typeof d.messages_moved === "number" ? d.messages_moved : 0,
+  };
+}
+
+/** Which store chats actually land in, and whether it survives redeploys. */
+export async function fetchStorageStatus(): Promise<StorageStatus | null> {
+  const data = await apiJson("/api/v1/storage/status");
+  if (!data || typeof data !== "object") return null;
+  const d = data as StorageStatus;
+  if (d.backend !== "firestore" && d.backend !== "local_file") return null;
+  return d;
+}
+
+/** Scheduled jobs, via the live backend (never localhost on the phone). */
+export async function fetchScheduledJobs(userId: string): Promise<ScheduledJob[]> {
+  if (!userId) return [];
+  const data = await apiJson(`/api/v1/schedule/${encodeURIComponent(userId)}`);
+  const jobs = (data as { jobs?: unknown } | null)?.jobs;
+  return Array.isArray(jobs) ? (jobs as ScheduledJob[]) : [];
+}
+
+export async function createScheduledJob(
+  userId: string,
+  goal: string,
+  runAtISO: string,
+  repeat: "once" | "daily" | "weekly"
+): Promise<ScheduledJob | null> {
+  const data = await apiJson("/api/v1/schedule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: userId, goal, run_at: runAtISO, repeat }),
+  });
+  if (!data || typeof data !== "object" || typeof (data as { id?: unknown }).id !== "string") return null;
+  return data as ScheduledJob;
+}
+
+export async function deleteScheduledJob(jobId: string): Promise<boolean> {
+  return (await apiJson(`/api/v1/schedule/${encodeURIComponent(jobId)}`, { method: "DELETE" })) !== null;
 }

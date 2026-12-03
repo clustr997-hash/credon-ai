@@ -4,7 +4,7 @@ description: Audit pasted code for security vulnerabilities with severity and fi
 when_to_use: "security audit this code", "is this code secure", "find vulnerabilities in this code", "check this code for security issues"
 inputs: pasted code (+ what it does, optional)
 outputs: vulnerability list with severity + concrete fixes
-route: POST /api/v1/agent/run (security-audit plan)
+route: POST /api/v1/agent/run (generic agent plan)
 mode: agent
 ---
 # Security Audit

@@ -1,12 +1,43 @@
 import type { Metadata } from "next";
 import { MetaPage } from "@/components/meta-page";
 
-export const metadata: Metadata = { title: "Changelog" };
+export const metadata: Metadata = {
+  title: "Changelog",
+  description:
+    "What shipped in Credon, release by release — every entry is a real change from the project history, from the one-model rewrite to distillation training data and upload fixes.",
+  alternates: { canonical: "/changelog" },
+};
 
 /* Every entry below is a real commit in this repo (git log) — dates are
  * commit dates, wording is the commit subject. Nothing invented. */
 
 const RELEASES = [
+  {
+    date: "3 December 2026",
+    tag: "Phone-test rounds 2 & 3, and Credon's own model starts training",
+    items: [
+      "Agent workspace: a visible Plan / Terminal / Browser / Files panel, workspace above the answer",
+      "Tables scroll on phones with a sticky first column instead of cutting off the right columns",
+      "Refine works directly from the document instead of asking for another prompt",
+      "Streaming fix: the finished answer no longer collapses to a single dot",
+      "Avatar reacts to what Credon is doing (thinking, working, celebrating, sorry) with ten looks to pick from",
+      "Home suggestions are pinned to what you actually asked about",
+      "Anti-hallucination guard: invented models and fake scores are stripped from answers",
+      "Credon's own model: bake-off picked Granite 4.2 8B, and the QLoRA fine-tune notebook is training on Kaggle",
+    ],
+  },
+  {
+    date: "2 December 2026",
+    tag: "Credon sees, reads and builds for real",
+    items: [
+      "Vision: Credon can read pictures and images inside PDFs",
+      "Real document PDFs: cheat-sheets and quizzes generate as files, not chat-history dumps",
+      "Skills audit: every Skills card traced to a real route or agent job",
+      "Summarising grounds on the attached document itself instead of web-searching for a summariser",
+      "Agent steps that are deliberately deferred no longer render as failures",
+      "Live Activity: the avatar status follows the real engine state instead of sitting on “Ready”",
+    ],
+  },
   {
     date: "1 December 2026",
     tag: "Credon learns to be its own model",

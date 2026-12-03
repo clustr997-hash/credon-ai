@@ -19,8 +19,6 @@ type EvolveEntry = {
 export function SettingsModal({
   open,
   onClose,
-  webSearch,
-  onWebSearchChange,
   voiceReplies,
   onVoiceRepliesChange,
   models,
@@ -34,8 +32,6 @@ export function SettingsModal({
 }: {
   open: boolean;
   onClose: () => void;
-  webSearch: boolean;
-  onWebSearchChange: (v: boolean) => void;
   voiceReplies: boolean;
   onVoiceRepliesChange: (v: boolean) => void;
   models: ModelInfo[];
@@ -128,12 +124,9 @@ export function SettingsModal({
       {tab === "general" && (
         <div className="space-y-3">
           <SectionLabel>Answering</SectionLabel>
-          <ToggleRow
-            title="Live web search"
-            description="Ground answers in fresh sources with citations."
-            checked={webSearch}
-            onChange={onWebSearchChange}
-          />
+          <p className="rounded-xl border px-3.5 py-2.5 text-[12.5px]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+            Web search is automatic — Credon searches the web only when a question needs fresh or external facts, and answers from its own knowledge otherwise. There is no search switch to flip.
+          </p>
           <ToggleRow
             title="Spoken replies"
             description="Credon reads answers aloud — hands-free Jarvis mode."
@@ -157,7 +150,7 @@ export function SettingsModal({
       {tab === "models" && (
         <div className="space-y-2">
           <p className="!mt-0 mb-1 text-[12.5px] leading-relaxed" style={{ color: "var(--text-dim)" }}>
-            Credon is one model — no picking needed. It answers every message itself, checked against live sources when web search is on.
+            Credon is one model — no picking needed. It answers every message itself, searching the web only when a question needs fresh or external facts.
           </p>
           {models.map((model) => {
             const active = model.id === selectedModel;

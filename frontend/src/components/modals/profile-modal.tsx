@@ -37,10 +37,16 @@ export function ProfileModal({
 
   useEffect(() => {
     if (open) {
-      setDraft({ ...EMPTY, ...memory });
+      // Seed from the signed-in account when nothing was ever saved:
+      // the Firebase displayName is the user's real name, so the Name
+      // field must never open blank for a signed-in user — and saving
+      // from here then fills the Settings "Your Profile" row too.
+      // Role / Subjects have no account fallback; they stay blank
+      // until the user types them (never invented).
+      setDraft({ ...EMPTY, ...memory, name: memory.name || userName || "" });
       setSaved(false);
     }
-  }, [open, memory]);
+  }, [open, memory, userName]);
 
   const initials = (userName || userEmail || "G").trim().charAt(0).toUpperCase();
 

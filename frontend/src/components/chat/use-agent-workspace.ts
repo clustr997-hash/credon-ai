@@ -156,7 +156,21 @@ export function parseBrowserTrail(steps: AgentStep[], terminal: string[]): Brows
 export function useAgentWorkspace(
   agent: AgentState,
   files: WorkspaceFile[] = [],
-  sources: Source[] = []
+  sources: Source[] = [],
+  /** True ONLY while this run's SSE stream is live (the message's
+   * `streaming` flag). A step that still says "running" after the
+   * stream ended was interrupted — the user hit Stop, the run paused
+   * on an approval, or the page reloaded mid-run — and nothing is
+   * progressing now. Without this flag a restored/interrupted run
+   * would show a "working" pill and an "in progress…" step forever,
+   * while the header avatar (correctly) said "Ready": two fake
+   * states contradicting each other. So: a "running" step counts as
+   * running only while live; once the stream is over it renders as
+   * pending (never finished, nothing running now), never as a green
+   * tick and never as still in progress. Verified outcome markers
+   * still win over the raw status either way — a step the backend
+   * verified as done stays done. */
+  live: boolean
 ): AgentWorkspaceData {
   return useMemo(() => {
     const steps = agent?.steps ?? [];
@@ -170,7 +184,7 @@ export function useAgentWorkspace(
       else if (outcome?.deferred) displayStatus = "waiting";
       else if (outcome) displayStatus = "failed";
       else if (s.status === "done") displayStatus = "done";
-      else if (s.status === "running") displayStatus = "running";
+      else if (s.status === "running") displayStatus = live ? "running" : "pending";
       else displayStatus = "pending";
       return { ...s, outcome, displayStatus };
     });
@@ -186,11 +200,11 @@ export function useAgentWorkspace(
       goal: agent?.goal ?? "",
       steps: stepViews,
       doneCount,
-      running: stepViews.some((s) => s.displayStatus === "running"),
+      running: live && stepViews.some((s) => s.displayStatus === "running"),
       terminalLines,
       browserTrail: parseBrowserTrail(steps, terminalLines),
       files,
       sources,
     };
-  }, [agent, files, sources]);
+  }, [agent, files, sources, live]);
 }

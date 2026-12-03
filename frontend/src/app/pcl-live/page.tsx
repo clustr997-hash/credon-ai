@@ -104,7 +104,7 @@ export default function PclLivePage() {
         </div>
 
         <h2 className="mb-2 mt-6 text-[15px] font-semibold text-white">Long-horizon curve</h2>
-        <div className="overflow-hidden rounded-2xl border border-white/10 bg-white/[0.02]">
+        <div className="overflow-x-auto rounded-2xl border border-white/10 bg-white/[0.02]">
           <table className="w-full text-left text-[13px]">
             <thead>
               <tr className="border-b border-white/10 text-[12px] uppercase tracking-wider text-stone-500">

@@ -1,10 +1,51 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { Message } from "@/lib/api";
+import type { Message, WorkspaceFile } from "@/lib/api";
+import { API } from "@/lib/api";
 import { exportPdf, exportPptx } from "@/lib/artifacts";
 import { Markdown } from "./markdown";
-import { IconCheck, IconDownload, IconFile, IconPencil, IconX } from "./icons";
+import { IconCheck, IconCopy, IconDownload, IconFile, IconPencil, IconShare, IconX } from "./icons";
+import {
+  PreviewModal,
+  isHtmlFileName,
+  previewUrlForFile,
+  shareUrlForFile,
+  type PreviewTarget,
+} from "./preview-modal";
+
+type DownloadableFile = WorkspaceFile & { download_url?: string };
+type MessageWithFiles = Message & { files?: WorkspaceFile[] };
+
+/* Files the agent run attached to this answer (index.html for a build).
+ * Same cast as message.tsx: messages without files simply show nothing. */
+function builtHtmlFiles(message: Message): DownloadableFile[] {
+  return ((message as MessageWithFiles).files ?? []).filter(
+    (f) => isHtmlFileName(f.path) && typeof (f as DownloadableFile).download_url === "string",
+  ) as DownloadableFile[];
+}
+
+async function copyString(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
 
 /**
  * Credon Canvas — a side workspace for long answers, code and slide decks.
@@ -26,6 +67,8 @@ export function ArtifactPanel({
   const [editing, setEditing] = useState(false);
   const [refineInput, setRefineInput] = useState("");
   const [exporting, setExporting] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const [linkCopied, setLinkCopied] = useState<string | null>(null);
   const dirtyRef = useRef(false);
 
   useEffect(() => {
@@ -38,6 +81,32 @@ export function ArtifactPanel({
   }, [message]);
 
   if (!message) return null;
+
+  const built = builtHtmlFiles(message);
+
+  async function copyBuildLink(file: DownloadableFile) {
+    const url = shareUrlForFile(API, file.download_url!);
+    if (await copyString(url)) {
+      setLinkCopied(file.path);
+      setTimeout(() => setLinkCopied((p) => (p === file.path ? null : p)), 1600);
+      onNotify("Link copied — anyone with it can play it");
+    } else {
+      onNotify("Couldn't copy the link — try again");
+    }
+  }
+
+  async function shareBuild(file: DownloadableFile) {
+    const url = shareUrlForFile(API, file.download_url!);
+    if (typeof navigator !== "undefined" && navigator.share) {
+      try {
+        await navigator.share({ title: file.path.split("/").pop() || "Credon build", url });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      }
+    }
+    await copyBuildLink(file);
+  }
 
   const hasSlides = /^##\s+Slide\s/im.test(text);
 
@@ -54,6 +123,7 @@ export function ArtifactPanel({
   }
 
   return (
+    <>
     <aside
       className="fixed inset-0 z-[60] flex flex-col border-l lg:static lg:z-auto lg:w-[440px] lg:shrink-0 xl:w-[500px]"
       style={{ background: "var(--bg-subtle)", borderColor: "var(--border)" }}
@@ -109,6 +179,68 @@ export function ArtifactPanel({
         ) : (
           <div className="mx-auto max-w-2xl rounded-xl border px-5 py-4" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
             <Markdown content={text} />
+          </div>
+        )}
+        {/* Built app: when this answer's agent run produced an HTML
+          build (index.html), it is previewable and playable here —
+          not just downloadable. Play opens the sandboxed preview
+          modal; the link opens the same playable page in any browser,
+          so it is the share mechanism (no public hosting exists on
+          this setup — the link works while the workspace file exists,
+          and anyone with it can open it). */}
+        {!editing && built.length > 0 && (
+          <div className="mx-auto mt-3 max-w-2xl rounded-xl border px-5 py-4" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+            <p className="text-[13px] font-semibold">Built app — preview &amp; play</p>
+            {built.map((file) => {
+              const name = file.path.split("/").pop() || file.path;
+              const playUrl = `${API}${previewUrlForFile(file.download_url!)}`;
+              const shareUrl = shareUrlForFile(API, file.download_url!);
+              const copied = linkCopied === file.path;
+              return (
+                <div key={file.path} className="mt-3">
+                  <p className="truncate font-mono text-[12.5px]" style={{ color: "var(--text)" }}>
+                    {name}
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      onClick={() => setPreview({ kind: "html", name, url: playUrl, shareUrl })}
+                      className="rounded-xl px-4 py-2 text-[13px] font-medium text-white"
+                      style={{ background: "var(--accent)" }}
+                    >
+                      Preview &amp; play
+                    </button>
+                    <button
+                      onClick={() => void copyBuildLink(file)}
+                      className="flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium"
+                      style={{ borderColor: "var(--border)", color: "var(--text)" }}
+                    >
+                      {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                      {copied ? "Link copied" : "Copy link"}
+                    </button>
+                    <button
+                      onClick={() => void shareBuild(file)}
+                      className="flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium"
+                      style={{ borderColor: "var(--border)", color: "var(--text)" }}
+                    >
+                      <IconShare size={14} />
+                      Share
+                    </button>
+                    <a
+                      href={shareUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center rounded-xl border px-3.5 py-2 text-[13px] font-medium"
+                      style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}
+                    >
+                      Open in new tab
+                    </a>
+                  </div>
+                </div>
+              );
+            })}
+            <p className="mt-3 text-[11.5px] leading-snug" style={{ color: "var(--text-faint)" }}>
+              The share link opens the game in any browser — it is not a public page, and it stops working if the file is deleted.
+            </p>
           </div>
         )}
       </div>
@@ -170,6 +302,8 @@ export function ArtifactPanel({
         </div>
       </div>
     </aside>
+    <PreviewModal target={preview} onClose={() => setPreview(null)} />
+    </>
   );
 }
 

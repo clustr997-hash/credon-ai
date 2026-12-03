@@ -24,7 +24,7 @@ const HIGHLIGHTS: Record<Mode, string[]> = {
   ],
   register: [
     "Free forever tier — no credit card",
-    "Unlimited chats on fast free models",
+    "Free chats on fast free models",
     "Personal memory that adapts to how you work",
   ],
 };
@@ -80,7 +80,10 @@ export function AuthShell({ mode }: { mode: Mode }) {
   }
 
   async function handleGoogle() {
-    if (!firebaseAuth) return;
+    if (!firebaseAuth) {
+      setError("Authentication isn't configured. You can continue as a guest instead.");
+      return;
+    }
     setError("");
     setBusy(true);
     try {
@@ -99,8 +102,12 @@ export function AuthShell({ mode }: { mode: Mode }) {
       setError("Enter your email first, then tap reset.");
       return;
     }
+    if (!firebaseAuth) {
+      setError("Authentication isn't configured. You can continue as a guest instead.");
+      return;
+    }
     try {
-      await sendPasswordResetEmail(firebaseAuth!, email.trim());
+      await sendPasswordResetEmail(firebaseAuth, email.trim());
       setError("");
       setNotice("Password reset link sent — check your inbox.");
     } catch (err) {
@@ -244,7 +251,7 @@ export function AuthShell({ mode }: { mode: Mode }) {
                   placeholder="••••••••"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  className="h-11 w-full rounded-xl border border-stone-900/10 bg-white px-3.5 pr-11 text-[14.5px] text-stone-900 shadow-sm outline-none transition-all placeholder:text-stone-400 focus:border-[#c9653c]/50 focus:ring-4 focus:ring-[#c9653c]/10"
+                  className="h-11 w-full rounded-xl border border-stone-900/10 bg-white px-3.5 pr-11 text-[16px] text-stone-900 shadow-sm outline-none transition-all placeholder:text-stone-400 focus:border-[#c9653c]/50 focus:ring-4 focus:ring-[#c9653c]/10"
                 />
                 <button
                   type="button"
@@ -258,12 +265,12 @@ export function AuthShell({ mode }: { mode: Mode }) {
             </div>
 
             {error && (
-              <p className="anim-scale-in rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-[13px] text-red-700">
+              <p role="alert" className="anim-scale-in rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-[13px] text-red-700">
                 {error}
               </p>
             )}
             {notice && (
-              <p className="anim-scale-in rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-[13px] text-emerald-700">
+              <p role="status" className="anim-scale-in rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-[13px] text-emerald-700">
                 {notice}
               </p>
             )}
@@ -316,7 +323,7 @@ function Field({
         autoComplete={autoComplete}
         placeholder={placeholder}
         onChange={(e) => onChange(e.target.value)}
-        className="h-11 w-full rounded-xl border border-stone-900/10 bg-white px-3.5 text-[14.5px] text-stone-900 shadow-sm outline-none transition-all placeholder:text-stone-400 focus:border-[#c9653c]/50 focus:ring-4 focus:ring-[#c9653c]/10"
+        className="h-11 w-full rounded-xl border border-stone-900/10 bg-white px-3.5 text-[16px] text-stone-900 shadow-sm outline-none transition-all placeholder:text-stone-400 focus:border-[#c9653c]/50 focus:ring-4 focus:ring-[#c9653c]/10"
       />
     </div>
   );

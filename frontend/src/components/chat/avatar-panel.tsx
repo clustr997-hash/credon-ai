@@ -65,7 +65,9 @@ function formatStepDuration(ms: number): string {
  *   active step shows a live "LIVE" badge and its elapsed time
  *   counting up, completed steps show how long they took, and the
  *   active row scrolls itself into view. When idle the last run's
- *   steps stay under "Idle — ready when you are".
+ *   steps stay under the same status string the header shows
+ *   ("Ready" when truly idle, "Waiting for you…" when an agent run
+ *   is paused on an approval — never a hardcoded idle line).
  * - "This session": what Credon actually did in this chat (questions
  *   asked, answers given, files made by Agent mode). It renders
  *   synchronously from state the workspace already has — no async gate
@@ -218,7 +220,7 @@ export function AvatarPanel({
             counter make it visibly live, not a frozen list. */}
           <div className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
             <span className="text-[13px]" style={{ color: "var(--text)" }}>
-              {working && activeStep ? activeStep.label : working ? status : "Idle — ready when you are"}
+              {working && activeStep ? activeStep.label : status}
             </span>
             {working && (
               <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: "var(--accent-text)" }}>

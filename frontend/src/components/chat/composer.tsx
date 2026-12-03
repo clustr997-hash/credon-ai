@@ -16,7 +16,6 @@ import {
   IconBrain,
   IconChevronDown,
   IconFile,
-  IconGlobe,
   IconImage,
   IconMic,
   IconPlus,
@@ -53,8 +52,6 @@ export function Composer({
   streaming,
   mode,
   onModeChange,
-  web,
-  onWebChange,
   attachments,
   onAttachFiles,
   onRemoveAttachment,
@@ -74,8 +71,6 @@ export function Composer({
   streaming: boolean;
   mode: ChatMode;
   onModeChange: (m: ChatMode) => void;
-  web: boolean;
-  onWebChange: (v: boolean) => void;
   models: ModelInfo[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
@@ -164,10 +159,18 @@ export function Composer({
         {(attachments.length > 0 || uploading) && (
           <div className="flex flex-wrap gap-1.5 px-3.5 pt-3">
             {attachments.map((att, i) => (
-              <button
+              <div
                 key={`${att.file.name}-${i}`}
+                role="button"
+                tabIndex={0}
                 onClick={() => onPreviewAttachment(i)}
-                className="anim-scale-in group/chip inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] transition-colors hover:border-[var(--border-strong)]"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onPreviewAttachment(i);
+                  }
+                }}
+                className="anim-scale-in group/chip inline-flex max-w-[220px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] transition-colors hover:border-[var(--border-strong)]"
                 style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text-dim)" }}
                 title="Click to preview"
               >
@@ -180,20 +183,19 @@ export function Composer({
                     no text
                   </span>
                 ) : null}
-                <span
-                  role="button"
-                  tabIndex={0}
+                <button
+                  type="button"
+                  aria-label={`Remove ${att.file.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onRemoveAttachment(i);
                   }}
-                  onKeyDown={(e) => e.key === "Enter" && onRemoveAttachment(i)}
                   className="ml-0.5 rounded p-0.5 hover:bg-white/10"
                   style={{ color: "var(--text-faint)" }}
                 >
                   <IconX size={11} />
-                </span>
-              </button>
+                </button>
+              </div>
             ))}
             {uploading && (
               <span className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px]" style={{ background: "var(--accent-softer)", color: "var(--accent-text)" }}>
@@ -264,13 +266,15 @@ export function Composer({
                   style={{ borderColor: "var(--border-strong)", background: "var(--surface-2)", boxShadow: "var(--shadow-pop)" }}
                 >
                   {[
-                    { icon: <IconFile size={15} />, label: "Upload PDF", action: () => fileInputRef.current?.click() },
-                    { icon: <IconImage size={15} />, label: "Upload image", action: () => imageInputRef.current?.click() },
+                    { icon: <IconFile size={15} />, label: "Upload PDF", action: () => { setPlusOpen(false); fileInputRef.current?.click(); } },
+                    { icon: <IconImage size={15} />, label: "Upload image", action: () => { setPlusOpen(false); imageInputRef.current?.click(); } },
                     { icon: <IconBook size={15} />, label: "Prompt library", action: () => { setPlusOpen(false); setPromptLibOpen(true); } },
                     { icon: <IconSparkle size={15} />, label: "Save current as prompt", action: () => {
                       if (value.trim()) {
                         savePrompt("", value.trim());
                         onNotify("Prompt saved to library");
+                      } else {
+                        onNotify("Write something first — there's nothing to save yet");
                       }
                       setPlusOpen(false);
                     } },
@@ -337,21 +341,6 @@ export function Composer({
               );
             })}
           </div>
-
-          {/* web toggle */}
-          <button
-            onClick={() => onWebChange(!web)}
-            title="Live web search"
-            aria-pressed={web}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-all"
-            style={{
-              borderColor: web ? "rgba(224,129,88,0.45)" : "var(--border)",
-              background: web ? "var(--accent-soft)" : "transparent",
-              color: web ? "var(--accent-text)" : "var(--text-faint)",
-            }}
-          >
-            <IconGlobe size={15} />
-          </button>
 
           <div className="min-w-0 flex-1" />
 

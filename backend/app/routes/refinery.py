@@ -239,6 +239,34 @@ _CLAIM_SUBJECT_RE = re.compile(
 )
 
 
+def _cut_thing(thing: str, cut_and: bool) -> str:
+    """Cut a claim's thing phrase at its first clause boundary.
+
+    "Paris is the capital city of France and the seat of government"
+    and "Paris is the capital city of France, the city of light" are
+    the SAME claim as "the capital of France is Paris" — but without
+    the cut, the trailing clause ("and the seat of government") lands
+    in the thing key, so the two wordings get different keys and the
+    contradiction is never detected (verified: Paris-vs-Lyon scored
+    identically and the synthesis asserted BOTH capitals). " and " is
+    only cut for the subject-first shape, where the thing follows
+    "is the" and a second noun phrase is a continuation; in the
+    value-first shape the thing precedes "is" and "the capital and
+    largest city of France" is one phrase, so cutting there would
+    drop a real claim.
+    """
+    low = thing.lower()
+    cuts = [",", ";", " which ", " that "]
+    if cut_and:
+        cuts.append(" and ")
+    end = len(thing)
+    for c in cuts:
+        i = low.find(c)
+        if i != -1:
+            end = min(end, i)
+    return thing[:end]
+
+
 def _claim(sent: str) -> tuple[str, str] | None:
     """Extract one fact claim from a sentence, in either shape.
 
@@ -250,13 +278,13 @@ def _claim(sent: str) -> tuple[str, str] | None:
     """
     m = _CLAIM_RE.search(sent)
     if m:
-        tk = _thing_key(m.group(1))
+        tk = _thing_key(_cut_thing(m.group(1), cut_and=False))
         v = m.group(2).strip().rstrip(".,;:")
         if len(tk.split()) >= 2 and v and len(v) >= 2:
             return tk, v
     m2 = _CLAIM_SUBJECT_RE.search(sent)
     if m2:
-        tk = _thing_key(m2.group(2))
+        tk = _thing_key(_cut_thing(m2.group(2), cut_and=True))
         v = m2.group(1).strip()
         if len(tk.split()) >= 2 and v and len(v) >= 2:
             return tk, v
@@ -556,10 +584,12 @@ def _judge_with_rules(question: str, intent: str, answers: list[dict[str, str]])
         "judging_mode": "rules",
         "judging_note": (
             "Judged by Credon's rules today — no working model is available, so a model "
-            "could not read the answers in depth. Scores come from intent coverage, "
-            "structure, sources and length; the best answer is assembled from sentences "
-            "in the pasted answers. With a working model, Credon would judge meaning, "
-            "not just wording."
+            "could not read the answers in depth. Scores measure wording, not truth: "
+            "intent coverage, structure, sources and length. A factually wrong answer "
+            "that uses the right words can score as high as a right one — the score is "
+            "NOT a correctness verdict. Check the contradictions below and the originals "
+            "before trusting any disputed fact. With a working model, Credon would judge "
+            "meaning, not just wording."
         ),
         "question": question,
         "intent": intent,

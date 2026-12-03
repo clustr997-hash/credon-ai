@@ -14,7 +14,7 @@ import { useEffect, useId, useState } from "react";
  * and warm blush cheeks. The logo mark itself (logo.tsx, header brand,
  * favicon) is untouched; this is the character, not the brand tile.
  *
- * TEN LOOKS, EIGHT STATES — all defined as DATA in
+ * TEN LOOKS, NINE STATES — all defined as DATA in
  * credon-avatar-registry.tsx (see AVATAR_REGISTRY.md). This file
  * renders whatever the registry says: it never hardcodes a look or a
  * state. Looks: cap, stylish hair, headphones, glasses, hoodie,
@@ -23,12 +23,14 @@ import { useEffect, useId, useState } from "react";
  * ("wear the cap" / "wizard look" / …). The picker shows ONE avatar
  * at a time (one large preview + labelled switch buttons) — never a
  * row of avatar thumbnails; the 4-avatar row must never come back.
- * States (reactions): idle, thinking, working, sleeping,
+ * States (reactions): idle, thinking, writing, working, sleeping,
  * celebrating, confused, sorry, happy — each a REAL animation (CSS
  * class + animated eyes/extras), triggered by what Credon is doing:
- * thinking while the model reasons, working at a laptop while a job
- * runs, sleeping when the net is off, celebrating when a job
- * completes, confused on failure, sorry when it can't do something.
+ * thinking while the model reasons, writing while it types the
+ * answer out (faster typing + a page whose lines draw in),
+ * working at a laptop while a job runs, sleeping when the net is
+ * off, celebrating when a job completes, confused on failure,
+ * sorry when it can't do something.
  * Pass `state` (resolved by the workspace via the registry's
  * resolveAvatarState); `working`/`thinking` are kept as deprecated
  * aliases that map to the working/thinking states.
@@ -45,6 +47,18 @@ import { useEffect, useId, useState } from "react";
  *   at the screen, so the working state reads even at 26px. The whole
  *   avatar pulses gently while a job runs and returns to the calm idle
  *   bob (and the "Ready" status) the moment streaming stops.
+ *   Writing is the same laptop scene at a faster, eager rhythm
+ *   (keys/arms/eyes ~0.55s instead of 0.9s, a slight forward lean)
+ *   plus a little page floating top-right whose three lines draw in
+ *   one by one — so writing an answer reads differently from
+ *   running an agent job even at 44px.
+ * - 3D depth: the body is layered — a warm ambient halo behind the
+ *   figure, a darker offset layer, a multi-stop radial gradient, a
+ *   deep inner base shade, a glossy highlight with a specular dot,
+ *   a strong rim light down the right edge plus a faint one on the
+ *   left, and lit feet — so it reads as a round tactile toy, not a
+ *   flat sticker. Thinking adds a subtle 3D tilt (a few degrees of
+ *   rotateY rocking side to side) on top of the sway.
  * - Acknowledgement: pass a changing `ackKey` (e.g. bump it when the user
  *   sends a message) and the avatar does a quick bounce/nod AND pops its
  *   own reaction bubble — a little white pop with Credon's own C-mark and
@@ -125,7 +139,13 @@ export function saveCredonLook(look: CredonLook) {
  * Short labels: the header line is 11.5px under a 44px avatar. When
  * Credon is streaming tokens the backend has stopped sending `status`
  * events, so `stage` is null — but tokens ARE being written, so that
- * reads as "Writing your answer…", never a generic "working". When
+ * reads as "Writing your answer…", never a generic "working". The
+ * "working" stage is the agent run's: a step is executing (research /
+ * browse / reason / code), so the label is "Working…", never the
+ * answer-writing label. "Ready" is returned ONLY when nothing is
+ * streaming — the workspace must also have no pre-run work
+ * (reading a file/page) and no agent turn paused on the user before
+ * it lets this read "Ready"; this function just maps its inputs. When
  * the net is off and nothing is streaming, Credon is asleep — the
  * status says so instead of "Ready". */
 export function credonStatusText(stage: string | null, streaming: boolean, online = true): string {
@@ -140,6 +160,8 @@ export function credonStatusText(stage: string | null, streaming: boolean, onlin
       return "Checking sources…";
     case "thinking":
       return "Thinking…";
+    case "working":
+      return "Working…";
     case "generating":
       return "Writing your answer…";
     case "composing":
@@ -224,7 +246,10 @@ export function CredonAvatar({
    * state looks like beyond the CSS classes the registry names. */
   const resolvedState: CredonState = state ?? (working ? "working" : thinking ? "thinking" : "idle");
   const stateDef = CREDON_STATES[resolvedState];
-  const isWorking = resolvedState === "working";
+  /* The laptop scene serves both typing states: working (agent job,
+   * steady rhythm) and writing (answer being typed out, faster
+   * rhythm + the page extra). The CSS class is what differs. */
+  const isTyping = resolvedState === "working" || resolvedState === "writing";
   const resolvedLook = look ?? storedLook;
   const LookArt = CREDON_LOOKS.find((l) => l.id === resolvedLook)?.Art;
 
@@ -275,6 +300,7 @@ export function CredonAvatar({
             <radialGradient id={bodyId} cx="0.36" cy="0.26" r="0.95">
               <stop stopColor="#FBC49B" />
               <stop offset="0.5" stopColor="#EF9E6E" />
+              <stop offset="0.68" stopColor="#E88A5C" />
               <stop offset="0.82" stopColor="#DE7F4E" />
               <stop offset="1" stopColor="#BE5C33" />
             </radialGradient>
@@ -292,7 +318,11 @@ export function CredonAvatar({
           <ellipse cx="24" cy="45.4" rx="11" ry="1.8" fill="#3A1E10" opacity="0.16" />
 
           {/* the character — lifts a touch when the laptop appears */}
-          <g transform={isWorking ? "translate(0 -2.5)" : undefined}>
+          <g transform={isTyping ? "translate(0 -2.5)" : undefined}>
+            {/* warm ambient halo behind the figure: a faint glow that
+                lifts it off the surface background and sells the
+                roundness before any edge is drawn */}
+            <ellipse cx="24" cy="24" rx="19" ry="20" fill="#E08158" opacity="0.14" />
             {/* darker offset layer behind the body: the 3D depth edge */}
             <path
               d="M24 5 C33 5 40.5 11.5 40.5 21.5 C40.5 32.5 33.5 42 24 42 C14.5 42 7.5 32.5 7.5 21.5 C7.5 11.5 15 5 24 5 Z"
@@ -330,13 +360,26 @@ export function CredonAvatar({
                 strokeWidth="1.7"
                 strokeLinecap="round"
                 fill="none"
-                opacity="0.5"
+                opacity="0.55"
+              />
+              {/* faint second rim light on the left — a quiet wrap-around
+                  bounce so the left edge doesn't go dead flat */}
+              <path
+                d="M9.8 13 C8.6 16.5 8.2 19.5 8.5 23"
+                stroke="#FFD9B8"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+                fill="none"
+                opacity="0.2"
               />
             </g>
 
-            {/* little feet peeking out at the base */}
+            {/* little feet peeking out at the base, each with a tiny
+                top highlight so they read as rounded, not flat tabs */}
             <rect x="13.5" y="40.3" width="7" height="4.2" rx="2.1" fill="#C9663D" />
             <rect x="27.5" y="40.3" width="7" height="4.2" rx="2.1" fill="#C9663D" />
+            <ellipse cx="17" cy="41.2" rx="2.2" ry="0.8" fill="#FFD9B8" opacity="0.3" />
+            <ellipse cx="31" cy="41.2" rx="2.2" ry="0.8" fill="#FFD9B8" opacity="0.3" />
 
             {/* blush cheeks — warmer and a touch bigger */}
             <circle cx="12.9" cy="27.8" r="2.7" fill="#FF7A5C" opacity="0.5" />
@@ -445,8 +488,11 @@ export function CredonAvatar({
             {LookArt && <LookArt />}
           </g>
 
-          {/* working scene: little laptop in front, Credon typing */}
-          {isWorking && (
+          {/* typing scene: little laptop in front, Credon typing.
+              Shared by working (agent job, steady rhythm) and writing
+              (answer being typed, faster rhythm — the CSS class on the
+              wrapper picks the tempo). */}
+          {isTyping && (
             <g>
               <rect x="12" y="35.5" width="24" height="8" rx="2" fill="#FFFFFF" opacity="0.96" />
               <rect x="12" y="35.5" width="24" height="2.4" rx="1.2" fill="#FFE9DC" />
@@ -488,6 +534,25 @@ export function CredonAvatar({
             <circle cx="12" cy="11" r="1.5" fill="#E08158" />
             {/* tiny sparkle */}
             <path d="M19 5.2 L19.6 6.2 L20.6 6.8 L19.6 7.4 L19 8.4 L18.4 7.4 L17.4 6.8 L18.4 6.2 Z" fill="#F5A623" />
+          </svg>
+        </span>
+      )}
+
+      {/* Writing: a little page with three lines that draw in one
+          by one, floating top-right like the thought bubble — same
+          overlay pattern, no backdrop-filter anywhere near it. */}
+      {stateDef.extras.includes("writing-page") && (
+        <span
+          className="credon-avatar-writing-page pointer-events-none absolute"
+          style={{ width: "42%", height: "42%", top: "-14%", right: "-14%" }}
+          aria-hidden
+        >
+          <svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M6 3.5 H15 L18.5 7 V20.5 H6 Z" fill="#FFFFFF" stroke="#E08158" strokeWidth="1.2" strokeLinejoin="round" />
+            <path d="M15 3.5 V7 H18.5" fill="#FFE9DC" stroke="#E08158" strokeWidth="1" strokeLinejoin="round" />
+            <rect className="credon-avatar-write-line" x="8.5" y="10" width="7.5" height="1.6" rx="0.8" fill="#E08158" />
+            <rect className="credon-avatar-write-line credon-avatar-write-line-2" x="8.5" y="13.4" width="7.5" height="1.6" rx="0.8" fill="#E08158" />
+            <rect className="credon-avatar-write-line credon-avatar-write-line-3" x="8.5" y="16.8" width="4.5" height="1.6" rx="0.8" fill="#E08158" />
           </svg>
         </span>
       )}
@@ -591,6 +656,52 @@ export function CredonAvatar({
         .credon-avatar-thought-dot-3 {
           animation-delay: 0.4s;
         }
+        /* Writing: same laptop scene as working, but a faster, eager
+           tempo (keys/arms/eyes ~0.55s instead of 0.9s) plus a slight
+           forward lean — so typing an answer reads differently from
+           running an agent job. The page's lines draw in one by one. */
+        .credon-avatar-writing {
+          animation: credon-avatar-write-lean 0.9s ease-in-out infinite;
+        }
+        .credon-avatar-writing .credon-avatar-eye {
+          transform-box: fill-box;
+          transform-origin: center;
+          animation: credon-avatar-bob 0.55s ease-in-out infinite;
+        }
+        .credon-avatar-writing .credon-avatar-eye-2 {
+          animation-delay: 0.1s;
+        }
+        .credon-avatar-writing .credon-avatar-key {
+          animation: credon-avatar-key-press 0.55s ease-in-out infinite;
+        }
+        .credon-avatar-writing .credon-avatar-key-2 {
+          animation-delay: 0.1s;
+        }
+        .credon-avatar-writing .credon-avatar-key-3 {
+          animation-delay: 0.2s;
+        }
+        .credon-avatar-writing .credon-avatar-arm {
+          transform-box: fill-box;
+          transform-origin: center;
+          animation: credon-avatar-arm-type 0.55s ease-in-out infinite;
+        }
+        .credon-avatar-writing .credon-avatar-arm-2 {
+          animation-delay: 0.28s;
+        }
+        .credon-avatar-writing-page {
+          filter: drop-shadow(0 1px 2px rgba(58, 30, 16, 0.2));
+        }
+        .credon-avatar-write-line {
+          transform-box: fill-box;
+          transform-origin: left center;
+          animation: credon-avatar-write-line 1.5s ease-in-out infinite;
+        }
+        .credon-avatar-write-line-2 {
+          animation-delay: 0.25s;
+        }
+        .credon-avatar-write-line-3 {
+          animation-delay: 0.5s;
+        }
         .credon-avatar-sleeping {
           animation: credon-avatar-breathe 3.2s ease-in-out infinite;
         }
@@ -623,8 +734,16 @@ export function CredonAvatar({
           animation: credon-avatar-happy-bob 1s ease-in-out infinite;
         }
         @keyframes credon-avatar-think-sway {
-          0%, 100% { transform: rotate(-2deg) translateY(0); }
-          50% { transform: rotate(2deg) translateY(-1px); }
+          0%, 100% { transform: perspective(220px) rotateY(-4deg) rotate(-2deg) translateY(0); }
+          50% { transform: perspective(220px) rotateY(4deg) rotate(2deg) translateY(-1px); }
+        }
+        @keyframes credon-avatar-write-lean {
+          0%, 100% { transform: translateY(0) rotate(0deg); }
+          50% { transform: translateY(-1px) rotate(1deg); }
+        }
+        @keyframes credon-avatar-write-line {
+          0%, 20% { opacity: 0.25; transform: scaleX(0.3); }
+          55%, 100% { opacity: 1; transform: scaleX(1); }
         }
         @keyframes credon-avatar-thought-pulse {
           0%, 100% { opacity: 0.35; }

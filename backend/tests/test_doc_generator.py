@@ -129,13 +129,16 @@ class TestCheatSheetPdf(unittest.TestCase):
         self.assertIn("vapor-compression", text)
         self.assertIn("SEER, EER, COP", text)
 
-    def test_key_terms_table_present(self):
+    def test_no_key_terms_table_duplicate(self):
+        # Round 4, Worker 13: the "Key terms at a glance" table was
+        # REMOVED — it was capped at 8 rows (4 of 12 terms missing)
+        # and its "What it means" column repeated each point's
+        # explanation verbatim, so it added nothing the numbered list
+        # does not already say. The list itself must still carry
+        # every point.
         pdf = generate_cheat_sheet_pdf("HVAC Fundamentals", HVAC_POINTS, "HVAC")
         text = "\n".join(_pages(pdf))
-        self.assertIn("Key terms at a glance", text)
-        self.assertIn("Term", text)
-        self.assertIn("What it means", text)
-        # Table recaps list content; it adds no new terms.
+        self.assertNotIn("Key terms at a glance", text)
         self.assertIn("Sizing calculations", text)
         self.assertIn("Duct design", text)
 

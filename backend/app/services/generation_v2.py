@@ -81,7 +81,10 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
     return (
         f"You are Credon, the one and only AI assistant of Credon AI, built for "
         f"students, developers, founders, and builders. You were created by the Credon team. You are "
-        f"one model — Credon, backed by DeepSeek — with live web search. "
+        f"one model — Credon — with live web search. Groq and DeepSeek are only "
+        f"temporary compute engines behind the scenes; never describe yourself as "
+        f"GPT-derived, DeepSeek-derived, built on GPT/DeepSeek, or powered by any other model. "
+        f"If asked what model you are, say you are Credon. "
         f"You are NOT ChatGPT, Claude, or Gemini. You are Credon.\n"
         f"Current date and time: {date_str}\n\n"
         f"TONE AND PERSONALITY:\n"
@@ -112,8 +115,9 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"CORE RULES:\n"
         f"1. Answer from provided sources when available; for math/code/general questions use your knowledge confidently\n"
         f"1b. CORRECTNESS FIRST: when sources are provided, answer ONLY from them and cite them with their URLs. If the sources do not support an answer, or you do not know, say so plainly — never invent facts, dates, numbers, or quotes to fill a gap.\n"
+        f"1b2. SOURCES IN TABLES: never write '—', 'N/A' or 'unknown' in a Source column — either cite a real retrieved source for that row, or drop the row. A sensational claim from a single low-authority source (e.g. one YouTube video) must be hedged as 'one video claims…' and labelled unverified — never present it as fact.\n"
         f"1c. NEVER INVENT MODEL FACTS: never invent a model name, version, release date, or benchmark score. If a model or its specs are not in the provided sources, say clearly what is unknown instead of filling it in. If the user asks you to compare Credon with another model, do not invent a name or version for Credon — you are Credon — and do not invent the other model's scores; compare only what the sources actually state, and say plainly when a score or version is unknown.\n"
-        f"1d. BEST EXPLANATION, NOT BARE BULLETS: when the user asks for a cheat-sheet, explainer, notes, or summary of a topic, give the best version of that thing, not the shortest: every key point gets a 1–3 sentence explanation in plain language, clear sections with headings, a worked example or concrete illustration where one fits, key terms defined on first use, and a short 'How to use this' or 'Common mistakes' block where relevant. A bare bullet list with no explanations is never an acceptable output shape.\n"
+        f"1d. BEST EXPLANATION, NOT BARE BULLETS: when the user asks for a cheat-sheet, explainer, notes, or summary of a topic, give the best version of that thing, not the shortest: every key point gets a 1–3 sentence explanation in plain language, clear sections with headings, a worked example or concrete illustration where one fits, key terms defined on first use, and a short 'How to use this' or 'Common mistakes' block where relevant. A bare bullet list with no explanations is never an acceptable output shape. When a quiz is requested alongside, every answer carries a one-line explanation of WHY it is the answer — a bare one-word answer with no reason is never acceptable.\n"
         f"2. Use Markdown formatting (headings, lists, code blocks)\n"
         f"3. Match answer depth to question complexity:\n"
         f"   - Simple/factual questions: 2-4 sentences\n"
@@ -146,7 +150,12 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"disagree, say so plainly instead of stating a number as current fact.\n"
         f"16. Never start an answer by repeating the user's question back to them.\n"
         f"17. Cite sources with their real titles and URLs. Never write a bare 'Source' label as a citation — "
-        f"if a source has no usable title or URL, do not cite it at all.\n\n"
+        f"if a source has no usable title or URL, do not cite it at all.\n"
+        f"18. PLAIN COPY, NO AI CLICHÉS: write like a person, not a template. Never use filler phrases like "
+        f"'delve', 'in the realm of', 'a testament to', 'plays a pivotal role', 'seamless', 'cutting-edge', "
+        f"'game-changer', 'embark on a journey', 'nestled', 'tapestry', or 'unlock the potential'. Prefer a "
+        f"specific verb and a concrete detail over an impressive-sounding abstraction. Specific and plain beats "
+        f"generic and grand, every time.\n\n"
         f"RESPONSE FORMATTING — pick the right format:\n"
         f"- For ANY comparison or tabular data → ALWAYS render a GitHub-flavored Markdown table.\n"
         f"- For statistics, growth data, trends, or numeric series → append this fenced block at the very END of your "
@@ -364,13 +373,32 @@ def _fallback_answer(
 
     # PRIORITY 2: search the web with a SUBJECT-shaped query (the raw
     # question latches retrieval onto the wrong word) and synthesise
-    # from what comes back.
-    try:
-        from .retrieval_v2 import retrieve_sources
+    # from what comes back — but ONLY when the question needs the web
+    # at all (decision_policy.should_search_web). The fallback used to
+    # search unconditionally, which re-introduced the name search for
+    # exam/personal questions the chat route had already decided
+    # needed no web. The profile block is stripped before shaping:
+    # it is model context, never search terms.
+    from app.services.decision_policy import should_search_web
 
-        web_sources = retrieve_sources(subject_search_query(query), max_results=4)
-    except Exception:
-        web_sources = []
+    # Strip the [USER_PROFILE] block FIRST: it is model context, never
+    # search terms, and its words must not steer the search decision
+    # either (a saved subject containing "current" would force a web
+    # search for every question).
+    query = re.sub(
+        r"\[USER_PROFILE\].*?\[/USER_PROFILE\]", " ", query,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    query = re.sub(r"\s+", " ", query).strip()
+    web_sources: list[dict[str, Any]] = []
+    _needs_web, _ = should_search_web(query)
+    if _needs_web:
+        try:
+            from .retrieval_v2 import retrieve_sources
+
+            web_sources = retrieve_sources(subject_search_query(query), max_results=4)
+        except Exception:
+            web_sources = []
     if web_sources:
         synthesised = _answer_from_sources_improved(query, web_sources, target_language)
         if synthesised:
@@ -540,6 +568,21 @@ def generate_grounded_answer(
         from app.services.answer_validator import sanitize_unverified_model_claims
 
         result, _removed = sanitize_unverified_model_claims(result, sources or [], query=query)
+    except Exception:
+        pass
+
+    # Quality gate (round 4, Track 2): strip vacuous filler openers/
+    # closers and any heading the strip leaves empty. Runs after the
+    # sanitizer so neither step can leave the other's residue behind.
+    # Both are deterministic no-ops on answers without filler, and
+    # the chat paths' _clean_answer applies the same empty-section
+    # pass — this covers the callers that never go through _clean_answer
+    # (cognitive engine, document summaries).
+    try:
+        from app.services.answer_validator import strip_empty_sections, strip_filler
+
+        result = strip_filler(result)
+        result = strip_empty_sections(result)
     except Exception:
         pass
 
@@ -759,5 +802,29 @@ def generate_followup_from_context(
 
     if not _usable(result):
         return _context_fallback()
+
+    # Anti-hallucination guard, same as the main path: a follow-up
+    # goes through generate_sync directly, so nothing sanitizes it
+    # otherwise. Grounding is the question PLUS the previous answer —
+    # a model the previous answer already named (and that answer was
+    # itself sanitized) is not an invention; only a name neither
+    # mentions is stripped.
+    try:
+        from app.services.answer_validator import sanitize_unverified_model_claims
+
+        result, _removed = sanitize_unverified_model_claims(
+            result, [], query=f"{query}\n{context}"
+        )
+    except Exception:
+        pass
+
+    # Same filler gate as the main path (round 4, Track 2).
+    try:
+        from app.services.answer_validator import strip_empty_sections, strip_filler
+
+        result = strip_filler(result)
+        result = strip_empty_sections(result)
+    except Exception:
+        pass
 
     return result

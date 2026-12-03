@@ -20,21 +20,21 @@ export default function GlobalError({
       <div className="mt-8 flex flex-wrap justify-center gap-3">
         <button
           onClick={reset}
-          className="rounded-xl px-5 py-2.5 text-[14px] font-medium text-white transition-all hover:-translate-y-px"
+          className="rounded-xl px-5 py-2.5 text-[14px] font-medium text-white transition-transform hover:-translate-y-px"
           style={{ background: "var(--accent)" }}
         >
           Try again
         </button>
         <Link
           href="/"
-          className="rounded-xl border px-5 py-2.5 text-[14px] font-medium transition-all hover:-translate-y-px"
+          className="rounded-xl border px-5 py-2.5 text-[14px] font-medium transition-transform hover:-translate-y-px"
           style={{ borderColor: "var(--border-strong)", color: "var(--text)" }}
         >
           Home
         </Link>
         <Link
           href="/status"
-          className="rounded-xl border px-5 py-2.5 text-[14px] font-medium transition-all hover:-translate-y-px"
+          className="rounded-xl border px-5 py-2.5 text-[14px] font-medium transition-transform hover:-translate-y-px"
           style={{ borderColor: "var(--border-strong)", color: "var(--text)" }}
         >
           Check status

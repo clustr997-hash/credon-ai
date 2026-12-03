@@ -4,7 +4,7 @@ description: Research a topic in depth across many sources and synthesise a cite
 when_to_use: "research this in depth", "deep dive into this topic", "compare what multiple sources say", "deep research on this", "literature review"
 inputs: a topic or question
 outputs: cited synthesis with claim-by-claim sources + couldn't-verify list
-route: POST /api/v1/agent/run (deep-research plan)
+route: POST /api/v1/agent/run (generic agent plan)
 mode: agent
 ---
 # Deep Research

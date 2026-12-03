@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { SessionSummary } from "@/lib/api";
+import { fetchStorageStatus } from "@/lib/api";
 import { CredonLogo } from "@/components/logo";
 import {
   IconBook,
@@ -33,6 +34,23 @@ function groupLabel(iso: string): string {
   if (days < 7) return "Previous 7 days";
   if (days < 30) return "Previous 30 days";
   return "Older";
+}
+
+/** Last-resort display name from the sign-in email, used only when
+ * neither Firebase displayName nor the saved profile has a name
+ * (e.g. an email account registered without a name): "swapnil.shinde"
+ * -> "Swapnil Shinde", "shindeswspnil3" -> "Shindeswspnil". Never
+ * stored anywhere — the real fix is the server-side profile, this
+ * just stops the sidebar showing a blank "Profile" for a signed-in
+ * user. */
+export function nameFromEmail(email: string): string {
+  const local = (email || "").split("@")[0] || "";
+  const cleaned = local.replace(/[^a-zA-Z]+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned
+    .split(" ")
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
 }
 
 export function Sidebar({
@@ -78,10 +96,29 @@ export function Sidebar({
 }) {
   const [search, setSearch] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  /* Honest sync state: when the backend's durable store (Firestore)
+   * is down, chats land in a local file that Render wipes on every
+   * restart/redeploy. Say so under the chat list instead of letting
+   * the user discover it when their chats vanish. Null = unknown yet. */
+  const [durableSync, setDurableSync] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!open) setSearch("");
   }, [open]);
+
+  useEffect(() => {
+    let live = true;
+    fetchStorageStatus()
+      .then((s) => {
+        if (live && s) setDurableSync(s.durable);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const displayName = userName || (!isGuest ? nameFromEmail(userEmail) : "");
 
   const filtered = useMemo(
     () => sessions.filter((s) => s.preview.toLowerCase().includes(search.toLowerCase())),
@@ -236,6 +273,11 @@ export function Sidebar({
             )}
           </>
         )}
+        {durableSync === false && !isGuest && (
+          <p className="mt-3 px-2 text-[11.5px] leading-relaxed" style={{ color: "var(--text-faint)" }}>
+            Chats are saving on this device only right now — cloud sync is unavailable, so they may not survive an app update. They will sync again once the connection is fixed.
+          </p>
+        )}
       </nav>
 
       {/* footer */}
@@ -245,7 +287,7 @@ export function Sidebar({
         <SidebarAction icon={<IconDownload size={16} />} label="Export center" collapsed={collapsed} onClick={onOpenDownloads} />
         <SidebarAction
           icon={<IconUser size={16} />}
-          label={isGuest ? "Guest session" : userName || "Profile"}
+          label={isGuest ? "Guest session" : displayName || "Profile"}
           sub={!collapsed && !isGuest ? userEmail : undefined}
           collapsed={collapsed}
           onClick={onOpenProfile}

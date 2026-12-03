@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from time import time
 from typing import Any, cast
 import requests
+import threading
+from pydantic import BaseModel
 from app.routes.chat import router as chat_router
 from app.routes.ingest import router as ingest_router
 from app.routes.generate import router as generate_router
@@ -20,7 +22,7 @@ from app.routes.selfevolve import router as selfevolve_router
 from app.routes.documents import router as documents_router
 from app.cognitive.router import router as cognitive_router
 from app.services.knowledge_store import list_user_knowledge_snippets, postgres_health
-from app.services.chat_store import firestore_health
+from app.services.chat_store import firestore_health, migrate_sessions
 from app.services.models import generate_sync
 from app.services.retrieval_v2 import retrieve_sources
 try:
@@ -77,12 +79,82 @@ app.include_router(documents_router, prefix="/api/v1", tags=["Documents"])
 app.include_router(cognitive_router, prefix="/api/v1", tags=["Cognitive"])  # PCL v0.1
 
 
+# ── scheduled-job ticker ──────────────────────────────────────────
+# Scheduled jobs used to run ONLY when something happened to hit
+# GET /health — on Render's free tier the service sleeps after ~15
+# minutes idle, so a job due overnight simply never fired. A daemon
+# thread ticks run_due_jobs() every 60s while the service is awake;
+# the /health hook stays as a second trigger for wake-ups. Jobs due
+# while the service is asleep still fire late on the next wake — that
+# is a free-tier limit, not something code can fix; run_due_jobs
+# advances repeating jobs past missed periods instead of firing a
+# burst, so a late wake is one run, not ten.
+_SCHEDULER_INTERVAL_SECONDS = 60.0
+_scheduler_thread: threading.Thread | None = None
+_scheduler_stop = threading.Event()
+
+
+def _scheduler_loop(stop: threading.Event, interval_seconds: float) -> None:
+    while not stop.wait(interval_seconds):
+        try:
+            run_due_jobs()
+        except Exception as exc:
+            print(f"[Credon] scheduled-job tick failed: {exc}")
+
+
+def start_scheduler(interval_seconds: float = _SCHEDULER_INTERVAL_SECONDS) -> threading.Thread:
+    """Start (once) the background scheduled-job ticker."""
+    global _scheduler_thread
+    if _scheduler_thread is not None and _scheduler_thread.is_alive():
+        return _scheduler_thread
+    _scheduler_stop.clear()
+    thread = threading.Thread(
+        target=_scheduler_loop,
+        args=(_scheduler_stop, interval_seconds),
+        name="credon-scheduler",
+        daemon=True,
+    )
+    thread.start()
+    _scheduler_thread = thread
+    return thread
+
+
+def stop_scheduler() -> None:
+    """Stop the ticker (tests / shutdown). Safe to call when stopped."""
+    global _scheduler_thread
+    _scheduler_stop.set()
+    thread = _scheduler_thread
+    _scheduler_thread = None
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2.0)
+
+
 @app.on_event("startup")
 def _start_alpha_learning() -> None:
     try:
         start_background_learning()
     except Exception as exc:
         print(f"[Credon] learning loop failed to start: {exc}")
+    try:
+        start_scheduler()
+    except Exception as exc:
+        print(f"[Credon] scheduler failed to start: {exc}")
+
+
+class ChatMigrateRequest(BaseModel):
+    from_user_id: str
+    to_user_id: str
+
+
+@app.post("/api/v1/chats/migrate", tags=["Chat"])
+def migrate_user_chats(payload: ChatMigrateRequest) -> dict[str, object]:
+    """Move chats from one user id to another (guest -> signed-in).
+
+    The frontend knows both ids: the ``guest-<uuid>`` it chatted under
+    before sign-in, and the Firebase uid after. Without this, guest
+    chats are unreachable after sign-in and look deleted.
+    """
+    return migrate_sessions(payload.from_user_id, payload.to_user_id)
 
 
 @app.get("/", include_in_schema=False)

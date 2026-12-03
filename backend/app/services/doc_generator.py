@@ -63,6 +63,38 @@ must now be the BEST version of the thing asked for:
     cannot invent explanations for bare points, so the check is the
     gate: callers must not ship a sheet it flags as bare.
 
+Titles are cleaned, never dumped (round 4, Worker 13): the shipped
+"Exam prep: Sustainable happiness. Make a cheat-sheet (8-12 key
+points) and a 10-" PDFs carried the raw user goal as the title,
+truncated mid-sentence at 80 chars. ``clean_document_title`` derives
+a topic-only title (first sentence, instruction clauses and skill
+prefixes stripped, word-boundary truncation with an ellipsis) and
+both PDF generators apply it, so a raw goal can never reach a title
+block again.
+
+Markdown hygiene (round 4, Worker 13): ``_strip_markdown`` keeps
+``**bold**`` for the ``markdown=True`` render paths, but table cells
+and title/heading lines are rendered WITHOUT markdown parsing — a
+``**`` there printed literally (the shipped cheat-sheet's "Key
+terms" table showed "**Kindness Actions**"). ``strip_markdown_markers``
+removes every marker for those plain-text paths, and
+``_strip_markdown`` drops a lone unmatched ``**`` instead of letting
+it leak. A cheat-sheet point whose explanation was folded into its
+title ("Optimism Cultivation – Reframing...") also renders wrong:
+``_split_title_explanation`` now splits on an explicit ``:`` / ``–``
+separator with only >= 4 words of tail, so the explanation becomes
+its own body line instead of a bold title.
+
+The "Key terms at a glance" table is GONE (round 4, Worker 13): it
+was capped at 8 rows (so 4 of 12 terms never appeared) and its
+"What it means" column repeated each point's explanation verbatim —
+a partial duplicate that added nothing the numbered list did not
+already say. The list already carries term + explanation + example,
+so no table column can add value without inventing facts; the table
+was removed rather than shipped partial. The notes-path
+``_render_table`` (real Markdown tables from chat content) stays,
+with plain-stripped cells.
+
 Layout guarantees (added after a shipped cheat-sheet + quiz PDF put
 the "Quiz" heading on the same line as the last bullet and split a
 question from its answer across a page break):
@@ -72,15 +104,21 @@ question from its answer across a page break):
   * a quiz question is never separated from its answer: the whole
     Q&A block is measured first and moved to the next page when it
     does not fit in the remaining space
-  * the cheat sheet gets a "Key terms at a glance" summary table
-    built only from points already shaped "Term: definition" — no
-    facts are invented for the table
+  * a quiz answer carries a one-line "Why:" explanation (round 4,
+    Worker 13): the shipped quiz answers were bare one-word phrases
+    ("Ans: Gratitude") with no reason attached. ``generate_pyq_pdf``
+    renders an ``explanation`` / ``why`` field when the item has one;
+    the exam pipeline must supply it (prompt + derivation from the
+    cheat-sheet points) — the renderer never invents one.
 """
+
+from __future__ import annotations
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 import tempfile
 from pathlib import Path
@@ -293,7 +331,119 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(r"`(.+?)`", r"\1", text)
     # Links [text](url) → text (URLs live in the Sources section).
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    return re.sub(r"\x00(\d+)\x00", lambda m: urls[int(m.group(1))], text)
+    text = re.sub(r"\x00(\d+)\x00", lambda m: urls[int(m.group(1))], text)
+    # An unmatched "**" has no bold pair for fpdf2 to render, so it
+    # would print literally (a model slipping one "**" into a
+    # paragraph leaked it into the PDF). Drop the lone marker.
+    if text.count("**") % 2 == 1:
+        idx = text.rfind("**")
+        text = text[:idx] + text[idx + 2 :]
+    return text
+
+
+def strip_markdown_markers(text: str) -> str:
+    """Strip ALL Markdown markers to plain text.
+
+    ``_strip_markdown`` deliberately keeps ``**bold**`` for the
+    ``markdown=True`` render paths. This is the variant for every
+    path that renders WITHOUT markdown parsing — table cells, title
+    blocks, section headings, quiz lines — where a kept marker would
+    print literally (the shipped "Key terms" table showed
+    "**Kindness Actions**"). Links become their text, code spans lose
+    their backticks, headings lose their ``#``.
+    """
+    # Links first: _strip_markdown stashes bare URLs before the link
+    # rule runs, and its URL pattern swallows the link's closing
+    # paren ("[text](https://…)" would survive untouched). Converting
+    # links here keeps only the link text.
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", str(text or ""))
+    text = _strip_markdown(text)
+    text = text.replace("**", "").replace("__", "")
+    text = re.sub(r"`+", "", text)
+    text = re.sub(r"(?m)^#{1,6}\s+", "", text)
+    # A "*" glued to a word is a leftover italic marker ("*word");
+    # a "*" standing alone with spaces around it is maths ("2 * 3")
+    # and stays. Single "_" stays too — identifiers ("my_var") win
+    # over an unpaired italic marker.
+    text = re.sub(r"\*(?=\S)|(?<=\S)\*", "", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+# Skill-panel instruction wrappers ("Exam prep: …", "Research
+# report: …") that must never reach a document title: the shipped
+# PDFs titled themselves with the whole raw goal.
+_SKILL_PREFIX_RE = re.compile(
+    r"^(exam prep|research report|deep research|build a small tool|"
+    r"code review|test writer|security audit|expense calculator)\s*:\s*",
+    re.I,
+)
+# A trailing instruction clause after the topic ("… make a
+# cheat-sheet", "… and a 10-question quiz"): cut only when the head
+# is a real topic (>= 10 chars), so a topic that IS an instruction
+# ("How to make a cheat-sheet quickly") survives intact.
+_INSTRUCTION_TAIL_RE = re.compile(
+    r"\s+(?:and\s+)?(?:make|create|generate|build|prepare|write|give(?:\s+me)?)"
+    r"\s+(?:a\s+|an\s+|the\s+|\d+\s+)?"
+    r"(?:cheat[\s-]?sheet|quiz|pdf|notes?|questions?)\b.*$",
+    re.I,
+)
+_MAX_TITLE_CHARS = 60
+
+# Words that stay lowercase inside a title ("Sustainable happiness"
+# -> "Sustainable Happiness", but "How to make …" keeps "to").
+_TITLE_SMALL_WORDS = frozenset(
+    {"a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "at", "by", "vs", "vs."}
+)
+
+
+def _title_case(text: str) -> str:
+    """Title-case a topic, preserving acronyms ("PANAS", "SWLS")
+    and mixed-case words, and keeping small words lowercase.
+    Hyphenated words capitalise each part ("cheat-sheet" ->
+    "Cheat-Sheet")."""
+    words = text.split(" ")
+    out: list[str] = []
+    for i, w in enumerate(words):
+        core = w.lower().strip(".,:;—–-")
+        if i not in (0, len(words) - 1) and core in _TITLE_SMALL_WORDS:
+            out.append(w.lower())
+        elif len(w) > 1 and any(c.isupper() for c in w[1:]):
+            out.append(w)
+        else:
+            out.append("-".join(p[:1].upper() + p[1:] for p in w.split("-")))
+    return " ".join(out)
+
+
+def clean_document_title(raw: str) -> str:
+    """Derive a clean topic-only title from a raw goal or topic.
+
+    Never dumps the raw prompt: strips skill prefixes, keeps only
+    the first sentence (the topic — "Sustainable happiness. Make a
+    cheat-sheet (8-12 key points) and a 10-question quiz." becomes
+    "Sustainable happiness"), drops parenthetical counts and trailing
+    instruction clauses, and truncates at a word boundary with an
+    ellipsis instead of mid-word mid-sentence. Returns "Exam Prep"
+    when nothing usable remains.
+    """
+    text = strip_markdown_markers(str(raw or "")).strip()
+    text = _SKILL_PREFIX_RE.sub("", text)
+    # First sentence only — the topic, not the instructions after it.
+    parts = re.split(r"(?<=[.?!])\s+", text, maxsplit=1)
+    text = parts[0].strip()
+    # Cut a trailing instruction clause only when the head left over
+    # is a real topic (>= 10 chars): "How to make a cheat-sheet
+    # quickly" must survive intact, its head ("How to") is too short.
+    m_tail = _INSTRUCTION_TAIL_RE.search(text)
+    if m_tail and m_tail.start() >= 10:
+        text = text[: m_tail.start()].strip()
+    text = re.sub(r"\s*\([^)]*\)\s*", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .,:;—–-")
+    if text:
+        text = _title_case(text)
+    if len(text) > _MAX_TITLE_CHARS:
+        cut = text[:_MAX_TITLE_CHARS].rsplit(" ", 1)[0] or text[:_MAX_TITLE_CHARS]
+        text = cut.rstrip(" .,:;—–-") + "…"
+    return text or "Exam Prep"
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +571,7 @@ def _section_heading(pdf: Any, text: str, size: float = 13.5) -> None:
     pdf.ln(4)
     pdf.set_font(FONT_FAMILY, "B", size)
     pdf.set_text_color(*ACCENT)
-    _multi_cell_full(pdf, 7.5, _safe_text(text))
+    _multi_cell_full(pdf, 7.5, _safe_text(strip_markdown_markers(text)))
     pdf.set_text_color(0, 0, 0)
     pdf.ln(1)
     _rule(pdf, color=(224, 129, 88))
@@ -446,12 +596,12 @@ def _brand_header(pdf: Any) -> None:
 
 def _title_block(pdf: Any, title: str, meta: str = "") -> None:
     pdf.set_font(FONT_FAMILY, "B", 22)
-    _cell_line(pdf, 0, 12, _safe_text(title), align="C")
+    _cell_line(pdf, 0, 12, _safe_text(strip_markdown_markers(title)), align="C")
     if meta:
         pdf.ln(2)
         pdf.set_font(FONT_FAMILY, "I", 10)
         pdf.set_text_color(*DIM)
-        _cell_line(pdf, 0, 7, _safe_text(meta), align="C")
+        _cell_line(pdf, 0, 7, _safe_text(strip_markdown_markers(meta)), align="C")
         pdf.set_text_color(0, 0, 0)
     pdf.ln(4)
     _rule(pdf)
@@ -495,16 +645,74 @@ def _parse_markdown_table(block: list[str]) -> tuple[list[str], list[list[str]]]
     return header, rows
 
 
+def _estimate_table_height(
+    pdf: Any,
+    header: list[str],
+    rows: list[list[str]],
+    col_widths_pct: tuple[float, ...],
+    line_height: float = 5.5,
+) -> float:
+    """Millimetres a rendered table will take, header + all rows.
+
+    Measured with the table font (10pt) via dry-run multi_cell wraps,
+    so wrapped cells count their real lines. Used for keep-together:
+    a table that fits on one page but not in the space left moves to
+    the next page whole, instead of splitting mid-table across the
+    page break (the shipped chat-export PDF split the Q2 expertise
+    table and the Q3 themes table). fpdf2 repeats the header row when
+    a table genuinely taller than one page must split, so only the
+    fits-on-one-page case needs moving.
+    """
+    full = _full_width(pdf)
+    pdf.set_font(FONT_FAMILY, "", 10)
+    total = 0.0
+    for row in [header] + [list(r) for r in rows]:
+        lines = 1
+        for i, cell in enumerate(row):
+            pct = col_widths_pct[i] if i < len(col_widths_pct) else col_widths_pct[-1]
+            width = max(10.0, full * pct / 100.0 - 4.0)
+            lines = max(
+                lines,
+                _measure_lines(
+                    pdf,
+                    _safe_text(_strip_markdown(str(cell))),
+                    width,
+                    line_height,
+                ),
+            )
+        total += lines * line_height + 2.0
+    return total + 2.0
+
+
+def _ensure_table_space(
+    pdf: Any,
+    header: list[str],
+    rows: list[list[str]],
+    col_widths_pct: tuple[float, ...],
+    line_height: float = 5.5,
+) -> None:
+    """Start a new page when the whole table fits on one page but not
+    in the space left. A table taller than a page is left to split —
+    fpdf2 repeats its header row on the continuation page."""
+    estimated = _estimate_table_height(pdf, header, rows, col_widths_pct, line_height)
+    usable = pdf.page_break_trigger - pdf.t_margin
+    if estimated <= usable and _remaining_height(pdf) < estimated:
+        pdf.add_page()
+
+
 def _render_table(pdf: Any, header: list[str], rows: list[list[str]]) -> None:
     """Render a parsed Markdown table with fpdf2: accent header row,
     grid lines, wrapped cell text."""
     from fpdf.fonts import FontFace  # type: ignore[import-untyped]
 
     ncols = len(header)
-    _ensure_space(pdf, 20)
+    col_widths = tuple(100 / ncols for _ in range(ncols))
+    # Keep-together: a table that fits on one page starts on a fresh
+    # page rather than splitting mid-table across the break.
+    _ensure_table_space(pdf, header, rows, col_widths)
     pdf.set_font(FONT_FAMILY, "", 10)
     with pdf.table(
-        col_widths=tuple(100 / ncols for _ in range(ncols)),
+        col_widths=col_widths,
         text_align="LEFT",
         v_align="TOP",
         line_height=5.5,
@@ -512,11 +720,51 @@ def _render_table(pdf: Any, header: list[str], rows: list[list[str]]) -> None:
     ) as table:
         header_row = table.row()
         for cell in header:
-            header_row.cell(_safe_text(_strip_markdown(cell)))
+            # Plain text: table cells do not parse Markdown, so a kept
+            # "**bold**" marker would print literally.
+            header_row.cell(_safe_text(strip_markdown_markers(cell)))
         for row in rows:
             table_row = table.row()
             for cell in (row + [""] * ncols)[:ncols]:
-                table_row.cell(_safe_text(_strip_markdown(cell)))
+                table_row.cell(_safe_text(strip_markdown_markers(cell)))
+
+
+def _empty_heading_lines(lines: list[str]) -> set[int]:
+    """Indices of ``#`` headings whose section has no content.
+
+    A heading is empty when everything under it — up to the next
+    heading or the end — is blank (a lone ``---`` rule does not count
+    as content). Headings inside fenced code blocks are code, not
+    headings. The renderer skips these, so a notes PDF never shows a
+    bare heading with nothing under it ("## Sources" as the last
+    line, or one heading straight after another).
+    """
+    headings: list[int] = []
+    in_code = False
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if not in_code and re.match(r"^#{1,3}\s+\S", stripped):
+            headings.append(i)
+    empty: set[int] = set()
+    for pos, h in enumerate(headings):
+        end = headings[pos + 1] if pos + 1 < len(headings) else len(lines)
+        has_content = False
+        inner_fence = False
+        for body in lines[h + 1 : end]:
+            stripped = body.strip()
+            if stripped.startswith("```"):
+                inner_fence = not inner_fence
+                continue
+            if not stripped or stripped in {"---", "***", "___"}:
+                continue
+            has_content = True
+            break
+        if not has_content:
+            empty.add(h)
+    return empty
 
 
 def _render_content(pdf: Any, content: str) -> None:
@@ -529,6 +777,7 @@ def _render_content(pdf: Any, content: str) -> None:
     numbered citations with clickable URLs).
     """
     lines = content.split("\n")
+    empty_headings = _empty_heading_lines(lines)
     in_code = False
     in_sources = False
     source_no = 0
@@ -576,6 +825,10 @@ def _render_content(pdf: Any, content: str) -> None:
         # removes "#" markers, so it must not run first.
         m_head = re.match(r"^(#{1,3})\s+(.*)$", raw_stripped)
         if m_head:
+            if (i - 1) in empty_headings:
+                # A heading with nothing under it: skip it entirely
+                # (no orphan page-break, no bare heading line).
+                continue
             in_sources = False
             level = len(m_head.group(1))
             size = {1: 16, 2: 13.5, 3: 12}[level]
@@ -644,6 +897,18 @@ def _render_content(pdf: Any, content: str) -> None:
 
         # Sources block.
         if stripped == "Sources:":
+            # A "Sources:" label with no citation line after it is an
+            # empty section — skip it instead of printing a bare
+            # "Sources" heading with nothing under it.
+            has_citation = False
+            for ahead in lines[i:]:
+                ahead_stripped = ahead.strip()
+                if not ahead_stripped:
+                    continue
+                has_citation = bool(_SOURCE_LINE_RE.match(ahead_stripped))
+                break
+            if not has_citation:
+                continue
             in_sources = True
             source_no = 0
             _ensure_space(pdf, 16)
@@ -663,7 +928,9 @@ def _render_content(pdf: Any, content: str) -> None:
                 pdf.multi_cell(
                     w=pdf.w - pdf.l_margin - pdf.r_margin - 6,
                     h=5.5,
-                    text=_safe_text(f"[{source_no}] {title}"),
+                    # Plain text: this line is not rendered with
+                    # markdown=True, so a kept "**" would print.
+                    text=_safe_text(f"[{source_no}] {strip_markdown_markers(title)}"),
                 )
                 pdf.set_x(pdf.l_margin + 12)
                 pdf.set_font(FONT_FAMILY, "", 9)
@@ -751,32 +1018,13 @@ def generate_notes_pdf(
             if val:
                 meta_parts.append(f"{key.title()}: {val}")
     _title_block(pdf, title, " | ".join(meta_parts))
+    # Raw-JSON guard (round 4, defect A): model output that is (or
+    # contains) bare JSON is rendered as formatted Markdown / code,
+    # never printed literally — the shipped notes PDF printed
+    # {"cheatsheetpoints":[...] as document text.
+    content = _render_json_blocks_as_markdown(content)
     _render_content(pdf, content)
     return _pdf_bytes(pdf)
-
-
-_TERM_POINT_RE = re.compile(r"^(?P<term>[^:–—]{2,45}?)\s*[:–—]\s*(?P<def>.+)$")
-_MAX_TABLE_ROWS = 8
-_MAX_TABLE_DEF_CHARS = 180
-
-
-def _split_term_point(point: str) -> tuple[str, str] | None:
-    """Split a "Term: definition" point for the key-terms table.
-
-    Only points already shaped that way qualify — the table never
-    invents a term or a definition. Returns None for plain sentences
-    ("HVAC stands for ...") and for terms that are really a list or a
-    sentence fragment.
-    """
-    m = _TERM_POINT_RE.match(point)
-    if not m:
-        return None
-    term, definition = m.group("term").strip(), m.group("def").strip()
-    if term.endswith((".", "?", "!")) or "," in term:
-        return None
-    if len(definition) < 10:
-        return None
-    return term, definition
 
 
 def build_cheat_sheet_prompt(topic: str, subject: str = "", from_document: bool = False) -> str:
@@ -802,13 +1050,20 @@ def build_cheat_sheet_prompt(topic: str, subject: str = "", from_document: bool 
         f"{doc_rule}"
         "This must be the best version of a cheat sheet on this topic, not the shortest. "
         "A bare bullet list with no explanations is NOT acceptable.\n\n"
+        "STAY ON TOPIC: every point, every example, and every common mistake must be about "
+        f"'{topic}' itself — do not drift to other things that share a word with the topic. "
+        "If the topic is a 'how to' skill (for example, 'how to create a cheat-sheet quickly'), "
+        "every point must teach THAT skill, not general advice about creating other things quickly.\n\n"
         "Requirements:\n"
         "1. Cover the topic in clear sections with headings (e.g. key concepts, formulas or rules, worked example).\n"
         "2. EVERY key point gets a 1-3 sentence explanation in plain language — say what it is AND why it matters. "
         "Never write a bare one-line point with no explanation.\n"
         "3. Define every key term on first use.\n"
         "4. Include at least one worked example or concrete illustration where one fits.\n"
-        "5. End with a short 'How to use this sheet' block and a 'Common mistakes' block (2-4 mistakes).\n\n"
+        "5. End with a short 'How to use this sheet' block and a 'Common mistakes' block (2-4 mistakes).\n"
+        "6. If a quiz is requested with this sheet, every quiz item needs an "
+        '"explanation" field: one line saying WHY the answer is correct. '
+        "A bare answer with no explanation is not acceptable.\n\n"
         "Output ONLY valid JSON, no markdown fences, no other text:\n"
         '{"cheat_sheet_points": [{"title": "Short point title", '
         '"explanation": "1-3 plain-language sentences: what it is and why it matters.", '
@@ -924,15 +1179,269 @@ def normalize_cheat_sheet_points(
     return out[:limit]
 
 
+# ── Raw-JSON guard (round 4, defect A) ──────────────────────────
+#
+# The shipped notes-how-to-create-quickly.pdf printed the model's raw
+# JSON literally — {"cheatsheetpoints":[{"title":... — on both pages.
+# How: the chat "make a PDF" path asks for JSON, parses it with a
+# strict extractor, and when that fails (different key spelling,
+# trailing comma, prose around the JSON) falls back to a notes PDF
+# built from the raw model text — JSON included. A PDF renderer must
+# never dump structured data as text: the helpers below parse
+# cheat-sheet JSON leniently (key spellings, trailing commas) and
+# render it as formatted Markdown, and generate_notes_pdf() runs
+# every bare JSON object through them first.
+
+
+def _normalize_json_key(key: str) -> str:
+    """Key spelling without case/punctuation: "cheat_sheet_points",
+    "cheatsheetpoints" and "cheatSheetPoints" are the same key."""
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _pick_json_field(mapping: dict[str, Any], *aliases: str) -> Any:
+    """Value for the first alias present, key-spelling-insensitive."""
+    if not isinstance(mapping, dict):
+        return None
+    by_norm = {_normalize_json_key(k): v for k, v in mapping.items()}
+    for alias in aliases:
+        if _normalize_json_key(alias) in by_norm:
+            return by_norm[_normalize_json_key(alias)]
+    return None
+
+
+def _normalize_cheat_sheet_dict(parsed: dict[str, Any]) -> dict[str, Any] | None:
+    """Canonical cheat-sheet dict from a parsed JSON object, or None
+    when it holds no cheat-sheet data at all."""
+    if not isinstance(parsed, dict):
+        return None
+    points = _pick_json_field(parsed, "cheat_sheet_points", "points", "key_points")
+    how_to_use = _pick_json_field(parsed, "how_to_use", "how_to_use_this_sheet")
+    common_mistakes = _pick_json_field(parsed, "common_mistakes", "mistakes")
+    quiz = _pick_json_field(parsed, "quiz", "quiz_questions", "questions")
+    if points is None and how_to_use is None and common_mistakes is None and quiz is None:
+        return None
+    return {
+        "cheat_sheet_points": points,
+        "how_to_use": how_to_use,
+        "common_mistakes": common_mistakes,
+        "quiz": quiz,
+    }
+
+
+def parse_cheat_sheet_json(text: str) -> dict[str, Any] | None:
+    """Leniently parse cheat-sheet JSON out of model output.
+
+    The strict extractor (first "{" to last "}", json.loads) fails
+    when the model uses a different key spelling, leaves a trailing
+    comma, or wraps the JSON in prose/fences. This strips fences,
+    decodes from the first "{", retries after removing trailing
+    commas, and normalises key spellings. Returns the canonical dict
+    or None when there is no cheat-sheet JSON at all. It never
+    invents content — only what the model wrote.
+    """
+    if not text or "{" not in text:
+        return None
+    body = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", body, re.DOTALL)
+    if fence:
+        body = fence.group(1).strip()
+    start = body.find("{")
+    if start == -1:
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        parsed, _ = decoder.raw_decode(body, start)
+    except json.JSONDecodeError:
+        repaired = re.sub(r",\s*([}\]])", r"\1", body[start:])
+        try:
+            parsed, _ = decoder.raw_decode(repaired)
+        except json.JSONDecodeError:
+            return None
+    return _normalize_cheat_sheet_dict(parsed)
+
+
+def cheat_sheet_data_to_markdown(data: dict[str, Any]) -> str:
+    """Render parsed cheat-sheet data as formatted Markdown.
+
+    Points become numbered bold titles with explanation + example
+    lines, then How-to-use and Common-mistakes sections — the same
+    content the cheat-sheet PDF renders, in the shape the notes
+    renderer understands. Used when structured data has to go
+    through the notes path instead of the cheat-sheet renderer.
+    """
+    lines: list[str] = []
+    for i, point in enumerate(
+        normalize_cheat_sheet_points(data.get("cheat_sheet_points")), 1
+    ):
+        title, explanation, example = _normalize_cheat_point(point)
+        if title and explanation:
+            lines.append(f"{i}. **{title}:** {explanation}")
+        elif title:
+            lines.append(f"{i}. **{title}**")
+        elif explanation:
+            lines.append(f"{i}. {explanation}")
+        if example:
+            lines.append(f"   Example: {example}")
+    how_to_use = str(data.get("how_to_use") or "").strip()
+    if how_to_use:
+        lines.append("")
+        lines.append("## How to use this sheet")
+        lines.append("")
+        lines.append(how_to_use)
+    mistakes = [
+        str(m).strip() for m in (data.get("common_mistakes") or []) if str(m).strip()
+    ]
+    if mistakes:
+        lines.append("")
+        lines.append("## Common mistakes")
+        lines.append("")
+        lines.extend(f"- {m}" for m in mistakes)
+    return "\n".join(lines).strip()
+
+
+def _find_json_end(text: str, start: int) -> int | None:
+    """Index just past the JSON value starting at ``start`` ("{" or
+    "["), by brace/bracket matching with string awareness. None when
+    the value never closes. Used to skip past a JSON object the
+    strict decoder rejected (e.g. a trailing comma) after a repair
+    parse succeeded — the repaired text's indices do not map back to
+    the original, so the end is found by matching instead."""
+    stack = ["}" if text[start] == "{" else "]"]
+    in_str = False
+    esc = False
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if not stack or ch != stack[-1]:
+                    return None
+                stack.pop()
+                if not stack:
+                    return i + 1
+        i += 1
+    return None
+
+
+def _render_json_blocks_as_markdown(content: str) -> str:
+    """Replace bare (unfenced) JSON objects in prose with formatted
+    Markdown, so a notes PDF never prints raw JSON.
+
+    - a cheat-sheet-shaped object becomes formatted points;
+    - any other JSON object/array becomes a ```json code block
+      (readable, and the renderer prints fences as code, not prose).
+    Fenced blocks are left alone — they already render as code.
+    Text that is not valid JSON is left untouched.
+    """
+    if "{" not in content and "[" not in content:
+        return content
+    decoder = json.JSONDecoder()
+    out: list[str] = []
+    i = 0
+    n = len(content)
+
+    def _splice(rendered: str, end: int) -> None:
+        """Append a replacement block on its own lines: a fence or a
+        points list spliced mid-sentence ("Config: {...}") would
+        otherwise run on after the prose — the renderer's fence
+        detection only fires at a line start."""
+        if out and out[-1] != "\n":
+            out.append("\n")
+        out.append(rendered)
+        if end < n and content[end] != "\n":
+            out.append("\n")
+
+    while i < n:
+        if content.startswith("```", i):
+            end = content.find("```", i + 3)
+            if end == -1:
+                out.append(content[i:])
+                break
+            out.append(content[i : end + 3])
+            i = end + 3
+            continue
+        ch = content[i]
+        if ch in "{[":
+            obj: Any = None
+            end: int | None = None
+            try:
+                obj, end = decoder.raw_decode(content, i)
+            except json.JSONDecodeError:
+                # Retry after removing trailing commas — the common
+                # model slip ("...},]") — and find the object's end
+                # by brace matching, since the repaired text's indices
+                # do not map back to the original.
+                repaired = re.sub(r",\s*([}\]])", r"\1", content[i:])
+                try:
+                    obj, _ = decoder.raw_decode(repaired)
+                    end = _find_json_end(content, i)
+                except json.JSONDecodeError:
+                    obj = None
+            if obj is None or end is None:
+                out.append(ch)
+                i += 1
+                continue
+            if isinstance(obj, dict):
+                norm = _normalize_cheat_sheet_dict(obj)
+                if norm is not None and norm.get("cheat_sheet_points") is not None:
+                    rendered = cheat_sheet_data_to_markdown(norm)
+                    if rendered:
+                        _splice(rendered, end)
+                    else:
+                        out.append(content[i:end])
+                else:
+                    _splice(
+                        "```json\n"
+                        + json.dumps(obj, indent=2, ensure_ascii=False)
+                        + "\n```",
+                        end,
+                    )
+                i = end
+                continue
+            if isinstance(obj, list):
+                _splice(
+                    "```json\n"
+                    + json.dumps(obj, indent=2, ensure_ascii=False)
+                    + "\n```",
+                    end,
+                )
+                i = end
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _split_title_explanation(text: str) -> tuple[str, str]:
     """Split a "Title: explanation..." string, or return (text, "").
 
     Only splits when the head looks like a title (<= 60 chars) and
-    the tail is real explanatory text (>= 8 words) — a plain sentence
-    with a colon in it stays whole.
+    the tail is real explanatory text. The tail threshold is low
+    (>= 4 words): an explicit ": " / " – " separator IS the model
+    marking a title/explanation boundary — the shipped "Optimism
+    Cultivation – Reframing challenges positively enhances long-term
+    satisfaction." has only a 6-word tail, and the old >= 8-word bar
+    left the whole thing as one bold title line with no explanation
+    body. A plain sentence with a colon in it stays whole when the
+    head is too long to be a title.
     """
     m = re.match(r"^(?P<title>[^:–—\n]{2,60}?)\s*[:–—]\s*(?P<rest>.+)$", text, re.DOTALL)
-    if m and _point_word_count(m.group("rest")) >= _MIN_EXPLANATION_WORDS:
+    if m and _point_word_count(m.group("rest")) >= 4:
         return m.group("title").strip(), m.group("rest").strip()
     return text, ""
 
@@ -954,13 +1463,13 @@ def _normalize_cheat_point(point: str | dict[str, Any]) -> tuple[str, str, str]:
         ).strip()
         example = str(point.get("example") or "").strip()
         if title and not explanation:
-            title, explanation = _split_title_explanation(_strip_markdown(title))
+            title, explanation = _split_title_explanation(strip_markdown_markers(title))
         return (
-            _strip_markdown(title),
-            _strip_markdown(explanation),
-            _strip_markdown(example),
+            strip_markdown_markers(title),
+            strip_markdown_markers(explanation),
+            strip_markdown_markers(example),
         )
-    text = _strip_markdown(str(point)).strip()
+    text = strip_markdown_markers(str(point)).strip()
     title, explanation = _split_title_explanation(text)
     return title, explanation, ""
 
@@ -973,21 +1482,23 @@ def _render_cheat_point(pdf: Any, index: int, title: str, explanation: str, exam
     num_w = 12
     body_w = _full_width(pdf) - num_w
     title_text = f"{index}. {title}" if title else ""
+    # Text here is already plain (see _normalize_cheat_point): no
+    # markdown parsing, so no marker can leak into the PDF.
     pdf.set_font(FONT_FAMILY, "B", 10.5)
     t_lines = (
-        _measure_lines(pdf, _safe_text(title_text), _full_width(pdf), 5.5, markdown=True)
+        _measure_lines(pdf, _safe_text(title_text), _full_width(pdf), 5.5, markdown=False)
         if title_text
         else 0
     )
     e_lines = 0
     if explanation:
         pdf.set_font(FONT_FAMILY, "", 10.5)
-        e_lines = _measure_lines(pdf, _safe_text(explanation), body_w, 5.5, markdown=True)
+        e_lines = _measure_lines(pdf, _safe_text(explanation), body_w, 5.5, markdown=False)
     x_lines = 0
     if example:
         pdf.set_font(FONT_FAMILY, "I", 10)
         x_lines = _measure_lines(
-            pdf, _safe_text(f"Example: {example}"), body_w, 5.5, markdown=True
+            pdf, _safe_text(f"Example: {example}"), body_w, 5.5, markdown=False
         )
     needed = (t_lines + e_lines + x_lines) * 5.5 + 2
     if pdf.get_y() + needed > pdf.page_break_trigger:
@@ -995,17 +1506,17 @@ def _render_cheat_point(pdf: Any, index: int, title: str, explanation: str, exam
 
     if title_text:
         pdf.set_font(FONT_FAMILY, "B", 10.5)
-        _multi_cell_full(pdf, 5.5, _safe_text(title_text), markdown=True)
+        _multi_cell_full(pdf, 5.5, _safe_text(title_text), markdown=False)
     if explanation:
         pdf.set_font(FONT_FAMILY, "", 10.5)
         pdf.set_x(pdf.l_margin + num_w)
-        pdf.multi_cell(w=body_w, h=5.5, text=_safe_text(explanation), markdown=True)
+        pdf.multi_cell(w=body_w, h=5.5, text=_safe_text(explanation), markdown=False)
     if example:
         pdf.set_font(FONT_FAMILY, "I", 10)
         pdf.set_text_color(*DIM)
         pdf.set_x(pdf.l_margin + num_w)
         pdf.multi_cell(
-            w=body_w, h=5.5, text=_safe_text(f"Example: {example}"), markdown=True
+            w=body_w, h=5.5, text=_safe_text(f"Example: {example}"), markdown=False
         )
         pdf.set_text_color(0, 0, 0)
     pdf.ln(2)
@@ -1024,68 +1535,49 @@ def generate_cheat_sheet_pdf(
     ``content_sanity``) — structured dict points are sanitized
     field by field. Each point renders as a keep-together block:
     bold numbered title, explanation body, italic example line.
-    The sheet has a "Key points" numbered list and, when at least
-    two points are shaped "Term: definition", a "Key terms at a
-    glance" summary table built from those points — the table recaps
-    what the list already says, it adds no facts. ``how_to_use``
-    and ``common_mistakes`` render as their own sections after the
-    table. A bare bullet list is not fixed here — the renderer
-    cannot invent explanations — so callers must build points with
-    ``build_cheat_sheet_prompt`` and check them with
-    ``assess_cheat_sheet_points`` first.
+    The title is cleaned with ``clean_document_title`` first, so a
+    raw user goal can never become the document title. There is
+    deliberately NO "Key terms" summary table: it was capped at 8
+    rows (4 of 12 terms missing in the shipped sheet) and repeated
+    each point's explanation verbatim — a partial duplicate that
+    added nothing the numbered list does not already say, and no
+    table column can add value without inventing facts.
+    ``how_to_use`` and ``common_mistakes`` render as their own
+    sections after the points. A bare bullet list is not fixed here
+    — the renderer cannot invent explanations — so callers must
+    build points with ``build_cheat_sheet_prompt`` and check them
+    with ``assess_cheat_sheet_points`` first.
     """
     points = _sanitize_cheat_points(points)
     pdf = _new_pdf()
     _brand_header(pdf)
-    _title_block(pdf, f"Cheat Sheet: {title}", f"Subject: {subject.title()}" if subject else "")
+    title = clean_document_title(title)
+    heading = title if title.lower().startswith("cheat sheet") else f"Cheat Sheet: {title}"
+    _title_block(pdf, heading, f"Subject: {subject.title()}" if subject else "")
 
-    _section_heading(pdf, "Key points")
+    # Renderable points first: a sheet whose points are all empty
+    # used to print a bare "Key points" heading with nothing under
+    # it — an empty section. The heading only renders when at least
+    # one point survives (numbering keeps the original indices).
+    renderable = []
     for i, point in enumerate(points, 1):
         point_title, explanation, example = _normalize_cheat_point(point)
         if not point_title and not explanation:
             continue
-        _render_cheat_point(pdf, i, point_title, explanation, example)
-
-    term_rows = [
-        row
-        for row in (_split_term_point(_cheat_point_table_text(p)) for p in points)
-        if row is not None
-    ][:_MAX_TABLE_ROWS]
-    if len(term_rows) >= 2:
-        _section_heading(pdf, "Key terms at a glance")
-        # Heading plus the table's header row and first data row must
-        # fit, or the whole table starts on the next page.
-        _ensure_space(pdf, 20)
-        from fpdf.fonts import FontFace  # type: ignore[import-untyped]
-
-        pdf.set_font(FONT_FAMILY, "", 10)
-        with pdf.table(
-            col_widths=(28, 72),
-            text_align="LEFT",
-            v_align="TOP",
-            line_height=5.5,
-            headings_style=FontFace(
-                emphasis="B", color=ACCENT, fill_color=(255, 243, 235)
-            ),
-        ) as table:
-            header = table.row()
-            header.cell("Term")
-            header.cell("What it means")
-            for term, definition in term_rows:
-                if len(definition) > _MAX_TABLE_DEF_CHARS:
-                    definition = definition[: _MAX_TABLE_DEF_CHARS - 1].rstrip() + "…"
-                row = table.row()
-                row.cell(_safe_text(term))
-                row.cell(_safe_text(definition))
+        renderable.append((i, point_title, explanation, example))
+    if renderable:
+        _section_heading(pdf, "Key points")
+        for i, point_title, explanation, example in renderable:
+            _render_cheat_point(pdf, i, point_title, explanation, example)
 
     if how_to_use and how_to_use.strip():
         _section_heading(pdf, "How to use this sheet")
         pdf.set_font(FONT_FAMILY, "", 10.5)
-        _multi_cell_full(pdf, 5.5, _safe_text(_strip_markdown(how_to_use.strip())), markdown=True)
+        _multi_cell_full(pdf, 5.5, _safe_text(strip_markdown_markers(how_to_use.strip())), markdown=False)
         pdf.ln(2)
 
     if common_mistakes:
-        mistakes = [m for m in (_strip_markdown(str(m)).strip() for m in common_mistakes) if m]
+        mistakes = [strip_markdown_markers(str(m)).strip() for m in common_mistakes if str(m).strip()]
         if mistakes:
             _section_heading(pdf, "Common mistakes")
             for mistake in mistakes:
@@ -1095,7 +1587,7 @@ def generate_cheat_sheet_pdf(
                     w=pdf.w - pdf.l_margin - pdf.r_margin - 6,
                     h=5.5,
                     text=_safe_text(f"\u2022 {mistake}"),
-                    markdown=True,
+                    markdown=False,
                 )
                 pdf.ln(1)
 
@@ -1127,21 +1619,6 @@ def _sanitize_cheat_points(
     return cleaned
 
 
-def _cheat_point_table_text(point: str | dict[str, Any]) -> str:
-    """The "Term: definition" string a point contributes to the
-    key-terms table: the raw string for plain points, "title:
-    explanation" for structured ones."""
-    if isinstance(point, dict):
-        title = str(
-            point.get("title") or point.get("point") or point.get("term") or ""
-        ).strip()
-        explanation = str(
-            point.get("explanation") or point.get("definition") or ""
-        ).strip()
-        return f"{title}: {explanation}" if title and explanation else title
-    return _strip_markdown(str(point)).strip()
-
-
 def generate_pyq_pdf(
     title: str,
     questions: list[dict[str, Any]],
@@ -1150,14 +1627,19 @@ def generate_pyq_pdf(
 ) -> bytes:
     """Generate a previous year questions compilation PDF.
 
-    Each question dict: {"question": str, "marks": int|str, "year": str, "answer": str (optional)}
+    Each question dict: {"question": str, "marks": int|str, "year": str,
+    "answer": str (optional), "explanation": str (optional — one line
+    saying WHY the answer is correct, rendered as a "Why:" line)}.
+    "why" is accepted as an alias for "explanation".
 
     Questions and answers pass through the content sanity pass first
     (see ``content_sanity``). Each question is kept together with its
-    answer: the block's height is measured before writing, and the
-    whole pair moves to the next page when it does not fit in the
-    remaining space — a question is never the last line of a page
-    with its answer on the next.
+    answer and its Why line: the block's height is measured before
+    writing, and the whole block moves to the next page when it does
+    not fit in the remaining space — a question is never the last
+    line of a page with its answer on the next. The title is cleaned
+    with ``clean_document_title`` first, so a raw user goal can never
+    become the document title.
     """
     questions, _corrections = sanitize_quiz(questions)
     pdf = _new_pdf()
@@ -1167,32 +1649,44 @@ def generate_pyq_pdf(
         meta.append(f"Subject: {subject.title()}")
     if year:
         meta.append(f"Year: {year}")
+    title = clean_document_title(title)
+    if not title.lower().endswith("quiz"):
+        title = f"{title} — Quiz"
     _title_block(pdf, title, " | ".join(meta))
 
     for i, q in enumerate(questions, 1):
-        question_text = q.get("question", "").strip()
+        question_text = strip_markdown_markers(q.get("question", ""))
         marks = q.get("marks", "")
         q_year = q.get("year", "")
-        answer = q.get("answer", "").strip()
+        answer = strip_markdown_markers(q.get("answer", ""))
+        explanation = strip_markdown_markers(
+            q.get("explanation") or q.get("why") or ""
+        )
 
         if not question_text:
             continue
 
         marks_str = f" [{marks} marks]" if marks else ""
         year_str = f" ({q_year})" if q_year else ""
-        q_render = _safe_text(f"Q{i}.{marks_str}{year_str} {_strip_markdown(question_text)}")
-        a_render = _safe_text(f"Ans: {_strip_markdown(answer)}") if answer else ""
+        q_render = _safe_text(f"Q{i}.{marks_str}{year_str} {question_text}")
+        a_render = _safe_text(f"Ans: {answer}") if answer else ""
+        w_render = _safe_text(f"Why: {explanation}") if explanation else ""
 
-        # Keep-together: measure the whole Q&A block first. If it
-        # does not fit in the space left on this page, start the pair
-        # on the next page instead of splitting question and answer.
+        # Keep-together: measure the whole Q&A (+Why) block first. If
+        # it does not fit in the space left on this page, start the
+        # block on the next page instead of splitting question and
+        # answer (or answer and Why) across the break.
         pdf.set_font(FONT_FAMILY, "B", 11)
-        q_lines = _measure_lines(pdf, q_render, _full_width(pdf), 6.2, markdown=True)
+        q_lines = _measure_lines(pdf, q_render, _full_width(pdf), 6.2, markdown=False)
         needed = q_lines * 6.2
         if a_render:
             pdf.set_font(FONT_FAMILY, "", 10)
-            a_lines = _measure_lines(pdf, a_render, _full_width(pdf), 5.5, markdown=True)
+            a_lines = _measure_lines(pdf, a_render, _full_width(pdf), 5.5, markdown=False)
             needed += 1 + a_lines * 5.5
+        if w_render:
+            pdf.set_font(FONT_FAMILY, "I", 10)
+            w_lines = _measure_lines(pdf, w_render, _full_width(pdf), 5.5, markdown=False)
+            needed += 1 + w_lines * 5.5
         needed += 6  # gap after the pair
         if pdf.get_y() + needed > pdf.page_break_trigger:
             pdf.add_page()
@@ -1200,14 +1694,21 @@ def generate_pyq_pdf(
         pdf.set_font(FONT_FAMILY, "B", 11)
         _multi_cell_full(
             pdf, 6.2, q_render,
-            markdown=True,
+            markdown=False,
         )
 
         if answer:
             pdf.ln(1)
             pdf.set_font(FONT_FAMILY, "", 10)
             pdf.set_text_color(*DIM)
-            _multi_cell_full(pdf, 5.5, a_render, markdown=True)
+            _multi_cell_full(pdf, 5.5, a_render, markdown=False)
+            pdf.set_text_color(0, 0, 0)
+
+        if explanation:
+            pdf.ln(1)
+            pdf.set_font(FONT_FAMILY, "I", 10)
+            pdf.set_text_color(*DIM)
+            _multi_cell_full(pdf, 5.5, w_render, markdown=False)
             pdf.set_text_color(0, 0, 0)
 
         # A clear gap between one question and the next, so a long

@@ -4,7 +4,7 @@ description: Write a sourced report on a topic from live web sources, with a cou
 when_to_use: "research this topic", "write a report on this", "what do sources say about this", "research report"
 inputs: a topic or question
 outputs: sourced report + couldn't-verify list
-route: POST /api/v1/agent/run (research plan)
+route: POST /api/v1/agent/run (generic agent plan)
 mode: agent
 ---
 # Research Report

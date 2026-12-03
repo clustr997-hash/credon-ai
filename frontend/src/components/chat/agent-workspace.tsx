@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AgentState, Source, WorkspaceFile } from "@/lib/api";
 import { API } from "@/lib/api";
 import { useAgentWorkspace, type StepView } from "./use-agent-workspace";
+import { isHtmlFileName } from "./preview-modal";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -51,6 +52,7 @@ export function AgentWorkspace({
   sources = [],
   reportText = "",
   onSchedule,
+  onPreviewFile,
 }: {
   agent: AgentState;
   streaming: boolean;
@@ -58,12 +60,18 @@ export function AgentWorkspace({
   sources?: Source[];
   reportText?: string;
   onSchedule?: () => void;
+  /** Open a built HTML file (game / tool) in the preview modal. */
+  onPreviewFile?: (file: WorkspaceFile) => void;
 }) {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<Tab>("plan");
   const termRef = useRef<HTMLDivElement>(null);
 
-  const ws = useAgentWorkspace(agent, files, sources);
+  /* `streaming` is this run's live flag: the hook only reports a step
+   * as running (and the header pill below only shows "working") while
+   * the SSE stream is actually live — a restored or interrupted run
+   * never shows a fake "working" pill. */
+  const ws = useAgentWorkspace(agent, files, sources, streaming);
   const { steps, doneCount, running, terminalLines, browserTrail } = ws;
 
   useEffect(() => {
@@ -85,8 +93,13 @@ export function AgentWorkspace({
   ];
 
   /* Mobile shows the active tab only; md+ shows all four panes in a
-   * 2×2 grid and the tab bar goes away. */
-  const paneVisibility = (id: Tab) => (tab === id ? "block" : "hidden md:block");
+   * 2×2 grid and the tab bar goes away. `min-w-0` on every pane: a
+   * grid item's default min-width is its content, so without it one
+   * long unbreakable token (a URL, a file path) forces its pane wider
+   * than the card and the card's `overflow-hidden` clips the excess
+   * mid-word with no scroll affordance. With min-w-0 the pane shrinks
+   * to the column and the content inside wraps/scrolls instead. */
+  const paneVisibility = (id: Tab) => (tab === id ? "block min-w-0" : "hidden min-w-0 md:block");
 
   return (
     <div className="anim-scale-in mb-3 overflow-hidden rounded-2xl border" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
@@ -100,6 +113,10 @@ export function AgentWorkspace({
           <span className="rounded-full px-2 py-0.5 font-mono text-[11px]" style={{ background: "var(--surface-2)", color: "var(--text-dim)" }}>
             {doneCount}/{steps.length}
           </span>
+          {/* The "working" pill is live-only: `running` is already
+            gated on the run's SSE stream being live (useAgentWorkspace),
+            so a restored or interrupted run never shows a fake
+            "working" while nothing moves. */}
           {running && (
             <span className="flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px]" style={{ background: "var(--accent-softer)", color: "var(--accent-text)" }}>
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
@@ -152,7 +169,7 @@ export function AgentWorkspace({
             <section className={paneVisibility("plan")} aria-label="Plan">
               <PaneTitle label="Plan" />
               {ws.goal && (
-                <p className="mb-2 px-1 text-[12.5px] leading-snug" style={{ color: "var(--text-dim)" }}>
+                <p className="mb-2 px-1 text-[12.5px] leading-snug [overflow-wrap:anywhere]" style={{ color: "var(--text-dim)" }}>
                   <span className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>Goal · </span>
                   {ws.goal}
                 </p>
@@ -173,7 +190,7 @@ export function AgentWorkspace({
                   <summary className="cursor-pointer px-1 text-[12px] font-medium" style={{ color: "var(--text-dim)" }}>
                     Final report
                   </summary>
-                  <p className="mt-2 max-h-48 overflow-y-auto rounded-xl border p-3 text-[13px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+                  <p className="mt-2 max-h-48 overflow-y-auto rounded-xl border p-3 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
                     {`${reportText.slice(0, 2400)}${reportText.length > 2400 ? "\n…" : ""}`}
                   </p>
                 </details>
@@ -183,6 +200,16 @@ export function AgentWorkspace({
             {/* ── Terminal ── */}
             <section className={paneVisibility("terminal")} aria-label="Terminal">
               <PaneTitle label="Terminal" />
+              {/* Terminal lines wrap instead of clipping: the scroll
+                box scrolls vertically (max-h-64) and horizontally as a
+                fallback (overflow-x-auto), and every line gets
+                overflow-wrap:anywhere inline — a long token with no
+                spaces (URL, path, JSON blob) breaks mid-token rather
+                than running off the edge. The .term-line class in
+                globals.css only promises the deprecated
+                `word-break: break-word`; the inline wrap here is what
+                actually guarantees it in this pane, since globals.css
+                belongs to another worker. */}
               <div className="overflow-hidden rounded-xl border" style={{ borderColor: "var(--border)", background: "#0a0a0c" }}>
                 <div className="flex items-center justify-between border-b px-3 py-2" style={{ borderColor: "var(--border)" }}>
                   <span className="font-mono text-[10.5px] tracking-wide text-white/35">credon-agent · sandbox</span>
@@ -190,9 +217,9 @@ export function AgentWorkspace({
                     {streaming ? "● live" : "idle"}
                   </span>
                 </div>
-                <div ref={termRef} className="max-h-64 min-h-[120px] overflow-y-auto p-3">
+                <div ref={termRef} className="max-h-64 min-h-[120px] min-w-0 overflow-x-auto overflow-y-auto p-3">
                   {terminalLines.length === 0 && (
-                    <div className="term-line" style={{ color: "rgba(255,255,255,0.25)" }}>
+                    <div className="term-line" style={{ color: "rgba(255,255,255,0.25)", overflowWrap: "anywhere" }}>
                       {streaming ? "waiting for steps…" : "No terminal output was produced in this run."}
                     </div>
                   )}
@@ -201,6 +228,7 @@ export function AgentWorkspace({
                       key={i}
                       className="term-line"
                       style={{
+                        overflowWrap: "anywhere",
                         color: line.startsWith("✓") || line.startsWith("→")
                           ? "rgba(74,222,128,0.9)"
                           : line.startsWith("$") || line.startsWith("◇") || line.startsWith("[")
@@ -240,7 +268,7 @@ export function AgentWorkspace({
               <PaneTitle label="Files" />
               <div className="space-y-1.5">
                 {agent.filesChanged?.length ? (
-                  <div className="rounded-xl border p-3 font-mono text-[11px]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+                  <div className="rounded-xl border p-3 font-mono text-[11px] [overflow-wrap:anywhere]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
                     Changed in this run: {agent.filesChanged.join(", ")}
                   </div>
                 ) : null}
@@ -257,12 +285,34 @@ export function AgentWorkspace({
                     <div key={file.path} className="rounded-xl border" style={{ borderColor: "var(--border)" }}>
                       <div className="flex items-center gap-2.5 px-3.5 py-2.5 text-[13px]">
                         <IconFolder size={14} style={{ color: "var(--text-faint)" }} />
-                        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" style={{ color: "var(--text)" }}>
+                        {/* The path WRAPS (overflow-wrap:anywhere breaks
+                          at slashes first, mid-token only when a token
+                          alone is wider than the pane) instead of
+                          truncating: `truncate` used to cut long paths
+                          off mid-word with an ellipsis and no way to
+                          see the rest. `title` keeps the full path on
+                          long-press / hover as well. */}
+                        <span title={file.path} className="min-w-0 flex-1 font-mono text-[12.5px] [overflow-wrap:anywhere]" style={{ color: "var(--text)" }}>
                           {file.path}
                         </span>
                         <span className="shrink-0 font-mono text-[10.5px]" style={{ color: "var(--text-faint)" }}>
                           {formatSize(file.size)}
                         </span>
+                        {/* Built HTML (game / tool) gets a Play button next
+                         * to Download — it opens the file in the preview
+                         * modal, where it actually runs and can be shared.
+                         * The inline URL comes from the backend
+                         * (preview_url) or is derived from the download
+                         * URL (+inline=1). */}
+                        {onPreviewFile && isHtmlFileName(file.path) && (file.preview_url || file.download_url) ? (
+                          <button
+                            onClick={() => onPreviewFile(file)}
+                            className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                          >
+                            ▶ Play
+                          </button>
+                        ) : null}
                         {href ? (
                           <a
                             href={href}
@@ -283,7 +333,7 @@ export function AgentWorkspace({
                         <summary className="cursor-pointer px-3.5 pb-2 text-[11.5px]" style={{ color: "var(--text-faint)" }}>
                           Preview
                         </summary>
-                        <pre className="max-h-48 overflow-auto border-t px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
+                        <pre className="max-h-48 overflow-auto border-t px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
                           {file.preview}
                         </pre>
                       </details>
@@ -329,7 +379,7 @@ function PlanStepRow({ step, index }: { step: StepView; index: number }) {
         {showDone ? "✓" : showFailed ? "✕" : isWaiting ? <IconClock size={11} /> : isRunning ? "•" : ""}
       </span>
       <div className="min-w-0">
-        <p className="text-[13.5px] leading-snug" style={{ color: step.displayStatus === "pending" ? "var(--text-faint)" : "var(--text)" }}>
+        <p className="text-[13.5px] leading-snug [overflow-wrap:anywhere]" style={{ color: step.displayStatus === "pending" ? "var(--text-faint)" : "var(--text)" }}>
           {step.title}
         </p>
         {step.displayStatus !== "pending" && (
@@ -340,7 +390,7 @@ function PlanStepRow({ step, index }: { step: StepView; index: number }) {
           </p>
         )}
         {outcome && (
-          <p className="mt-0.5 text-[11.5px] leading-snug" style={{ color: showFailed ? "rgba(248,113,113,0.85)" : "var(--text-faint)" }}>
+          <p className="mt-0.5 text-[11.5px] leading-snug [overflow-wrap:anywhere]" style={{ color: showFailed ? "rgba(248,113,113,0.85)" : "var(--text-faint)" }}>
             {isWaiting ? `Waiting — ${outcome.note}` : showFailed ? `Empty — ${outcome.note}` : outcome.note}
           </p>
         )}

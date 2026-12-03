@@ -313,6 +313,7 @@ export type CredonEyeVariant =
 
 export type CredonStateExtra =
   | "thought-bubble" // three pulsing dots, thinking
+  | "writing-page" // little page whose lines draw in, writing
   | "zzz" // floating Z, sleeping
   | "sparkles" // twinkling stars, celebrating
   | "sweat-drop" // sorry
@@ -322,6 +323,7 @@ export type CredonStateExtra =
 export type CredonState =
   | "idle"
   | "thinking"
+  | "writing"
   | "working"
   | "sleeping"
   | "celebrating"
@@ -358,13 +360,21 @@ export const CREDON_STATES: Record<CredonState, CredonStateDef> = {
     bodyClass: "credon-avatar-thinking",
     triggers: "Streaming and the backend stage is 'thinking' (reasoning). Slow sway + pulsing thought bubble.",
   },
+  writing: {
+    id: "writing",
+    label: "Writing",
+    eyes: "down",
+    extras: ["writing-page"],
+    bodyClass: "credon-avatar-writing",
+    triggers: "Streaming and the backend stage is 'generating' or 'composing' (writing the answer out). Types at the laptop in a faster, eager rhythm, eyes on the screen, with a little page beside it whose lines draw in one by one.",
+  },
   working: {
     id: "working",
     label: "Working",
     eyes: "down",
     extras: [],
     bodyClass: "credon-avatar-working",
-    triggers: "Streaming in any other stage (planning, searching, evaluating, generating, composing) or an Agent job running. Sits at a laptop, typing — arms bob, keys flash, eyes on the screen.",
+    triggers: "Streaming in any other stage (planning, searching, evaluating) or an Agent job running. Sits at a laptop, typing — arms bob, keys flash, eyes on the screen.",
   },
   sleeping: {
     id: "sleeping",
@@ -411,8 +421,9 @@ export const CREDON_STATES: Record<CredonState, CredonStateDef> = {
 /** The one place that decides what the avatar is doing right now.
  * Priority: a transient mood (celebrating / confused / sorry /
  * happy, flashed for ~2.5s by the workspace) wins; then streaming
- * (thinking stage → thinking, any other stage → working); then
- * offline → sleeping; otherwise idle. */
+ * (thinking stage → thinking, generating/composing stages →
+ * writing, any other stage → working); then offline → sleeping;
+ * otherwise idle. */
 export function resolveAvatarState(input: {
   streaming: boolean;
   stage: string | null;
@@ -420,7 +431,11 @@ export function resolveAvatarState(input: {
   mood: CredonState | null;
 }): CredonState {
   if (input.mood) return input.mood;
-  if (input.streaming) return input.stage === "thinking" ? "thinking" : "working";
+  if (input.streaming) {
+    if (input.stage === "thinking") return "thinking";
+    if (input.stage === "generating" || input.stage === "composing") return "writing";
+    return "working";
+  }
   if (!input.online) return "sleeping";
   return "idle";
 }

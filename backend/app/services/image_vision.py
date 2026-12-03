@@ -45,7 +45,35 @@ from app.services.models import generate_sync
 # plus a short prompt always fits.
 GROQ_VISION_MODEL_DEFAULT = "qwen/qwen3.8-27b"
 GROQ_VISION_TIMEOUT_SEC = 60
-GROQ_VISION_MAX_TOKENS = 1024
+# A text-dense page (textbook photo, handwritten notes, a table) needs
+# room for a verbatim transcription: 1024 tokens was barely a paragraph
+# and, worse, qwen3.8-27b is a dual-mode thinking model — with no
+# reasoning_effort set it can spend the whole budget thinking and return
+# an empty description. 4096 still fits the free tier's 8K TPM cap
+# (2048 tokens for the image + 4096 output = 6144).
+GROQ_VISION_MAX_TOKENS = 4096
+
+# Prompt for reading a text-bearing image (photo of a textbook page,
+# handwritten notes, a table, a question paper). The model must
+# transcribe the words exactly — never paraphrase or summarise them —
+# and then describe the layout and how the text relates to the visuals
+# (which label belongs to which diagram part, which row a table value
+# sits in). The two fixed section markers let callers split the
+# verbatim transcription from the visual context.
+IMAGE_TRANSCRIPTION_PROMPT = (
+    "Read this image carefully and transcribe ALL visible text exactly, "
+    "word for word, including headings, paragraphs, table contents, "
+    "labels, captions and handwriting. Do not paraphrase, summarise or "
+    "skip any text. After the transcription, describe the layout and any "
+    "diagrams, tables or pictures, and explain how the text relates to "
+    "what is shown (for example which label belongs to which part of a "
+    "diagram, or which row of a table a value belongs to).\n\n"
+    "Reply in exactly two sections:\n"
+    "TRANSCRIPTION:\n"
+    "<the exact text, keeping the reading order and the table rows>\n\n"
+    "IMAGE CONTEXT:\n"
+    "<layout, diagrams, and how the text relates to the visuals>"
+)
 # Downscale so the base64 payload stays small and fast; 1568px on the
 # long side is plenty for reading text and describing a scene.
 _VISION_MAX_SIDE = 1568
@@ -130,6 +158,15 @@ def _describe_with_groq_vision(
     call was skipped or failed; ``warning`` explains why (empty on
     success). ``http_post`` is injectable so tests can pass a fake
     instead of doing network I/O.
+
+    ``reasoning_effort="none"`` puts qwen3.8-27b in instruct mode
+    (Groq model page: thinking is for complex reasoning/math/coding,
+    instruct is for efficient general dialogue). Reading text off an
+    image needs no thinking, and thinking tokens come out of the same
+    ``max_completion_tokens`` budget — with the old 1024-token budget a
+    text-dense image could burn it all on hidden reasoning and return
+    an empty description. ``temperature`` is low so the transcription
+    stays faithful instead of creative.
     """
     if not _groq_vision_enabled():
         return "", "Groq vision is disabled (CREDON_VISION_ENABLED=false)."
@@ -162,6 +199,8 @@ def _describe_with_groq_vision(
                     }
                 ],
                 "max_completion_tokens": GROQ_VISION_MAX_TOKENS,
+                "reasoning_effort": "none",
+                "temperature": 0.2,
                 "stream": False,
             },
             timeout=timeout,
@@ -230,7 +269,32 @@ def _describe_with_ollama(image_bytes: bytes, question: str) -> tuple[str, str]:
         return "", f"Vision model unavailable. Configure OLLAMA_VISION_MODEL with a local vision model. Detail: {str(exc)[:120]}"
 
 
-def describe_image_bytes(image_bytes: bytes, prompt: str = "", allow_synthesis: bool = True) -> dict[str, Any]:
+def _split_transcription(description: str) -> tuple[str, str]:
+    """Split a vision reply into ``(transcription, context)``.
+
+    The transcription prompt asks for ``TRANSCRIPTION:`` / ``IMAGE
+    CONTEXT:`` sections; when the model follows that, the verbatim text
+    and the visual description come back separately. When it does not
+    (older prompt, Ollama, synthesis fallback), the whole reply is the
+    context and the transcription is "" — callers must then treat the
+    description as context, never as quoted text from the image.
+    """
+    text = (description or "").strip()
+    if not text:
+        return "", ""
+    upper = text.upper()
+    t_marker = "TRANSCRIPTION:"
+    c_marker = "IMAGE CONTEXT:"
+    t_at = upper.find(t_marker)
+    c_at = upper.find(c_marker)
+    if t_at < 0 or c_at < 0 or c_at <= t_at:
+        return "", text
+    transcription = text[t_at + len(t_marker):c_at].strip()
+    context = text[c_at + len(c_marker):].strip()
+    return transcription, context
+
+
+def describe_image_bytes(image_bytes: bytes, prompt: str = "", allow_synthesis: bool = True, want_transcription: bool = False) -> dict[str, Any]:
     """Return OCR + optional visual description for an uploaded image.
 
     The function never fails hard: if no vision model is reachable, it
@@ -241,16 +305,25 @@ def describe_image_bytes(image_bytes: bytes, prompt: str = "", allow_synthesis: 
     With allow_synthesis=False the slow cloud/Brain synthesis fallback is
     skipped (used by the upload path, where a guessed description must not
     be stored as if it were the image's real content).
+
+    With want_transcription=True the model is asked to transcribe the
+    image's text verbatim first (``IMAGE_TRANSCRIPTION_PROMPT``) and the
+    result carries ``transcribed_text`` / ``image_context`` separately,
+    so the words on the page — not a paraphrase of them — reach the
+    answer. Use it for attached images and scanned pages.
     """
     facts = _image_facts(image_bytes)
     ocr_text = ocr_image_bytes(image_bytes)
     description = ""
     method = "ocr_only"
     warning = ""
-    question = prompt.strip() or (
-        "Describe this image for a user. Identify visible objects, layout, text, style, mood, and any likely purpose. "
-        "If it is a comic/page/design, summarize panels and notable visual details."
-    )
+    if want_transcription and not prompt.strip():
+        question = IMAGE_TRANSCRIPTION_PROMPT
+    else:
+        question = prompt.strip() or (
+            "Describe this image for a user. Identify visible objects, layout, text, style, mood, and any likely purpose. "
+            "If it is a comic/page/design, summarize panels and notable visual details."
+        )
 
     # 1. Groq vision — the live path (same key as chat).
     description, warning = _describe_with_groq_vision(image_bytes, question)
@@ -285,8 +358,17 @@ def describe_image_bytes(image_bytes: bytes, prompt: str = "", allow_synthesis: 
         ])
         method = "ocr_synthesis"
 
+    transcribed_text, image_context = _split_transcription(description)
     return {
         "description": description,
+        # Verbatim text read off the image ("" when the model did not
+        # return a TRANSCRIPTION section — the description is then a
+        # summary, not quotable text, and callers must not present it
+        # as the image's words).
+        "transcribed_text": transcribed_text,
+        # Layout / diagrams / how the text relates to the visuals.
+        # Falls back to the whole description when no sections came back.
+        "image_context": image_context,
         "ocr_text": "" if _is_ocr_placeholder(ocr_text) else ocr_text,
         "method": method,
         "warning": warning,

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { AgentState, ScheduledJob, Source, WorkspaceFile } from "@/lib/api";
-import { API } from "@/lib/api";
+import { API, createScheduledJob, deleteScheduledJob, fetchScheduledJobs } from "@/lib/api";
 import { IconClock, IconX } from "./icons";
 import { AgentWorkspace } from "./agent-workspace";
 
@@ -68,13 +68,14 @@ function parseApprovalEvents(agent: AgentState): ApprovalEventData[] {
   return [...byId.values(), ...rest];
 }
 
-function ApprovalCards({ agent }: { agent: AgentState }) {
+function ApprovalCards({ agent, onRunApproved }: { agent: AgentState; onRunApproved?: (goal: string) => void }) {
   const events = parseApprovalEvents(agent);
   const [details, setDetails] = useState<Record<string, Record<string, unknown>>>({});
   const [decisions, setDecisions] = useState<Record<string, { status: string; note?: string }>>({});
   const [editing, setEditing] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState<string | null>(null);
+  const [resumed, setResumed] = useState<Record<string, boolean>>({});
   const fetchedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -108,7 +109,17 @@ function ApprovalCards({ agent }: { agent: AgentState }) {
         if (d?.approval) setDetails((prev) => ({ ...prev, [id]: d.approval }));
       } else {
         const d = await res.json().catch(() => null);
-        setDecisions((prev) => ({ ...prev, [id]: { status: "error", note: String(d?.detail || res.status) } }));
+        // 404 = the approval id is unknown to the engine. Approvals
+        // live in the backend's in-memory store, so a Render restart /
+        // redeploy between "plan shown" and "tap Approve" wipes them —
+        // the card must say so plainly instead of flashing a bare
+        // "unknown approval", and the fix is a re-send, not a retry
+        // of the same dead id.
+        const note =
+          res.status === 404
+            ? "that approval is gone — the engine restarted since the plan was shown. Send the goal again and a fresh card will appear"
+            : String(d?.detail || res.status);
+        setDecisions((prev) => ({ ...prev, [id]: { status: "error", note } }));
       }
     } catch {
       setDecisions((prev) => ({ ...prev, [id]: { status: "error", note: "Could not reach the Credon engine" } }));
@@ -235,15 +246,37 @@ function ApprovalCards({ agent }: { agent: AgentState }) {
               </p>
             )}
             {decided ? (
-              <p className="mt-2.5 text-[12.5px] font-medium" style={{ color: decided === "approved" ? "rgba(74,222,128,0.9)" : decided === "rejected" ? "rgba(248,113,113,0.9)" : "var(--text-dim)" }}>
-                {decided === "approved"
-                  ? "Approved — send the goal again and Credon will run it."
-                  : decided === "rejected"
-                    ? "Cancelled — nothing was sent or run."
-                    : decided === "expired"
-                      ? "This approval expired — send the goal again to ask for a fresh one."
-                      : `Approval ${decided}${local?.note ? `: ${local.note}` : ""}.`}
-              </p>
+              <>
+                <p className="mt-2.5 text-[12.5px] font-medium" style={{ color: decided === "approved" ? "rgba(74,222,128,0.9)" : decided === "rejected" ? "rgba(248,113,113,0.9)" : "var(--text-dim)" }}>
+                  {decided === "approved"
+                    ? "Approved — Credon will run it now."
+                    : decided === "rejected"
+                      ? "Cancelled — nothing was sent or run."
+                      : decided === "expired"
+                        ? "This approval expired — send the goal again to ask for a fresh one."
+                        : `Approval ${decided}${local?.note ? `: ${local.note}` : ""}.`}
+                </p>
+                {/* One-tap resume (round-4 final sweep): after approving
+                 * a plan the user used to have to re-type/re-send the
+                 * goal by hand. "Run it now" re-sends the same goal in
+                 * agent mode, which consumes the stored approval and
+                 * executes — no second card, no duplicate run. Only
+                 * plan approvals carry the goal in their payload. */}
+                {decided === "approved" && isPlan && typeof payload.goal === "string" && payload.goal && onRunApproved && (
+                  <button
+                    onClick={() => {
+                      if (resumed[key]) return;
+                      setResumed((prev) => ({ ...prev, [key]: true }));
+                      onRunApproved(payload.goal as string);
+                    }}
+                    disabled={!!resumed[key]}
+                    className="mt-2.5 flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12.5px] font-medium text-white disabled:opacity-50"
+                    style={{ background: "var(--accent)" }}
+                  >
+                    {resumed[key] ? "Running…" : "▶ Run it now"}
+                  </button>
+                )}
+              </>
             ) : (
               <div className="mt-2.5 flex flex-wrap gap-2">
                 {isEditing ? (
@@ -324,6 +357,8 @@ export function AgentPanel({
   reportText = "",
   sources = [],
   onSchedule,
+  onPreviewFile,
+  onRunApproved,
 }: {
   agent: AgentState;
   streaming: boolean;
@@ -335,6 +370,10 @@ export function AgentPanel({
    * message.sources at the mount point to enable it. */
   sources?: Source[];
   onSchedule?: () => void;
+  /** Open a built HTML file (game / tool) in the preview modal. */
+  onPreviewFile?: (file: WorkspaceFile) => void;
+  /** Re-send an approved plan's goal in agent mode (one-tap resume). */
+  onRunApproved?: (goal: string) => void;
 }) {
   if (!agent) return null;
   return (
@@ -342,7 +381,7 @@ export function AgentPanel({
       {/* Approval cards sit above the workspace so an ASK is never
         buried under a tab. They render only when the run emitted a
         tool event for one. */}
-      <ApprovalCards agent={agent} />
+      <ApprovalCards agent={agent} onRunApproved={onRunApproved} />
       <AgentWorkspace
         agent={agent}
         streaming={streaming}
@@ -350,6 +389,7 @@ export function AgentPanel({
         sources={sources}
         reportText={reportText}
         onSchedule={onSchedule}
+        onPreviewFile={onPreviewFile}
       />
     </>
   );
@@ -369,37 +409,72 @@ export function ScheduleDialog({
   userId: string;
   onNotify: (msg: string) => void;
 }) {
-  const [when, setWhen] = useState("");
+  /* ── date + time as TWO inputs, not one datetime-local ────────
+     Live failure (3 Dec desktop test): the single datetime-local
+     field never produced a value — picking a date left the time
+     segments blank ("12/dd/0004, --:-- --"), the input's value stayed
+     empty, and Schedule stayed disabled forever, with no clue why.
+     A datetime-local only yields a value once BOTH date and time are
+     set, and nothing in the UI said so. Separate date + time inputs
+     fix that: the date picker only has to pick a date, the time
+     defaults to 09:00 (editable), the button enables as soon as the
+     date is valid, and the exact run time is previewed in plain text
+     before the user taps Schedule. */
+  const [date, setDate] = useState("");
+  const [time, setTime] = useState("09:00");
+  const [whenError, setWhenError] = useState("");
+  // Today, as the earliest pickable date (yyyy-mm-dd, local time).
+  const todayStr = (() => {
+    const d = new Date();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${d.getFullYear()}-${m}-${day}`;
+  })();
+
+  /** Combine the two fields into a Date, or null when unusable. */
+  function parseWhen(): Date | null {
+    if (!date) return null;
+    const parsed = new Date(`${date}T${time || "09:00"}:00`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  const parsedWhen = parseWhen();
+  const whenValid = parsedWhen !== null && parsedWhen.getTime() > Date.now();
   const [repeat, setRepeat] = useState<"once" | "daily">("once");
   const [jobs, setJobs] = useState<ScheduledJob[]>([]);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !userId) return;
-    const base = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
-    fetch(`${base}/api/v1/schedule/${userId}`)
-      .then((r) => r.json())
-      .then((d) => setJobs(d.jobs || []))
-      .catch(() => {});
+    // Scheduled jobs go through the probed live backend (api.ts) — the
+    // old direct fetch used NEXT_PUBLIC_API_BASE || localhost:8000,
+    // which is localhost on the production phone build.
+    void fetchScheduledJobs(userId).then(setJobs);
   }, [open, userId]);
 
   if (!open) return null;
 
   async function schedule() {
-    if (!when || !goal.trim()) return;
+    if (!goal.trim()) return;
+    const runAt = parseWhen();
+    if (!runAt) {
+      setWhenError("Pick a date first.");
+      return;
+    }
+    if (runAt.getTime() <= Date.now()) {
+      setWhenError("That time is in the past — pick a future date and time.");
+      return;
+    }
+    setWhenError("");
     setBusy(true);
-    const base = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
     try {
-      const res = await fetch(`${base}/api/v1/schedule`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: userId, goal, run_at: new Date(when).toISOString(), repeat }),
-      });
-      if (res.ok) {
+      const created = await createScheduledJob(userId, goal, runAt.toISOString(), repeat);
+      if (created) {
         onNotify("Scheduled — Credon will run it and notify you");
-        setWhen("");
-        const d = await fetch(`${base}/api/v1/schedule/${userId}`).then((r) => r.json());
-        setJobs(d.jobs || []);
+        setDate("");
+        setTime("09:00");
+        setJobs(await fetchScheduledJobs(userId));
+      } else {
+        onNotify("Could not reach the Credon engine to schedule");
       }
     } catch {
       onNotify("Could not reach the Credon engine to schedule");
@@ -429,18 +504,53 @@ export function ScheduleDialog({
           <div className="rounded-xl border px-3.5 py-2.5 text-[13px]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
             {goal.slice(0, 140)}
           </div>
-          <label className="block">
-            <span className="mb-1.5 block text-[12px] font-medium" style={{ color: "var(--text-dim)" }}>
-              Run at
-            </span>
-            <input
-              type="datetime-local"
-              value={when}
-              onChange={(e) => setWhen(e.target.value)}
-              className="h-11 w-full rounded-xl border px-3.5 text-[14px] outline-none"
-              style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
-            />
-          </label>
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block">
+              <span className="mb-1.5 block text-[12px] font-medium" style={{ color: "var(--text-dim)" }}>
+                Date
+              </span>
+              <input
+                type="date"
+                value={date}
+                min={todayStr}
+                onChange={(e) => {
+                  setDate(e.target.value);
+                  setWhenError("");
+                }}
+                className="h-11 w-full rounded-xl border px-3.5 text-[14px] outline-none"
+                style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-[12px] font-medium" style={{ color: "var(--text-dim)" }}>
+                Time
+              </span>
+              <input
+                type="time"
+                value={time}
+                onChange={(e) => {
+                  setTime(e.target.value);
+                  setWhenError("");
+                }}
+                className="h-11 w-full rounded-xl border px-3.5 text-[14px] outline-none"
+                style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text)" }}
+              />
+            </label>
+          </div>
+          {whenError ? (
+            <p className="text-[12.5px]" style={{ color: "rgba(248,113,113,0.9)" }}>
+              {whenError}
+            </p>
+          ) : parsedWhen ? (
+            <p className="text-[12.5px]" style={{ color: "var(--text-dim)" }}>
+              Runs {parsedWhen.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+              {whenValid ? "" : " — that time has already passed."}
+            </p>
+          ) : (
+            <p className="text-[12.5px]" style={{ color: "var(--text-faint)" }}>
+              Pick a date — time defaults to 9:00 AM.
+            </p>
+          )}
           <div className="flex gap-2">
             {(["once", "daily"] as const).map((r) => (
               <button
@@ -459,7 +569,7 @@ export function ScheduleDialog({
           </div>
           <button
             onClick={schedule}
-            disabled={busy || !when}
+            disabled={busy || !whenValid}
             className="h-11 w-full rounded-xl text-[14px] font-medium text-white transition-transform hover:-translate-y-px disabled:opacity-40"
             style={{ background: "var(--accent)" }}
           >
@@ -481,8 +591,7 @@ export function ScheduleDialog({
                     </span>
                     <button
                       onClick={async () => {
-                        const base = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
-                        await fetch(`${base}/api/v1/schedule/${job.id}`, { method: "DELETE" });
+                        await deleteScheduledJob(job.id);
                         setJobs((prev) => prev.filter((j) => j.id !== job.id));
                       }}
                       aria-label="Cancel job"
@@ -496,7 +605,7 @@ export function ScheduleDialog({
             </div>
           )}
           <p className="text-[11.5px]" style={{ color: "var(--text-faint)" }}>
-            Needs the Credon engine (backend) running — it executes due jobs on health checks.
+            Needs the Credon engine (backend) running — it checks for due jobs every minute while awake.
           </p>
         </div>
       </div>

@@ -5,16 +5,20 @@ import { API } from "@/lib/api";
 import { ModalShell } from "./shell";
 import { IconCheck, IconFile, IconX } from "@/components/chat/icons";
 
-type Ingested = { filename: string; ok: boolean };
+type Ingested = { filename: string; ok: boolean; text?: string };
 
 export function KnowledgeModal({
   open,
   onClose,
   userId,
+  onOpenDocument,
 }: {
   open: boolean;
   onClose: () => void;
   userId: string;
+  /** Open a library row's document in the canvas (ArtifactPanel),
+   * where Refine is available. Rows without readable text can't open. */
+  onOpenDocument?: (doc: { title: string; text: string }) => void;
 }) {
   const [mode, setMode] = useState<"upload" | "text">("upload");
   const [title, setTitle] = useState("");
@@ -37,7 +41,11 @@ export function KnowledgeModal({
         const endpoint = file.type.startsWith("image/") ? "/api/v1/ingest/image" : "/api/v1/ingest/pdf";
         const response = await fetch(`${API}${endpoint}`, { method: "POST", body: form });
         const data = await response.json();
-        setIngested((prev) => [...prev, { filename: file.name, ok: response.ok && data.ok }]);
+        // Keep the readable text with the row so tapping it can open
+        // the document in the canvas (Refine). Images return it as
+        // vision_text; PDFs as text (ocr_text for scanned ones).
+        const readText = String(data.vision_text || data.text || data.ocr_text || "");
+        setIngested((prev) => [...prev, { filename: file.name, ok: response.ok && data.ok, text: readText || undefined }]);
         if (!response.ok || !data.ok) {
           setResult(data.warning || `Failed to read ${file.name}`);
         }
@@ -68,7 +76,7 @@ export function KnowledgeModal({
       });
       const data = await response.json();
       if (response.ok && data.ok) {
-        setIngested((prev) => [...prev, { filename: title.trim() || "Untitled note", ok: true }]);
+        setIngested((prev) => [...prev, { filename: title.trim() || "Untitled note", ok: true, text }]);
         setTitle("");
         setText("");
       } else {
@@ -170,15 +178,38 @@ export function KnowledgeModal({
 
       {ingested.length > 0 && (
         <ul className="mt-4 space-y-1">
-          {ingested.map((item, i) => (
-            <li key={`${item.filename}-${i}`} className="anim-fade-up flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px]" style={{ borderColor: "var(--border)" }}>
-              <span style={{ color: item.ok ? "var(--ok)" : "var(--err)" }}>{item.ok ? <IconCheck size={14} /> : <IconX size={14} />}</span>
-              <span className="min-w-0 flex-1 truncate">{item.filename}</span>
-              <span className="text-[11.5px]" style={{ color: item.ok ? "var(--ok)" : "var(--text-faint)" }}>
-                {item.ok ? "indexed" : "failed"}
-              </span>
-            </li>
-          ))}
+          {ingested.map((item, i) => {
+            // Rows with readable text open the document in the canvas
+            // (Refine lives there); rows without text stay plain —
+            // previously every row was a dead <li> (round-4 live test).
+            const openable = Boolean(item.ok && item.text && onOpenDocument);
+            const row = (
+              <>
+                <span style={{ color: item.ok ? "var(--ok)" : "var(--err)" }}>{item.ok ? <IconCheck size={14} /> : <IconX size={14} />}</span>
+                <span className="min-w-0 flex-1 truncate">{item.filename}</span>
+                <span className="text-[11.5px]" style={{ color: item.ok ? "var(--ok)" : "var(--text-faint)" }}>
+                  {item.ok ? (openable ? "tap to open" : "indexed") : "failed"}
+                </span>
+              </>
+            );
+            return openable ? (
+              <li key={`${item.filename}-${i}`}>
+                <button
+                  type="button"
+                  onClick={() => onOpenDocument!({ title: item.filename, text: item.text! })}
+                  title="Open in workspace to refine"
+                  className="anim-fade-up flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-[13px] transition-colors hover:border-[var(--border-strong)]"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  {row}
+                </button>
+              </li>
+            ) : (
+              <li key={`${item.filename}-${i}`} className="anim-fade-up flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px]" style={{ borderColor: "var(--border)" }}>
+                {row}
+              </li>
+            );
+          })}
         </ul>
       )}
 

@@ -297,6 +297,109 @@ def decide_plan(step_count: int, has_approved_approval: bool = False) -> Decisio
 
 
 # ── Layer 1: deterministic router (0 tokens) ───────────────────────
+# ── Web-search auto-decision (round 4, Track 1) ───────────────────
+# Credon no longer has a user-facing web-search toggle: the backend
+# decides per question whether the web is needed. The rules are
+# deliberately conservative — a wrong "search" used to inject the
+# user's own name into the query (see chat.py `_with_user_profile`)
+# and return same-name strangers' LinkedIn profiles as "sources" for
+# a study plan. Search only when the question needs fresh or external
+# facts, or the user explicitly asks for a web search; everything else
+# is answered from Credon's own knowledge / the attached document.
+# The relevance filter in chat.py is the backstop when search does run.
+
+_EXPLICIT_WEB_RE = re.compile(
+    r"\b(search the web|search online|search the internet|look (?:it|this|that) up"
+    r"|google (?:it|this|that|for)|check (?:online|the web|the internet)"
+    r"|browse the web|with (?:live )?sources|give (?:me )?sources)\b", re.I)
+
+_FRESH_FACT_RE = re.compile(
+    r"\b(latest|recent|current|news|today|tonight|this week|price|prices|cost of"
+    r"|stock price|announced?|launched?|released?|update[sd]?|happening"
+    r"|score|election|weather|202[456]\b|what happened)\b", re.I)
+
+# Head-to-head comparisons of named things ("You vs opus 5.5",
+# "opus 4.5 vs gpt 5.1") need external facts: answering from memory
+# is exactly how invented benchmark scores ("GPT-6.2 Astra", 57.8)
+# got streamed live in round 3. A comparison is never a stable
+# knowledge question.
+_COMPARE_RE = re.compile(
+    r"\b(vs\.?|versus|compare[sd]?|comparison|better than"
+    r"|difference between|differences between)\b", re.I)
+
+_ABOUT_ME_RES = [
+    # Questions about the user's OWN subjects / expertise / profile.
+    # These must be answered ONLY from the user's saved profile and
+    # memory — never from web results about same-name strangers
+    # (a "Swapnil Shinde" LinkedIn profile is not this user).
+    re.compile(r"\bmy (subject|subjects|expertise|skills?|profile|career|work|job|studies|background|speciali[sz]ation|field|domain)\b", re.I),
+    re.compile(r"\babout (my|me)\b", re.I),
+    re.compile(r"\btalk(?:ing)? about my\b", re.I),
+    re.compile(r"\bmy (area|field) of\b", re.I),
+    re.compile(r"\bwho am i\b|\bwhat is my name\b|\bmy name\b|\bmy college\b|\bwhich college\b", re.I),
+    re.compile(r"\bwhere do i live\b|\bwhere am i from\b|\bmy city\b|\bmy hometown\b", re.I),
+    re.compile(r"\bremember me\b|\bwhat did i tell you about\b", re.I),
+    re.compile(r"\bwhat (?:do i|am i) (?:do|studying|working on)\b", re.I),
+]
+
+_GREETING_RE = re.compile(
+    r"^(hi+|hello+|hey+|hii+|good (morning|afternoon|evening|night)|thanks?|thank you|bye|ok|okay|yo+|sup)\b[.!?]*$",
+    re.I)
+_ARITHMETIC_RE = re.compile(r"^[\d\s\+\-\*/\(\)\.]+$")
+
+
+def is_about_me_query(query: str) -> bool:
+    """True when the question asks about the user themself — their
+    subjects, expertise, skills, profile, career, name, college, or
+    background. Such questions must be answered ONLY from the user's
+    own saved profile/memory, never from web search results."""
+    q = (query or "").strip().lower()
+    if not q:
+        return False
+    return any(rx.search(q) for rx in _ABOUT_ME_RES)
+
+
+def should_search_web(query: str, *, has_pdf: bool = False,
+                      has_attachment: bool = False) -> tuple[bool, str]:
+    """Decide whether this question needs a web search.
+
+    Returns (search?, reason). An explicit "search the web" in the
+    question text always searches — that is the only user override
+    left now the toggle is gone. Personal / about-me questions,
+    greetings, arithmetic, exam prep and PDF questions never search:
+    exam plans and practice questions come from knowledge, PDF
+    questions from the attached file, and personal questions from the
+    user's own saved profile. Research reports and questions about
+    fresh/external facts (news, prices, "latest", a year) do search.
+    Everything else is answered from knowledge, with no sources
+    section — a study plan needs no web sources at all.
+    """
+    q = (query or "").strip()
+    low = q.lower()
+    if _EXPLICIT_WEB_RE.search(low):
+        return True, "explicit_web_request"
+    if is_about_me_query(q):
+        return False, "about_me_uses_saved_profile_only"
+    if _GREETING_RE.search(low) or _ARITHMETIC_RE.match(
+        re.sub(r"^(what is|calculate|compute|solve|equals?)\b", "", low).strip()
+    ):
+        return False, "greeting_or_arithmetic_needs_no_search"
+    if has_pdf or has_attachment:
+        return False, "attached_document_grounds_answer"
+    route = route_goal(q, has_pdf=has_pdf)
+    if route.intent in {"exam_prep", "pdf_qa", "build_tool",
+                        "send_share", "submit_pay"}:
+        return False, f"intent_{route.intent}_needs_no_search"
+    if route.intent == "research_report":
+        return True, "research_report_needs_sources"
+    if _COMPARE_RE.search(low):
+        return True, "head_to_head_comparison_needs_external_facts"
+    if _FRESH_FACT_RE.search(low):
+        return True, "needs_fresh_or_external_facts"
+    return False, "knowledge_question_needs_no_search"
+
+
+# ── Layer 1: deterministic router (0 tokens) ───────────────────────
 _SEND_RE = re.compile(
     r"\b(send|share|email|forward|message|dm|post|publish)\b.{0,60}\bto\b"
     r"|\bsend\b|\bshare\b|\bpublish\b|\bpost this\b", re.I)
