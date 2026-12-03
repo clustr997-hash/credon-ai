@@ -399,10 +399,12 @@ export function ChatMessage({
   const [rate, setRateState] = useState(() => getRate());
 
   // Any stop (second tap, new message, new read) clears this button.
-  // Only ever clears here — the button sets itself true on tap — so a
-  // read started from another message can't light this one up.
+  // Scoped to this message's id: a read started from another message
+  // must not light this one up, and a global stop (no id) clears all.
   useEffect(
-    () => onSpeakingChange((s) => { if (!s) setSpeaking(false); }),
+    () => onSpeakingChange((s, id) => {
+      setSpeaking(s && (!id || id === String(message.timestamp)));
+    }),
     []
   );
   const [editing, setEditing] = useState(false);

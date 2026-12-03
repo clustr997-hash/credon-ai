@@ -20,5 +20,8 @@ mode: agent
    one approval tap on the plan card first (the run_code step is
    approval-gated): the first run ends at the approval card, so tell
    the user to approve once and send the goal again to see the run report.
+   If the tests were NOT actually run, say exactly "Not executed — tests
+   only, run them yourself" and never show sample, example, or invented
+   pass/fail output — only counts from a run that really happened.
 4. Needs a working model to write and run the tests. If no model is live,
    say so honestly instead of faking test files or a run report.

@@ -583,7 +583,7 @@ def _judge_with_rules(question: str, intent: str, answers: list[dict[str, str]])
     return {
         "judging_mode": "rules",
         "judging_note": (
-            "Judged by Credon's rules today — no working model is available, so a model "
+            "No working model is available, so a model "
             "could not read the answers in depth. Scores measure wording, not truth: "
             "intent coverage, structure, sources and length. A factually wrong answer "
             "that uses the right words can score as high as a right one — the score is "
@@ -661,7 +661,7 @@ def _judge_with_model(question: str, intent: str, answers: list[dict[str, str]])
     return {
         "judging_mode": "model",
         "judging_note": (
-            "Judged by a working model: each answer was read for meaning against the intent, "
+            "Each answer was read for meaning against the intent, "
             "not just wording. Scores are the model's judgement, checked against the rubric."
         ),
         "question": question,

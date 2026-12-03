@@ -116,6 +116,23 @@ export function Composer({
     setPlusOpen(false);
   }, [streaming]);
 
+  /* Escape closes the + menu / prompt library even when focus is NOT in
+   * the textarea — after tapping "+", focus sits on that button, so the
+   * textarea's own Escape handler never fires (bug-hunt #11: Escape did
+   * nothing and the open menu blocked the page). The textarea handler
+   * below stays as a second path; both are idempotent. */
+  useEffect(() => {
+    if (!plusOpen && !promptLibOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPlusOpen(false);
+        setPromptLibOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [plusOpen, promptLibOpen]);
+
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -294,20 +311,28 @@ export function Composer({
             )}
           </div>
 
+          {/* sr-only, NOT `hidden`: a display:none file input ignores a
+            programmatic .click() in some browsers (notably iOS Safari),
+            so "Upload PDF" opened no picker at all (bug-hunt #11). A
+            1px clipped input stays clickable from the menu action. */}
           <input
             ref={fileInputRef}
             type="file"
-            hidden
             multiple
             accept="application/pdf,.pdf"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="sr-only"
             onChange={(e) => { onAttachFiles(e.target.files); e.target.value = ""; }}
           />
           <input
             ref={imageInputRef}
             type="file"
-            hidden
             multiple
             accept="image/*,.png,.jpg,.jpeg,.webp"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="sr-only"
             onChange={(e) => { onAttachFiles(e.target.files); e.target.value = ""; }}
           />
 

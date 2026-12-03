@@ -561,8 +561,22 @@ def find_learned_answer(query: str) -> dict[str, str] | None:
 
 # ── Math Engine ──────────────────────────────────────────────────
 
+_ARITHMETIC_RUN_RE = re.compile(r"\(?-?\d[\d\s+\-*/().^]*")
+
+
 def _try_math(query: str) -> str | None:
-    """Try to solve simple math expressions directly."""
+    """Try to solve simple math expressions directly.
+
+    Evaluates the FIRST arithmetic expression in the query, not the
+    whole query stripped of letters: the old whole-string strip broke
+    whenever anything else in the question carried a digit — "Answer
+    in 2 sentences" turned "2 + 2" into the unevaluatable "2 + 2 2",
+    and a profile block ("3rd year") did the same — so a trivial sum
+    fell through to the model and, when the model was down, to an
+    honest "couldn't verify" for a sum the Brain can do exactly.
+    Parenthesised expressions ("(2 + 3) * 4") evaluate whole: the
+    run starts at an opening paren when one precedes the first digit.
+    """
     # Clean up the query
     q = query.lower().strip()
 
@@ -570,15 +584,17 @@ def _try_math(query: str) -> str | None:
     if not _looks_math_query(q):
         return None
 
-    q = re.sub(r"(what is|calculate|solve|compute|evaluate)\s*", "", q)
-    q = re.sub(r"[?!.]$", "", q).strip()
-
-    # Try direct evaluation of simple expressions
-    # Only allow safe math characters
-    safe_expr = re.sub(r"[^0-9+\-*/().^ ]", "", q)
-    safe_expr = safe_expr.replace("^", "**")  # Convert ^ to Python power
-
-    if safe_expr and re.match(r"^[\d+\-*/().** ]+$", safe_expr):
+    for m in _ARITHMETIC_RUN_RE.finditer(q):
+        expr = m.group(0).strip().rstrip("+-*/^ .")
+        # Needs a real operation (not a lone number like a year or a
+        # page range) and balanced parens.
+        if not re.search(r"\d\s*[+\-*/^]\s*\d", expr):
+            continue
+        if expr.count("(") != expr.count(")"):
+            continue
+        safe_expr = expr.replace("^", "**")  # Convert ^ to Python power
+        if not re.match(r"^[\d+\-*/().** ]+$", safe_expr):
+            continue
         try:
             # Safe eval with only math builtins
             result = eval(safe_expr, {"__builtins__": {}}, {
@@ -597,7 +613,7 @@ def _try_math(query: str) -> str | None:
                     f"- Help with algebra or calculus"
                 )
         except Exception:
-            pass
+            continue
     return None
 
 
@@ -777,7 +793,17 @@ def credon_answer(
 
     q_terms = _key_terms(q_norm)
 
-    # 2. Multi-strategy knowledge matching with relevance guard.
+    # 2. Try math FIRST. A short arithmetic question ("What is 5 + 3?")
+    # fuzzy-matches unrelated canned entries when the knowledge-base
+    # match below runs first — it shares "what is" with "What is
+    # Python" closely enough to clear the 0.58 bar, so the user got a
+    # Python essay for a sum. Math is deterministic: it must win over
+    # a fuzzy canned answer, never lose to one.
+    math_answer = _try_math(query)
+    if math_answer:
+        return math_answer
+
+    # 3. Multi-strategy knowledge matching with relevance guard.
     # The hardcoded knowledge base is a handful of hand-written entries.
     # It may only answer short, near-exact questions. A long or factual
     # question must go to the real model (or an honest "couldn't verify"
@@ -816,11 +842,6 @@ def credon_answer(
     if best_match and best_score > 0.58:
         return best_match["answer"]
 
-    # 3. Try math
-    math_answer = _try_math(query)
-    if math_answer:
-        return math_answer
-
     # 4. Check learned Q&A with LOWER threshold
     learned = find_learned_answer(query)
     if learned:
@@ -849,6 +870,17 @@ _LANG_HINT_RES = (
     re.compile(r"Reply in natural Hinglish \(Hindi\+English in Latin script\)\.?"),
     re.compile(r"Reply only in English\.?"),
 )
+# The [USER_PROFILE] block the chat route prepends to the model query
+# (name, role, subjects, ...) is model context, never part of the
+# question. A fallback that reads it as question text breaks twice:
+# its length (>80 chars) defeats _is_deterministic_short, so "What is
+# 2 + 2?" never takes the deterministic math path; and digits in it
+# ("3rd year", an age) pollute _try_math's expression, so the sum
+# itself fails to evaluate. Strip it here, at the one choke point
+# every fallback shares (generation_v2 + models.py both call this).
+_PROFILE_BLOCK_RE = re.compile(
+    r"\[USER_PROFILE\].*?\[/USER_PROFILE\]", re.IGNORECASE | re.DOTALL
+)
 _SHAPED_MESSAGE_CUTS = (
     "--- Sources ---",
     "--- Internal Analysis ---",
@@ -867,11 +899,13 @@ def clean_fallback_query(text: str) -> str:
     q = _STYLE_INSTRUCTIONS_RE.sub("", q)
     for rx in _LANG_HINT_RES:
         q = rx.sub("", q)
+    q = _PROFILE_BLOCK_RE.sub(" ", q)
     for marker in _SHAPED_MESSAGE_CUTS:
         if marker in q:
             q = q.split(marker)[0]
     q = re.sub(r"^Question:\s*", "", q.strip())
     q = re.sub(r"^User follow-up:\s*", "", q.strip())
+    q = re.sub(r"^User request:\s*", "", q.strip())
     return re.sub(r"\s+", " ", q).strip()
 
 
@@ -1027,7 +1061,38 @@ _SEARCH_DROP_WORDS = _GENERIC_QUERY_WORDS | {
     "independent", "compare", "agree", "disagree", "cite", "claim",
     "verified", "answers", "weak", "topics", "plus", "key", "points",
     "across", "several",
+    # Backstop for instruction wrappers the clause strip below misses:
+    # a bare "sentence" can never be the subject of a factual question
+    # ("What is 2 + 2? Answer in one short sentence." shaped to
+    # "2 2 one sentence" and retrieved sentence-writing pages). A
+    # genuine "What is a sentence?" grammar question shapes to "" and
+    # falls back to the raw query, so this cannot strand it.
+    "sentence", "sentences",
 }
+
+
+# Instruction clauses that wrap a question but are never its subject.
+# Stripped as whole phrases BEFORE the word-drop runs, so "answer in
+# one short sentence" cannot leave "one sentence" behind for the
+# search engine to latch onto (Bug 9: 7 sources about writing
+# sentences for "What is 2 + 2? Answer in one short sentence.").
+_INSTRUCTION_CLAUSE_RES = (
+    re.compile(
+        r"\b(?:answer|reply|respond|explain|describe|summari[sz]e)\s+in\s+"
+        r"(?:one|two|three|a|a few|\d+)\s+(?:short\s+|brief\s+|simple\s+)?"
+        r"(?:sentences?|words?|lines?|paragraphs?|points?|bullets?)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\bin\s+(?:one|two|three|a|a few|\d+)\s+(?:short\s+|brief\s+|simple\s+)?"
+        r"(?:sentences?|words?|lines?|paragraphs?)\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:answer\s+)?in\s+(?:short|brief|detail)\b", re.I),
+    re.compile(r"\bexplain\s+in\s+simple\s+words\b", re.I),
+    re.compile(r"\bwith\s+(?:live\s+)?sources\b", re.I),
+    re.compile(r"\b(?:give|show|provide)(?:\s+me)?\s+(?:sources|references|citations?)\b", re.I),
+)
 
 
 def subject_search_query(query: str) -> str:
@@ -1044,6 +1109,8 @@ def subject_search_query(query: str) -> str:
     # generic "learning" search returns plenty. Protect the bigram
     # with a placeholder while dropping, then restore it.
     q = query or ""
+    for rx in _INSTRUCTION_CLAUSE_RES:
+        q = rx.sub(" ", q)
     q = re.sub(r"deep learning", "deeplearning", q, flags=re.I)
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-']*", q)
     kept = [w for w in words if w.lower() not in _SEARCH_DROP_WORDS]
@@ -1549,6 +1616,31 @@ def _usable_answer_sentence(sentence: str, source: dict[str, Any], query: str) -
     return True
 
 
+def _is_user_document_source(source: dict[str, Any]) -> bool:
+    """True for the user's own file as a source: the attached document
+    (no URL — there is nothing to link to) or a saved knowledge entry
+    (credon:// URL). Either way the answer came from the user's own
+    material, not the web — the disclaimer must say so, and the
+    Sources list renders it without a link."""
+    url = str(source.get("url") or "").strip()
+    if not url:
+        return True
+    if url.startswith("credon://"):
+        return True
+    return str(source.get("title") or "").strip().lower() == "attached document"
+
+
+def _source_citation(source: dict[str, Any]) -> str:
+    """One Sources-list line. Web sources link; the attached document
+    has no URL, so it renders as a plain label — never as a broken
+    `[Attached document]()` link."""
+    title = _source_display_title(source)
+    url = str(source.get("url") or "").strip()
+    if not url:
+        return f"- {title}"
+    return f"- [{title}]({url})"
+
+
 def _coherent_points(
     query: str,
     sources: list[dict[str, Any]],
@@ -1577,7 +1669,21 @@ def _coherent_points(
         if _is_junk_source(s):
             continue
         snippet = (s.get("snippet") or "").strip()
-        if not snippet or not str(s.get("url") or "").strip():
+        if not snippet:
+            continue
+        # A source with no URL is usable ONLY when it positively
+        # identifies as the user's own material (the attached document:
+        # source_type "knowledge" / title "Attached document"). Web
+        # results without a URL cannot be cited or opened, so they
+        # still do not count. The old blanket no-URL skip dropped the
+        # document entirely, so no-model synthesis could never ground
+        # on the file the user attached — and then labelled the
+        # web-only answer "from web sources only" as if the document
+        # had never been there.
+        if not str(s.get("url") or "").strip() and (
+            str(s.get("source_type") or "") != "knowledge"
+            and str(s.get("title") or "").strip().lower() != "attached document"
+        ):
             continue
         scored.append((_source_relevance(query, s), s))
     if not scored:
@@ -1741,9 +1847,7 @@ def _answer_from_sources_improved(
     supporting = points["supporting"]
     used = points["used"]
     support_text = "\n".join(f"- {p}" for p in supporting)
-    sources_block = "\n".join(
-        f"- [{_source_display_title(s)}]({s['url']})" for s in used[:3]
-    )
+    sources_block = "\n".join(_source_citation(s) for s in used[:3])
     freshness_note = ""
     if points["has_stats"]:
         freshness_note = (
@@ -1757,14 +1861,36 @@ def _answer_from_sources_improved(
     )
     # Thin synthesis (one source, or a meaning had to be set aside) is
     # low-confidence by construction: say so in the answer text, not
-    # just in a metadata field.
+    # just in a metadata field. The note must name where the answer
+    # ACTUALLY came from: the old text always said "web sources only",
+    # even when the answer was grounded on the user's attached
+    # document — because the document was dropped before synthesis
+    # (see _coherent_points) and the note never looked at `used`.
     disclaimer = ""
     if len(used) < 2 or points["ambiguity_note"]:
-        disclaimer = (
-            "\n\n_Note: this is put together from web sources only — no model is available right now — so please check the source links before relying on it._"
-            if target_language != "hinglish"
-            else "\n\n_Note: yeh jawab sirf web sources se banaya gaya hai — abhi koi model available nahi hai — isliye source links ko check kar lena._"
+        used_doc = any(_is_user_document_source(s) for s in used)
+        used_web = any(
+            str(s.get("url") or "").strip().startswith(("http://", "https://"))
+            for s in used
         )
+        if used_doc and not used_web:
+            disclaimer = (
+                "\n\n_Note: this is put together from your attached document — no model is available right now — so please check the document before relying on it._"
+                if target_language != "hinglish"
+                else "\n\n_Note: yeh jawab aapke attached document se banaya gaya hai — abhi koi model available nahi hai — isliye document ko check kar lena._"
+            )
+        elif used_doc and used_web:
+            disclaimer = (
+                "\n\n_Note: this is put together from your attached document and web sources — no model is available right now — so please check the sources before relying on it._"
+                if target_language != "hinglish"
+                else "\n\n_Note: yeh jawab aapke attached document aur web sources se banaya gaya hai — abhi koi model available nahi hai — isliye sources ko check kar lena._"
+            )
+        else:
+            disclaimer = (
+                "\n\n_Note: this is put together from web sources only — no model is available right now — so please check the source links before relying on it._"
+                if target_language != "hinglish"
+                else "\n\n_Note: yeh jawab sirf web sources se banaya gaya hai — abhi koi model available nahi hai — isliye source links ko check kar lena._"
+            )
 
     if target_language == "hinglish":
         return (

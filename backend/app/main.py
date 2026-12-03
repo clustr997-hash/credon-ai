@@ -490,7 +490,10 @@ def health_providers() -> dict[str, object]:
         "firestore": firestore_health(),
         "supabase": postgres_health(),
     }
-    ready_count = sum(1 for item in checks.values() if bool(item.get("ok")))
+    # Models only: search/storage checks are not model providers, and
+    # counting them here made /status read "1 of 6 responding (3 ready)".
+    _MODEL_KEYS = ("groq", "openrouter", "gemini", "deepseek", "cerebras", "ollama")
+    ready_count = sum(1 for key in _MODEL_KEYS if bool(checks.get(key, {}).get("ok")))
     return {
         "status": "ok",
         "runtime": {

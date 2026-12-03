@@ -729,3 +729,85 @@ def list_user_knowledge_snippets(user_id: str, limit: int = 6) -> list[str]:
                     break
 
     return snippets
+
+
+def list_user_documents(user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    """One row per saved document: id, title, full text, source type.
+    Chunks are grouped by document_id and joined in chunk order."""
+    docs: dict[str, dict[str, Any]] = {}
+
+    def _add(document_id: str, filename: str, chunk_index: int, text: str, source_type: str) -> None:
+        row = docs.setdefault(
+            document_id,
+            {"document_id": document_id, "title": filename or "Untitled", "source_type": source_type or "", "parts": {}},
+        )
+        row["parts"][int(chunk_index)] = text or ""
+
+    backend_mode = _knowledge_backend_mode()
+    if backend_mode in {"auto", "postgres"} and _postgres_ready() and psycopg is not None and dict_row is not None:
+        try:
+            pg = cast(Any, psycopg)
+            with pg.connect(_postgres_dsn(), connect_timeout=5) as conn:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(
+                        """select document_id, filename, chunk_index, text, source_type
+                           from public.knowledge_chunks where user_id = %s
+                           order by created_at desc, chunk_index asc limit %s""",
+                        (user_id, max(limit, 1) * 20),
+                    )
+                    for r in cur.fetchall():
+                        _add(str(r["document_id"]), str(r.get("filename") or ""), int(r.get("chunk_index") or 0), str(r.get("text") or ""), str(r.get("source_type") or ""))
+        except Exception:
+            pass
+    if not docs:
+        client = _firebase_client()
+        if client is not None and backend_mode in {"auto", "firestore"}:
+            try:
+                for snap in client.collection("users").document(user_id).collection("knowledge_chunks").stream():
+                    d = snap.to_dict() or {}
+                    _add(str(d.get("document_id") or ""), str(d.get("filename") or ""), int(d.get("chunk_index") or 0), str(d.get("text") or ""), str(d.get("source_type") or ""))
+            except Exception:
+                pass
+    if not docs:
+        with _STORE_LOCK:
+            for row in list(_LOCAL_CHUNKS):
+                if row.get("user_id") != user_id:
+                    continue
+                _add(str(row.get("document_id") or ""), str(row.get("filename") or ""), int(row.get("chunk_index") or 0), str(row.get("text") or ""), str(row.get("source_type") or ""))
+    out = []
+    for d in list(docs.values())[:limit]:
+        parts = [d["parts"][k] for k in sorted(d["parts"])]
+        out.append({"document_id": d["document_id"], "title": d["title"], "text": "\n".join(parts), "source_type": d["source_type"]})
+    return out
+
+
+def delete_user_document(user_id: str, document_id: str) -> bool:
+    """Delete every chunk of one document from all three stores.
+    Returns True when at least one chunk was removed anywhere."""
+    removed = False
+    if _postgres_ready() and psycopg is not None:
+        try:
+            pg = cast(Any, psycopg)
+            with pg.connect(_postgres_dsn(), connect_timeout=5) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("delete from public.knowledge_chunks where user_id = %s and document_id = %s", (user_id, document_id))
+                    removed = (cur.rowcount or 0) > 0 or removed
+                conn.commit()
+        except Exception:
+            pass
+    client = _firebase_client()
+    if client is not None:
+        try:
+            col = client.collection("users").document(user_id).collection("knowledge_chunks")
+            for snap in col.where("document_id", "==", document_id).stream():
+                snap.reference.delete()
+                removed = True
+        except Exception:
+            pass
+    with _STORE_LOCK:
+        before = len(_LOCAL_CHUNKS)
+        _LOCAL_CHUNKS[:] = [r for r in _LOCAL_CHUNKS if not (r.get("user_id") == user_id and r.get("document_id") == document_id)]
+        if len(_LOCAL_CHUNKS) != before:
+            removed = True
+            _persist_local()
+    return removed

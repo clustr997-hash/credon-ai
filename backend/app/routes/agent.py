@@ -1457,7 +1457,7 @@ def _make_exam_pdfs(
         return [], f"PDF generation failed: {exc}"
 
 
-_PLAN_PROMPT = """You are Credon Agent, an autonomous AI engineer and researcher working inside a sandbox workspace.
+_PLAN_PROMPT = """You are Credon Agent, an autonomous AI engineer and researcher working inside a workspace directory.
 
 Break the user's goal into at most {n} concrete executable steps. Each step is one kind:
 - "research": web search (include focused "search_query")
@@ -1590,19 +1590,31 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
     # Layer 1 router decides (0 tokens, no model today); Layer 2
     # classifier is the escape hatch for free-text intent the router
     # cannot decide. Hard gates (DENY / ASK) fire here, before planning.
-    def _done(answer: str) -> dict[str, Any]:
+    def _done(answer: str, paused: bool = False) -> dict[str, Any]:
+        # "paused" marks a run that stopped on the USER (approval /
+        # question), not a finished or failed run: the frontend needs
+        # it to tell a genuinely paused run apart from a completed
+        # one (round-4.1 follow-up). A paused run's steps are still
+        # pending by design — that must never read as a failure.
         return {
             "type": "done", "answer": answer, "sources": [], "files": [],
             "step_outcomes": [], "latency_ms": int((time.time() - started) * 1000),
+            "paused": paused,
             "metadata": {"routing": {"selected_route": "agent_run_v2"}, "agent": "credon-agent"},
         }
 
     def _restore_state(steps: list[dict[str, Any]], outcomes: list[dict[str, Any]],
-                       files: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                       files: list[dict[str, Any]] | None = None,
+                       tool_events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """AgentState-shaped dict (frontend lib/api.ts) so a reloaded
         chat can reopen the workspace: plan steps with their outcome,
         files changed. Terminal lines are not restored (they were live
-        stream output); the plan + steps + files are the record."""
+        stream output); the plan + steps + files are the record.
+        tool_events IS restored when given: a plan-approval card lives
+        only in the tool events, so without this a reload wiped the
+        Approve button while the approval itself was still valid
+        server-side — the user saw "approve it in the card above"
+        with no card, re-sent, and looped (round-4.1 bug 2)."""
         by_id = {o.get("id"): o for o in outcomes}
         restored_steps = []
         for s in steps:
@@ -1617,6 +1629,7 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
             "goal": req.goal,
             "steps": restored_steps,
             "activeTerminal": [],
+            "toolEvents": list(tool_events or []),
             "filesChanged": [f.get("path", "") for f in (files or [])],
         }
 
@@ -1686,12 +1699,17 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         approval = APPROVALS.create("send", payload)
         log_decision(route.intent, route.missing_slots, "policy:send",
                      "ask", outcome="approval_requested", tool="send")
-        yield _sse(tools.event("approval_required", "ask", _json.dumps(
+        send_event = tools.event("approval_required", "ask", _json.dumps(
             {"kind": "approval_required", "approval_id": approval.id,
-             "tool": "send", "summary": f"Send to {route.recipient}"})))
-        yield _sse(_done(
+             "tool": "send", "summary": f"Send to {route.recipient}"}))
+        yield _sse(send_event)
+        send_note = (
             f"Before I send anything to {route.recipient}, I need your approval — "
-            "check the approval card above. Nothing has been sent."))
+            "check the approval card above. Nothing has been sent.")
+        yield _sse(_done(send_note, paused=True))
+        # Persist the approval event with the turn, so the card
+        # survives a reload (same fix as the plan-approval path).
+        _persist_agent_turn(send_note, [], [], _restore_state([], [], [], [send_event]))
         return
     if route.intent == "exam_prep" and route.missing_slots:
         # §5.4(a): goal-ambiguous exam prep → ask once, with options,
@@ -1703,7 +1721,8 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
              "question": "Which exam are you preparing for?",
              "options": route.options})))
         yield _sse(_done("Before I build your study plan, tell me which exam "
-                         "and when it is — for example, 'Biology midterm on Friday'."))
+                         "and when it is — for example, 'Biology midterm on Friday'.",
+                         paused=True))
         return
 
     yield _sse({"type": "status", "stage": "planning", "message": f"{engine}: analyzing goal and drafting plan..."})
@@ -1721,26 +1740,59 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
     # execute. No per-step prompts. The approval binds to this goal in
     # this session; approving it lets the next run of the same goal
     # execute without asking again (single-use).
+    #
+    # Round-4.1 bug 2: the live run looped forever on this gate — the
+    # plan was shown, no Approve control was reachable, and re-sending
+    # printed the same "approve it once" note. Two causes, both fixed
+    # here: (a) consume() matches the EXACT goal text, so a re-typed
+    # goal never matched and minted a fresh card each time — fixed by
+    # the find_approved_plan fallback below, which only matches the
+    # same session's approved plan for the same (loosely matched)
+    # goal; (b) the approval card lived only in the live SSE tool
+    # events, so a reload wiped it while the approval was still valid
+    # server-side — fixed by persisting the plan_approval event with
+    # the turn (see _restore_state) so the card re-renders after
+    # reload. The gate itself stays: run_code / send keep their own
+    # exact-payload gates, so nothing else is loosened.
     if len(plan) > MAX_PLAN_STEPS_NO_APPROVAL:
         plan_payload = {"goal": req.goal, "user_id": req.user_id,
                         "session_id": req.session_id}
-        if not APPROVALS.consume("plan", plan_payload):
+        approved_plan = APPROVALS.consume("plan", plan_payload)
+        if approved_plan is None:
+            # Re-typed re-send (round-4.1 bug 2): the user re-types
+            # the goal instead of tapping "Run it now", and the text
+            # differs — different whitespace/case, or the skill's
+            # "Research report: " prefix dropped. Exact consume()
+            # then fails forever and mints a fresh card each time.
+            # find_approved_plan matches the same session's approved
+            # plan when the re-typed goal's words appear in order in
+            # the approved goal (word-subsequence, >= 3 words) — a
+            # wholly different goal in the same session does NOT
+            # consume it.
+            approved_plan = APPROVALS.find_approved_plan(
+                req.user_id, req.session_id, req.goal)
+            if approved_plan is not None:
+                APPROVALS.consume("plan", approved_plan.payload)
+        if approved_plan is None:
             approval = APPROVALS.create("plan", plan_payload)
             log_decision(route.intent, route.missing_slots,
                          f"plan:{len(plan)}_steps", "plan",
                          outcome="approval_requested", tool="plan")
-            yield _sse(tools.event("plan_approval", "ask", _json.dumps(
+            plan_event = tools.event("plan_approval", "ask", _json.dumps(
                 {"kind": "plan_approval", "approval_id": approval.id,
                  "tool": "plan",
                  "steps": [{"id": s["id"], "kind": s["kind"], "title": s["title"]}
-                           for s in plan]})))
+                           for s in plan]}))
+            yield _sse(plan_event)
             approval_note = (
-                f"This plan has {len(plan)} steps, so approve it once in the card above "
-                "and send the goal again — nothing has run yet.")
-            yield _sse(_done(approval_note))
-            # Persist the plan turn (steps pending) so the chat and the
-            # plan survive reload; the re-sent run executes from here.
-            _persist_agent_turn(approval_note, [], [], _restore_state(plan, []))
+                f"This plan has {len(plan)} steps, so tap “Approve plan” "
+                "in the card above, then “Run it now” — nothing has run yet.")
+            yield _sse(_done(approval_note, paused=True))
+            # Persist the plan turn (steps pending) AND the approval
+            # event, so the chat, the plan and the Approve card all
+            # survive reload; the resumed run executes from here.
+            _persist_agent_turn(approval_note, [], [],
+                                _restore_state(plan, [], [], [plan_event]))
             return
         log_decision(route.intent, route.missing_slots, "approval_consumed",
                      "act", outcome="plan_approved", tool="plan")
@@ -1822,7 +1874,10 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
 
         elif step["kind"] == "code":
             code = step.get("python_code") or ""
-            terminal.append("$ credon run python --sandboxed")
+            # Honest terminal label (round-4.1 bug 3): code runs in a
+            # plain subprocess with a timeout after approval — there is
+            # no locked-down sandbox, so never print "--sandboxed".
+            terminal.append("$ credon run python --approved-only")
             if _is_exam_prep(req.goal) and "file" in (step.get("title") or "").lower():
                 # Exam-prep write-files step: the PDFs are generated from the
                 # structured cheat-sheet/quiz after the final answer, so there
@@ -1908,7 +1963,7 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                             yield _sse(tools.event("approval_required", "ask", _json.dumps(
                                 {"kind": "approval_required", "approval_id": ap.id,
                                  "tool": "run_code",
-                                 "summary": "Run this code in the sandbox",
+                                 "summary": "Run this code once, with a timeout",
                                  "preview": preview[:1500]})))
                             missing = ("Waiting for approval to run this code — "
                                        "preview shown above, nothing executed.")
@@ -2002,6 +2057,23 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
                 "Write a focused analysis for this sub-task. Specific, concise, max 250 words."
             )
             analysis = generate_agent_sync([{"role": "user", "content": synth_prompt}])
+            if _is_agent_failure(analysis):
+                # One retry with a shorter prompt before giving up: the
+                # live 3 Dec run showed this step failing once (transient
+                # model miss) while the final writer succeeded, so the
+                # panel said step 2 ✕ "Empty — model returned no usable
+                # analysis" under a complete review (round-4.1 bug 5).
+                # A single transient miss must not leave a permanent
+                # red ✕ under a finished answer. If the retry also
+                # fails, the step stays honestly empty — and the final
+                # writer will almost certainly fail too, so the run
+                # reports a real failure instead of a contradiction.
+                analysis = generate_agent_sync([{"role": "user", "content": (
+                    f"Goal: {req.goal}\nSub-task: {step['title']} — "
+                    f"{step['detail'] or step['title']}\n\n"
+                    "Write a focused analysis for this sub-task. "
+                    "Specific, concise, max 250 words."
+                )}])
             if _is_agent_failure(analysis):
                 # Do not collect the fallback text as if it were analysis —
                 # it would pollute the final prompt with a work-log echo.
@@ -2117,6 +2189,10 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
         "files": created_files,
         "step_outcomes": step_outcomes,
         "latency_ms": int((time.time() - started) * 1000),
+        # A completed run is explicitly NOT paused (round-4.1
+        # follow-up): the frontend distinguishes paused from
+        # finished/failed on this field.
+        "paused": False,
         "metadata": {"routing": {"selected_route": "agent_run_v2"}, "agent": "credon-agent"},
     })
     # Persist the completed turn (answer + files + workspace state) so

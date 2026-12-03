@@ -40,10 +40,12 @@ def _score_response(
     sources: list[dict[str, Any]] | None = None,
 ) -> float:
     """Score a model response for quality on a 0-1 scale."""
-    if not response or len(response.strip()) < 20:
+    if not response or not re.search(r"[A-Za-z0-9]", response.strip()):
         return 0.0
 
-    score = 0.0
+    score = 0.05  # any non-degenerate answer has some content — a
+    # correct short answer ("2 + 2 = 4.") must never score exactly
+    # like an empty one, or a future caller could refuse it as unusable.
     text = response.strip()
     words = len(text.split())
 
@@ -112,18 +114,22 @@ def _post_evaluate(
     sources: list[dict[str, Any]] | None = None,
 ) -> tuple[str, bool]:
     """Post-evaluate answer for coherence.  Returns (answer, is_ok)."""
-    if not answer or len(answer.strip()) < 10:
+    if not answer or not re.search(r"[A-Za-z0-9]", answer.strip()):
         return answer, False
 
     # Check query-answer alignment
     q_words = set(re.findall(r"\w{3,}", query.lower()))
     a_words = set(re.findall(r"\w{3,}", answer.lower()))
 
-    if q_words and len(q_words) >= 3 and not (q_words & a_words):
+    # A short numeric answer ("2 + 2 = 4.") legitimately shares no
+    # 3-letter words with the question — don't fail it as unrelated.
+    _is_short_numeric = len(answer.strip()) < 30 and bool(re.search(r"\d", answer))
+    if q_words and len(q_words) >= 3 and not (q_words & a_words) and not _is_short_numeric:
         return answer, False  # Completely unrelated
 
-    # Too short for a complex query
-    if len(answer.strip()) < 30 and len(query.split()) > 8:
+    # Too short for a complex query — unless it is a short numeric
+    # answer (a computed result, date or count), which is complete.
+    if len(answer.strip()) < 30 and len(query.split()) > 8 and not _is_short_numeric:
         return answer, False
 
     return answer, True
@@ -172,8 +178,8 @@ def orchestrate_sync(
     """Sequential provider fallback: try candidates in priority order.
 
     Candidates come from cloud_retry_candidates (DeepSeek first, then
-    Groq, then Gemini). The first candidate that returns a non-empty
-    answer (>20 chars) passing _post_evaluate wins — later providers are
+    Groq, then Gemini). The first candidate that returns a non-degenerate
+    answer passing _post_evaluate wins — later providers are
     never called, so a healthy primary costs nothing on the fallbacks.
     Each attempt gets whatever is left of the ~30s overall budget.
     If no candidate yields a usable answer, falls back to single-model
@@ -207,7 +213,7 @@ def orchestrate_sync(
         except Exception as exc:
             print(f"[Credon] Sequential fallback: {model_id} raised {exc}")
             continue
-        if not text or len(text.strip()) <= 20:
+        if not text or not re.search(r"[A-Za-z0-9]", text.strip()):
             print(f"[Credon] Sequential fallback: {model_id} returned no usable text")
             continue
         text, is_ok = _post_evaluate(query, text, sources)

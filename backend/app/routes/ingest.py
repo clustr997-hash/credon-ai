@@ -6,7 +6,12 @@ from uuid import uuid4
 from fastapi import APIRouter, File, Form, UploadFile
 from pydantic import BaseModel
 
-from app.services.knowledge_store import ingest_knowledge_text, detect_query_subject
+from app.services.knowledge_store import (
+    delete_user_document,
+    ingest_knowledge_text,
+    detect_query_subject,
+    list_user_documents,
+)
 from app.services import ocr as ocr_client
 from app.services.ocr_ingest import extract_text_from_pdf_bytes, ocr_image_bytes
 from app.services.image_vision import describe_image_bytes
@@ -478,6 +483,20 @@ async def ingest_bulk(body: BulkTextIngestRequest) -> IngestResponse:
         "total_stored_chunks": total_stored,
         "results": results,
     }
+
+
+@router.get("/ingest/documents/{user_id}")
+def list_documents(user_id: str) -> dict[str, Any]:
+    """Saved Knowledge library entries for the modal (title + full text)."""
+    return {"ok": True, "documents": list_user_documents(user_id)}
+
+
+@router.delete("/ingest/document/{document_id}")
+def delete_document(document_id: str, user_id: str) -> dict[str, Any]:
+    """Delete one saved entry (all its chunks). Irreversible — the
+    frontend confirms before calling this."""
+    deleted = delete_user_document(user_id, document_id)
+    return {"ok": True, "deleted": deleted}
 
 
 @router.post("/ingest/pdf-academic")

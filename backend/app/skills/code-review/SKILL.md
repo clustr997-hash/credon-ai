@@ -17,5 +17,8 @@ mode: agent
    handling) separately from style nits.
 4. If the code is fine, say so and name the one or two things worth
    improving — never invent bugs to fill a list.
-5. Needs a working model to read the code. If no model is live, say so
+5. Review only — the code was not run. Never include a sample run
+   report, sample output, or pass/fail counts: there was no execution
+   to report, and invented output reads as a real result.
+6. Needs a working model to read the code. If no model is live, say so
    honestly instead of faking a review.

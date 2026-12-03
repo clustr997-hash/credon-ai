@@ -25,9 +25,12 @@ export { AgentWorkspace } from "./agent-workspace";
    reads them from agent.toolEvents and renders the card. The full
    exact payload is fetched from GET /api/v1/agent/approvals/{id} —
    the event only carries a short preview. Approving binds to ONE exact
-   tool call; after approval the user re-sends the goal and the
-   executor consumes the approval. There is no resume callback into
-   workspace.tsx yet — that is follow-up work, not a silent auto-run. */
+   tool call; after approval the user taps "Run it now" (onRunApproved)
+   and workspace.tsx re-sends the stored goal in agent mode, which
+   consumes the approval and executes — no re-typing, no second card.
+   The approval event is also persisted with the turn (agent.py
+   _restore_state), so the card re-renders after a reload instead of
+   vanishing while the approval is still valid (round-4.1 bug 2). */
 type ApprovalEventData = {
   kind: "approval_required" | "plan_approval" | "denied" | "options_request";
   approval_id?: string;
@@ -242,14 +245,16 @@ function ApprovalCards({ agent, onRunApproved }: { agent: AgentState; onRunAppro
             )}
             {isRunCode && !isEditing && (
               <p className="mt-1.5 text-[11.5px]" style={{ color: "var(--text-faint)" }}>
-                Preview only — the code runs sandboxed, with no shell or network access.
+                Preview only — nothing has run yet. Approving runs this code once, with a timeout.
               </p>
             )}
             {decided ? (
               <>
                 <p className="mt-2.5 text-[12.5px] font-medium" style={{ color: decided === "approved" ? "rgba(74,222,128,0.9)" : decided === "rejected" ? "rgba(248,113,113,0.9)" : "var(--text-dim)" }}>
                   {decided === "approved"
-                    ? "Approved — Credon will run it now."
+                    ? isPlan && onRunApproved
+                      ? "Approved — Credon will run it now."
+                      : "Approved — send the goal again and Credon will run it."
                     : decided === "rejected"
                       ? "Cancelled — nothing was sent or run."
                       : decided === "expired"

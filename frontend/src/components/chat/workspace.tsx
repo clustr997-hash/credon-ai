@@ -101,6 +101,40 @@ function agentIsPaused(agent: NonNullable<Message["agent"]> | null | undefined):
   return (agent.steps ?? []).some((s) => s.status === "pending" || s.status === "running");
 }
 
+/** One human line for a pause/denial tool event, for the Terminal.
+ * Round-4.1 bug 10: the Terminal used to dump the event's raw JSON
+ * payload verbatim ("tool:plan_approval ask" followed by the full
+ * {"approval_id":...,"steps":[...]} object) — internal gibberish to
+ * the user. The structured payload still rides in toolEvents, where
+ * the approval card reads it; the Terminal only ever gets this plain
+ * sentence. Returns null for any other tool event, whose short human
+ * output (e.g. "wrote index.html") is kept as-is. */
+function humanToolLine(event: { name?: unknown; output?: unknown; [key: string]: unknown }): string | null {
+  const name = String(event.name ?? "");
+  if (name !== "plan_approval" && name !== "approval_required" && name !== "options_request" && name !== "denied") return null;
+  let data: Record<string, unknown> = {};
+  try {
+    data = JSON.parse(String(event.output || "{}")) as Record<string, unknown>;
+  } catch {
+    /* unparseable payload — fall through to the generic line below */
+  }
+  if (name === "plan_approval") {
+    const steps = Array.isArray(data.steps) ? (data.steps as Record<string, unknown>[]) : [];
+    const titles = steps
+      .slice(0, 4)
+      .map((s) => String(s.title ?? ""))
+      .filter(Boolean);
+    return `◇ plan approval needed — ${steps.length} step${steps.length === 1 ? "" : "s"}${titles.length ? `: ${titles.join(" · ")}` : ""}. Tap "Approve plan" above to run it.`;
+  }
+  if (name === "approval_required") {
+    return `◇ approval needed — ${String(data.summary ?? data.tool ?? "this action")}. Check the card above.`;
+  }
+  if (name === "options_request") {
+    return `◇ Credon asked: ${String(data.question ?? "one detail is needed before starting")}`;
+  }
+  return `◇ Credon won't do that — ${String(data.reason ?? "denied by policy")}`;
+}
+
 type Attachment = { file: File; kind: "image" | "pdf"; text?: string; objectUrl?: string; unreadable?: boolean };
 
 /** The obvious job for a file sent with no instruction. A question paper
@@ -447,10 +481,23 @@ export function Workspace() {
       }
     });
 
-    const pending = localStorage.getItem("credon-pending-query");
-    if (pending) {
-      localStorage.removeItem("credon-pending-query");
-      setTimeout(() => void send(pending), 400);
+    // Landing-page draft: put the prompt in the composer, UNSENT, with
+    // the skill noted — never auto-send a prompt the user didn't type
+    // here (the old credon-pending-query auto-send fired as a guest
+    // even for signed-in users). Retire the old key if one lingers.
+    localStorage.removeItem("credon-pending-query");
+    const draftRaw = localStorage.getItem("credon-pending-draft");
+    if (draftRaw) {
+      localStorage.removeItem("credon-pending-draft");
+      try {
+        const draft = JSON.parse(draftRaw) as { text?: string; skill?: string | null };
+        if (typeof draft.text === "string" && draft.text.trim()) {
+          setQuery(draft.text.trim());
+          if (draft.skill) notify(`From the landing page: ${draft.skill} — edit and send when ready`);
+        }
+      } catch {
+        /* malformed draft — ignore, the composer stays empty */
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
@@ -585,9 +632,22 @@ export function Workspace() {
 
   async function handleAttachFiles(files: FileList | null) {
     if (!files) return;
-    const valid = Array.from(files)
-      .filter((f) => f.type.startsWith("image/") || f.type === "application/pdf")
-      .slice(0, 5);
+    const picked = Array.from(files);
+    // Some systems report an empty MIME type — fall back to the extension
+    // so a real PDF/image is never rejected for a missing type.
+    const isSupported = (f: File) =>
+      f.type.startsWith("image/") ||
+      f.type === "application/pdf" ||
+      /\.(pdf|png|jpe?g|webp|gif)$/i.test(f.name);
+    const valid = picked.filter(isSupported).slice(0, 5);
+    const dropped = picked.filter((f) => !isSupported(f));
+    if (dropped.length > 0) {
+      // Never drop a file silently: name it and say where it CAN go.
+      notify(
+        `Can't attach ${dropped.map((f) => f.name).join(", ")} — this chat only takes PDF or image files. ` +
+          `Word, Excel and Slides files go through the Documents skill card.`
+      );
+    }
     for (const file of valid) {
       const kind: "image" | "pdf" = file.type.startsWith("image/") ? "image" : "pdf";
       // Every attachment gets an object URL so the preview modal can
@@ -609,9 +669,11 @@ export function Workspace() {
             att.unreadable = true;
             setUploadStatus(`No readable text in ${file.name} — it looks like a scanned or image file. You can still preview it.`);
           }
-        } catch {
+        } catch (err) {
           att.unreadable = true;
-          setUploadStatus(`Couldn't read ${file.name} in this browser`);
+          // A timeout carries its own honest message — show it instead
+          // of the generic line so the user knows what actually happened.
+          setUploadStatus(err instanceof Error ? err.message : `Couldn't read ${file.name} in this browser`);
         }
         setTimeout(() => setUploadStatus(null), 2600);
         setUploading(false);
@@ -679,7 +741,12 @@ export function Workspace() {
         }
       },
       (interim) => setQuery((prev) => (prev.includes(interim) ? prev : `${prev ? `${prev} ` : ""}${interim}`)),
-      () => setListening(false)
+      () => setListening(false),
+      (error) => {
+        if (error === "not-allowed" || error === "service-not-allowed") {
+          notify("Microphone is blocked — allow mic access for this site, then tap the mic again");
+        }
+      }
     );
     if (recognizer) {
       recognizerRef.current = recognizer;
@@ -754,14 +821,28 @@ export function Workspace() {
         .find((m) => m.role === "assistant" && !m.streaming);
       const text = (lastAssistant?.text ?? "").trim();
       const refused = /^(i'm sorry|i am sorry|sorry, i can't|i can't provide|i couldn't generate)/i.test(text);
-      const stuck = (lastAssistant?.agent?.steps ?? []).some((s) => s.status === "pending" || s.status === "running");
-      if (!lastAssistant || lastAssistant.error === true || !text || refused || stuck) {
-        setSkillResult({ skill: req.skill, ok: false, message: "The skill run did not finish cleanly. The chat above says what happened — tap Regenerate to try again." });
+      // A run paused on the user (plan approval / question) is NOT a
+      // failure, and must never show the failure banner: every 4-step
+      // plan pauses with all steps pending by design, so the old
+      // `stuck` check read that as "did not finish cleanly" after
+      // EVERY skill run (round-4.1 bug 5). A paused run shows no
+      // banner at all — the approval card in the chat is the call to
+      // action. Only a run that actually ended (not paused) with
+      // steps still pending/running counts as stuck.
+      const paused = agentIsPaused(lastAssistant?.agent);
+      const stuck = !paused && (lastAssistant?.agent?.steps ?? []).some((s) => s.status === "pending" || s.status === "running");
+      if (paused) {
+        setSkillResult(null);
+      } else if (!lastAssistant || lastAssistant.error === true || !text || refused || stuck) {
+        // No "tap Regenerate" here: on the home view there is no chat
+        // above and no Regenerate button — the old wording pointed at
+        // controls that did not exist (round-4.1 bug 5).
+        setSkillResult({ skill: req.skill, ok: false, message: "The skill run did not finish cleanly. See the chat above for what happened." });
       } else {
         setSkillResult({ skill: req.skill, ok: true, message: "Finished — the result is in the chat above." });
       }
     } catch {
-      setSkillResult({ skill: req.skill, ok: false, message: "The skill run failed. The chat above says what happened — tap Regenerate to try again." });
+      setSkillResult({ skill: req.skill, ok: false, message: "The skill run failed. See the chat above for what happened." });
     } finally {
       setSkillRunning(null);
     }
@@ -849,6 +930,11 @@ export function Workspace() {
     /* avatar look command — "wear sunglasses" etc. changes the look, no model call */
     if (tryAvatarLookCommand(text)) {
       setQuery("");
+      if (attached.length > 0) {
+        // The file was NOT sent with the look command — it stays attached
+        // for the next real message, and the user must be told that.
+        notify("Look changed — your file is still attached and will go with your next message.");
+      }
       return;
     }
 
@@ -889,6 +975,11 @@ export function Workspace() {
         { role: "assistant", text: imageUrlMd, timestamp: Date.now() + 1 },
       ]);
       setQuery("");
+      if (attached.length > 0) {
+        // The image turn did not send the file — it stays attached for
+        // the next real message instead of being silently dropped.
+        notify("Image ready — your file is still attached and will go with your next message.");
+      }
       return;
     }
 
@@ -1181,6 +1272,10 @@ export function Workspace() {
             });
             // The job landed — celebrate for a couple of seconds.
             flashMood("celebrating");
+            // Voice replies: speak the finished answer, same as the
+            // direct-mesh and agent paths already do. Uses finalText
+            // (the backend's saved answer), not the stream accumulator.
+            if (voiceReplies && finalText) speak(finalText);
             break;
           }
         }
@@ -1225,6 +1320,7 @@ export function Workspace() {
       }
       patch({ streaming: false, metadata: { routing: { selected_route: "memory_cache" } } });
       flashMood("celebrating");
+      if (voiceReplies && cached) speak(cached);
       return;
     }
 
@@ -1372,6 +1468,16 @@ export function Workspace() {
             // re-rendered the tool event into messages) so the `done`
             // handler below doesn't celebrate a paused run.
             if (PAUSE_EVENT_NAMES.has(String(event.name))) agentPausedRef.current = true;
+            // Bug 10: pause/denial events carry a raw JSON payload as
+            // their output — that JSON must never reach the Terminal
+            // (it used to print verbatim). humanToolLine renders one
+            // plain sentence instead; other tool events keep their
+            // short human output.
+            const humanLine = humanToolLine(event);
+            const terminalAdd =
+              humanLine !== null
+                ? [humanLine]
+                : [`tool:${String(event.name)} ${String(event.status)}`, ...(event.output ? String(event.output).split("\n").slice(0, 10) : [])];
             setMessages((prev) => {
               const next = [...prev];
               const idx = next.findIndex((m) => m.streaming);
@@ -1384,7 +1490,7 @@ export function Workspace() {
                     ...agent,
                     toolEvents: [...(agent.toolEvents || []), { name: String(event.name), status: String(event.status), output: String(event.output || ""), files_changed: changed }],
                     filesChanged: Array.from(new Set([...(agent.filesChanged || []), ...changed])),
-                    activeTerminal: [...agent.activeTerminal, `tool:${String(event.name)} ${String(event.status)}`, ...(event.output ? String(event.output).split("\n").slice(0, 10) : [])].slice(-100),
+                    activeTerminal: [...agent.activeTerminal, ...terminalAdd].slice(-100),
                   },
                 };
               }
@@ -1473,6 +1579,12 @@ export function Workspace() {
             break;
           case "done":
             patch({ streaming: false, text: event.answer ?? "", sources: event.sources ?? [], metadata: event.metadata, files: event.files ?? [] });
+            // The backend's `done` now carries `paused: true` for runs
+            // that stopped on the user (round-4.1 follow-up) — trust
+            // it as well as the tool-event detection above, so a
+            // paused run is recognised even if the pause event was
+            // missed.
+            if (event.paused === true) agentPausedRef.current = true;
             // The job landed — celebrate for a couple of seconds. But
             // NOT when the run paused on the user (approval / question):
             // the backend ends the stream with `done` right after a
@@ -1638,11 +1750,14 @@ export function Workspace() {
 
   /* ── message actions ── */
   function regenerate() {
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
-    if (!lastUser) return;
+    // Slice to the last USER message (not just the last assistant):
+    // send() below appends a fresh user + assistant pair, so leaving
+    // the old user bubble in place duplicated the question (bug 12).
+    const lastUserIdx = messages.map((m) => m.role).lastIndexOf("user");
+    if (lastUserIdx < 0) return;
+    const lastUser = messages[lastUserIdx];
     notify("Regenerating…");
-    const lastAssistantIdx = messages.map((m) => m.role).lastIndexOf("assistant");
-    setMessages((prev) => (lastAssistantIdx >= 0 ? prev.slice(0, lastAssistantIdx) : prev));
+    setMessages((prev) => prev.slice(0, lastUserIdx));
     void send(lastUser.text);
   }
 
@@ -1717,7 +1832,7 @@ export function Workspace() {
       stopSpeaking();
       return;
     }
-    speak(message.text);
+    speak(message.text, { id: String(message.timestamp) });
   }
 
   function openArtifact(message: Message) {

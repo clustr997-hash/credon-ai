@@ -659,14 +659,15 @@ def generate_agent_sync(messages: list[dict[str, str]]) -> str:
 
 
 # ── Free-tier fallback chain ─────────────────────────────────────
-# DeepSeek's balance is exhausted (402, key still valid) and the Groq
-# key on Render is dead (401), so when the primary provider fails Credon
-# must try a free-tier provider before falling through to Ollama /
-# Brain / web synthesis. Order: primary → Groq (openai/gpt-oss-20b) →
-# Gemini (gemini-2.5-flash, small daily allowance, so last). Only
-# providers with a configured key are tried, each at most once per
-# call — a 401/402 fails fast to the next provider, never retries the
-# same one.
+# DeepSeek's balance is exhausted (402, key still valid); Groq
+# (openai/gpt-oss-20b) is the live fallback per /status (Dec 2026) — an
+# older note here claimed the Groq key was dead (401), which the live
+# probe contradicts. When the primary provider fails, Credon tries the
+# free-tier providers before falling through to Ollama / Brain / web
+# synthesis. Order: primary → Groq → Gemini (gemini-2.5-flash, small
+# daily allowance, so last). Only providers with a configured key are
+# tried, each at most once per call — a 401/402 fails fast to the next
+# provider, never retries the same one.
 def _fallback_chain(primary: str) -> list[str]:
     chain: list[str] = []
     seen_providers: set[str] = set()

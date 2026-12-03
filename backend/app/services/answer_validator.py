@@ -951,6 +951,27 @@ _SUGGESTION_HEADING_RE = re.compile(
 )
 
 
+_CAPITALISED_PHRASE_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})+)\b")
+
+
+def _body_subject_phrases(body: str) -> list[str]:
+    """Multi-word subjects the answer body itself names ("Amazon
+    Ergo"): adjacent capitalised words, each a real content word.
+    Sentence-initial "The Amazon" does not qualify — "the" is a
+    stopword. A suggestion must name the whole phrase to claim it;
+    one word of it ("Ergo") is the bare-word drift this filter
+    exists to stop."""
+    phrases: list[str] = []
+    for m in _CAPITALISED_PHRASE_RE.finditer(body or ""):
+        words = [w.lower() for w in m.group(1).split()]
+        if any(w in _SUGGESTION_STOPWORDS for w in words):
+            continue
+        phrase = " ".join(words)
+        if phrase not in phrases:
+            phrases.append(phrase)
+    return phrases
+
+
 def _content_words(text: str) -> set[str]:
     """Lowercased words (>=3 chars) minus generic stopwords."""
     return {
@@ -974,9 +995,17 @@ def _suggestion_is_relevant(suggestion: str, query: str, answer_body: str) -> bo
     A suggestion passes when ANY of these hold:
     (a) it names the question's full multi-word subject
         ("Amazon Ergo" — not just the bare word "Ergo");
-    (b) it shares >= 2 topical words with the question + answer body;
+    (a2) it names a full multi-word subject the ANSWER BODY names
+        (same phrase — this is what grounds a follow-up turn, where
+        the question itself carries no subject);
+    (b) it shares >= 2 topical words with the question + answer body
+        (on a follow-up, where the question has < 2 content words,
+        the two must both come from the answer body — the bare subject
+        word plus one question word is not two);
     (c) it shares >= 1 topical word with the answer body that is not
-        in the question (a body-specific term like "coding").
+        in the question (a body-specific term like "coding") — a bare
+        word of a multi-word subject ("Ergo" without "Amazon") does
+        not count on its own.
 
     Sharing only one bare word from the question fails all three, which
     is exactly the "Ergo stool / Ergo hair brush" drift: those share
@@ -996,8 +1025,27 @@ def _suggestion_is_relevant(suggestion: str, query: str, answer_body: str) -> bo
         phrase = " ".join(query_phrase_words)
         if phrase in suggestion.lower():
             return True
-    # (b) >= 2 topical words shared with question + answer body
-    if len(sugg_words & (query_words | body_words)) >= 2:
+    # (a2) the same, for the subject the ANSWER BODY names. On a
+    # follow-up turn ("What about its price?") the question carries no
+    # subject at all — the subject lives in the previous answer
+    # ("Amazon Ergo is an AI model..."), so a suggestion naming the
+    # full body subject ("Amazon Ergo") passes here even though the
+    # question cannot supply the phrase.
+    body_phrases = _body_subject_phrases(answer_body)
+    if any(phrase in suggestion.lower() for phrase in body_phrases):
+        return True
+    subject_words = {w for phrase in body_phrases for w in phrase.split()}
+    # (b) >= 2 topical words shared with question + answer body — but
+    # on a follow-up the question is (near-)empty, so the bare subject
+    # word plus one question word ("Ergo" + "price") used to count as
+    # two and let "Ergo stool price?" through. With fewer than 2
+    # content words in the question, count shared words against the
+    # BODY only: the suggestion must share two words with what was
+    # actually said, not one word plus the question's own word.
+    if len(query_words) < 2:
+        if len(sugg_words & body_words) >= 2:
+            return True
+    elif len(sugg_words & (query_words | body_words)) >= 2:
         return True
     # (c) >= 1 body-specific topical word (not in the question). Only
     # meaningful when a question was given: with no question at all,
@@ -1005,8 +1053,11 @@ def _suggestion_is_relevant(suggestion: str, query: str, answer_body: str) -> bo
     # word like the bare "ergo" would pass — exactly the drift this
     # filter exists to stop — so (c) needs a question to define "not in
     # it". (A question whose only content word is short, e.g. "AI", still
-    # counts as given: its content-word set is just empty.)
-    if query.strip() and sugg_words & (body_words - query_words):
+    # counts as given: its content-word set is just empty.) A bare word
+    # of a multi-word subject ("Ergo" without "Amazon") does not count
+    # on its own — that is the same drift shape, and a suggestion
+    # naming the full phrase already passed at (a2) above.
+    if query.strip() and sugg_words & (body_words - query_words) - subject_words:
         return True
     return False
 

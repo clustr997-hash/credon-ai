@@ -13,6 +13,10 @@ mode: agent
    one small tool, not a framework.
 2. Write the working code as files in the workspace.
 3. Run it (or its tests) and record the real output in a short run report.
+   If it was NOT actually run — no approval yet, no runner, no model —
+   the report must say exactly "Not executed — code only, run it
+   yourself" and must never show sample, example, or invented output.
+   A made-up run report is worse than no report.
 4. If it fails, fix it or say exactly what failed — never claim it works
    without running it.
 5. Needs a working model to write and run the code. If no model is live,

@@ -6,7 +6,7 @@ import type { Message, SessionSummary } from "@/lib/api";
 import { ModalShell, SectionLabel } from "./shell";
 import { IconCheck, IconDownload } from "@/components/chat/icons";
 
-type ExportKind = "current" | "all" | "answer";
+type ExportKind = "current" | "all" | "answer" | "json";
 
 export function DownloadsModal({
   open,
@@ -72,7 +72,9 @@ export function DownloadsModal({
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      URL.revokeObjectURL(url);
+      // Don't revoke synchronously: on mobile Chrome the download may
+      // not have started yet and a dead blob URL aborts/truncates it.
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       setDone(
         kind === "all"
           ? "All chats exported."
@@ -88,14 +90,23 @@ export function DownloadsModal({
   }
 
   function downloadJson() {
+    // Same toast discipline as the PDF rows: clear the previous toast
+    // first, then set this row's own — otherwise the last PDF toast
+    // stays visible and looks like it belongs to this download.
+    setDone("");
+    setBusy("json");
     const payload = JSON.stringify({ user_id: userId, exported_at: new Date().toISOString(), messages }, null, 2);
     const blob = new Blob([payload], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `credon-session-${currentSessionId.slice(0, 8)}.json`;
+    document.body.appendChild(anchor);
     anchor.click();
-    URL.revokeObjectURL(url);
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setDone("Session exported as JSON.");
+    setBusy(null);
   }
 
   return (
@@ -138,8 +149,8 @@ export function DownloadsModal({
           icon={<span className="font-mono text-[11px]">{"{ }"}</span>}
           title="Session as JSON"
           description="Raw transcript for backups or pipelines"
-          actionLabel="Download"
-          disabled={messages.length === 0}
+          actionLabel={busy === "json" ? "Downloading…" : "Download"}
+          disabled={busy !== null || messages.length === 0}
           onClick={downloadJson}
         />
 

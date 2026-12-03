@@ -33,6 +33,7 @@ import types as _types
 # network. Tests patch it with a Mock where they assert on calls.
 _retrieval_stub = _types.ModuleType("app.services.retrieval_v2")
 _retrieval_stub.retrieve_sources = lambda *args, **kwargs: []
+_retrieval_stub.search_images = lambda *args, **kwargs: []
 sys.modules.setdefault("app.services.retrieval_v2", _retrieval_stub)
 _services_pkg.retrieval_v2 = _retrieval_stub
 

@@ -45,6 +45,7 @@ from app.services.credon_brain import (
     learn_from_conversation,
     register_feedback,
     _source_display_title,
+    _try_math,
 )
 from app.services.knowledge_store import retrieve_knowledge_context
 from app.services.answer_validator import (
@@ -339,7 +340,7 @@ def _is_honest_fallback(answer: str) -> bool:
             "the model wasn't available",
             "no model is available",
             "can't write that right now",
-            "put together from web sources only",
+            "put together from",
             "reliable context for this exact request is still limited",
         )
     )
@@ -526,10 +527,84 @@ def _is_profile_recall_query(query: str) -> bool:
 
 def _is_arithmetic_query(query: str) -> bool:
     q = query.strip().lower()
+    # Strip a trailing instruction clause first ("answer in one short
+    # sentence", "in two sentences"): the instruction words are not
+    # part of the sum, but the old fullmatch on the whole string failed
+    # on them — and on the trailing "?" itself, which the \b-anchored
+    # strip never removed — so even a bare "What is 5 + 3?" never
+    # counted as arithmetic and the deterministic Brain route never
+    # fired for it. Routing intent is computed on the user's question,
+    # so this must work on the question as asked.
+    q = re.sub(
+        r"\b(answer|reply|respond)\s+in\s+(one|two|three|a|a few|\d+)\s+"
+        r"(short\s+|brief\s+|simple\s+)?(sentences?|words?|lines?|paragraphs?)\b.*$",
+        "",
+        q,
+    )
+    q = re.sub(
+        r"\bin\s+(one|two|three|a|a few|\d+)\s+"
+        r"(short\s+|brief\s+|simple\s+)?(sentences?|words?|lines?|paragraphs?)\b.*$",
+        "",
+        q,
+    )
     if re.search(r"\b(what is|calculate|compute|solve)\b", q):
-        q = re.sub(r"\b(what is|calculate|compute|solve|equals|=|\?)\b", " ", q)
+        q = re.sub(r"\b(what is|calculate|compute|solve|equals|=)\b", " ", q)
+    q = q.strip().rstrip("?!.").strip()
     return bool(re.fullmatch(r"[\d\s\+\-\*/\(\)\.]+", q.strip())) and any(
         op in q for op in "+-*/"
+    )
+
+
+def _rescue_math_answer(query: str, thinking: str = "") -> str | None:
+    """Deterministic math rescue for a failed model answer: when the
+    question is arithmetic, compute it directly — from the question
+    first, else from the Think trace, which may already show the
+    worked result ("5 + 3 = 8."). Returns None when nothing computable
+    is there, so the caller keeps its honest fallback. The rescue never
+    invents: _try_math only answers when it finds a real expression."""
+    for text in (query, thinking):
+        if not text:
+            continue
+        answer = _try_math(text)
+        if answer:
+            return answer
+    return None
+
+
+def _is_degenerate_answer(text: str) -> bool:
+    """True only when the answer has no usable content at all: empty,
+    or punctuation with no letter or digit (a stray "." left by a
+    truncated stream). A short real answer ("4.", "2 + 2 = 4.", "Yes.")
+    is NOT degenerate — the old `len < 20` rule treated it as one and
+    replaced every short model answer with "couldn't verify"."""
+    if not text or not text.strip():
+        return True
+    return not re.search(r"[A-Za-z0-9]", text)
+
+
+def _model_failure_note() -> str:
+    """Name the model providers that were (or could have been) tried,
+    from the keys configured on this deployment. The retry chain in
+    models._fallback_chain is DeepSeek → Groq → Gemini, keyed providers
+    only, so the names below are exactly the lanes the call walked.
+    Key presence is not liveness — a key can be present with an
+    exhausted balance (DeepSeek 402 on the live site) — so the note
+    says the chain was tried, never that a provider is healthy. With
+    no key at all, no model could even be attempted."""
+    import os
+
+    configured: list[str] = []
+    if os.getenv("DEEPSEEK_API_KEY", "").strip():
+        configured.append("DeepSeek")
+    if os.getenv("GROQ_API_KEY", "").strip():
+        configured.append("Groq")
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        configured.append("Gemini")
+    if not configured:
+        return "No model key is configured on this deployment, so no model could be attempted."
+    return (
+        f"I asked the model ({', '.join(configured)}) and none of them "
+        "returned a usable answer."
     )
 
 
@@ -2008,7 +2083,16 @@ def _contextual_query(query: str, transcript: list[dict[str, Any]]) -> str:
     context = _latest_non_user_context(transcript, query)
     if not context:
         return query
-    compact = context.replace("\n", " ").strip()[:700]
+    # Preserve newlines (code in follow-ups keeps its formatting) and
+    # truncate by whole lines instead of flattening to one line.
+    compact_lines: list[str] = []
+    total = 0
+    for line in context.strip().split("\n"):
+        if compact_lines and total + len(line) + 1 > 700:
+            break
+        compact_lines.append(line)
+        total += len(line) + 1
+    compact = "\n".join(compact_lines)
     return f"{query}\n\nContext from previous chat: {compact}"
 
 
@@ -2592,6 +2676,13 @@ def chat(payload: ChatRequest) -> ChatResponse:
             style_hints=style_hints or None,
         )
         answer = _clean_answer(fast_answer)
+        # Deterministic rescue: if the model produced no usable answer
+        # for an arithmetic question, compute it directly instead of
+        # reporting "couldn't verify" for a sum the Brain does exactly.
+        if _is_honest_fallback(answer) or not answer.strip():
+            rescued = _rescue_math_answer(cleaned_query)
+            if rescued:
+                answer = rescued
         suggestions = extract_suggestions(answer, query=cleaned_query)
         answer = trim_answer_suggestions(answer)
         instant_confidence: Literal["high", "medium", "low"] = "low" if _is_honest_fallback(answer) else "high"
@@ -2619,17 +2710,36 @@ def chat(payload: ChatRequest) -> ChatResponse:
     quick_knowledge = _tag_sources(retrieve_knowledge_context(payload.user_id, retrieval_query, top_k=3), "knowledge") if not _is_greeting(cleaned_query) else []
     if quick_knowledge:
         quick_knowledge, _ = _evaluate_sources(cleaned_query, quick_knowledge, keep=3, excluded_terms=name_terms)
+    # Routing is scored on the user's question, not the shaped
+    # working_query: the [USER_PROFILE] block and intent shaping in
+    # working_query inflate complexity and break arithmetic detection,
+    # so a sum scored as "general" and never reached the Brain.
     quick_score, quick_reason, quick_diagnostics = _routing_score(
-        working_query,
+        cleaned_query,
         quick_knowledge,
         has_model=has_model,
         use_web=auto_use_web,
     )
-    quick_route = _should_try_brain_first(cleaned_query) and quick_score >= 0.78
+    # Deterministic intents (greeting / arithmetic) bypass the 0.78
+    # score gate: the score can never reach it for them — a short
+    # arithmetic question tops out near 0.76 with no knowledge sources
+    # and a model available (even "hi" scores 0.775) — so the gate
+    # silently disabled the Brain-first route it was meant to enable.
+    # The Brain answer is only used when credon_answer actually
+    # returns one; otherwise the code below falls through to model
+    # generation unchanged. profile_recall keeps the gate: its Brain
+    # answer is a fuzzy knowledge match, not a deterministic
+    # computation. The Brain gets the bare question too: the profile
+    # block in working_query used to defeat _try_math (digits in it)
+    # and the length check in the deterministic-short path.
+    quick_route = _should_try_brain_first(cleaned_query) and (
+        quick_score >= 0.78
+        or _routing_intent(cleaned_query) in {"greeting", "arithmetic"}
+    )
 
     if quick_route:
         _log_routing("credon_answer", quick_reason, quick_score, quick_diagnostics)
-        brain_answer = credon_answer(working_query, sources=quick_knowledge or None, target_language=target_language)
+        brain_answer = credon_answer(cleaned_query, sources=quick_knowledge or None, target_language=target_language)
         if brain_answer:
             answer = _clean_answer(brain_answer)
             quick_knowledge = _filter_sources_by_answer(answer, quick_knowledge, cleaned_query, name_terms)
@@ -2706,6 +2816,16 @@ def chat(payload: ChatRequest) -> ChatResponse:
         )
     else:
         answer, arbitration_source = model_answer, "model"
+
+    # Deterministic rescue (same rule as the stream path): when the
+    # model produced no usable answer for an arithmetic question,
+    # compute it directly instead of reporting "couldn't verify" for
+    # a sum the Brain can do exactly.
+    if _is_honest_fallback(answer) or not answer.strip():
+        rescued = _rescue_math_answer(cleaned_query, thinking)
+        if rescued:
+            answer = rescued
+            arbitration_source = "deterministic_math"
 
     # Extract suggestions + trim from selected answer
     suggestions = extract_suggestions(answer, query=cleaned_query)
@@ -2995,6 +3115,7 @@ def chat_stream(payload: ChatRequest):
     # keeps its dedicated path, and before the general model path.
     if _is_make_pdf_request(cleaned_query):
         from app.routes.agent import (
+            _derive_quiz_explanations,
             _extract_exam_structured,
             _extract_json,
             _file_download_url,
@@ -3090,8 +3211,11 @@ def chat_stream(payload: ChatRequest):
             prompt = build_cheat_sheet_prompt(topic, from_document=from_doc)
             if kind == "quiz":
                 prompt += (
-                    '\nAlso include "quiz": [{"question": "...", "answer": "..."}] '
-                    "with exactly 10 quiz items in the same JSON object."
+                    '\nAlso include "quiz": [{"question": "...", "answer": "...", '
+                    '"explanation": "One line: why this is the answer."}] '
+                    "with exactly 10 quiz items in the same JSON object. "
+                    "Every quiz answer needs its one-line explanation of WHY it is the "
+                    "answer — a bare answer with no explanation is not acceptable."
                 )
             raw = generate_grounded_answer(prompt, sources, target_language, model=None, thinking="")
             points: list[str | dict[str, Any]] = []
@@ -3104,7 +3228,11 @@ def chat_stream(payload: ChatRequest):
                 how_to_use = str(parsed.get("how_to_use") or "")
                 common_mistakes = [str(m) for m in (parsed.get("common_mistakes") or []) if str(m).strip()]
                 quiz = [
-                    {"question": str(item.get("question") or "").strip()[:400], "answer": str(item.get("answer") or "").strip()[:400]}
+                    {
+                        "question": str(item.get("question") or "").strip()[:400],
+                        "answer": str(item.get("answer") or "").strip()[:400],
+                        "explanation": str(item.get("explanation") or item.get("why") or "").strip()[:400],
+                    }
                     for item in (parsed.get("quiz") or [])
                     if isinstance(item, dict) and str(item.get("question") or "").strip()
                 ][:10]
@@ -3122,7 +3250,11 @@ def chat_stream(payload: ChatRequest):
                     tolerant_mistakes = [str(m) for m in (tolerant.get("common_mistakes") or []) if str(m).strip()]
                     common_mistakes = tolerant_mistakes or common_mistakes
                     tolerant_quiz = [
-                        {"question": str(item.get("question") or "").strip()[:400], "answer": str(item.get("answer") or "").strip()[:400]}
+                        {
+                            "question": str(item.get("question") or "").strip()[:400],
+                            "answer": str(item.get("answer") or "").strip()[:400],
+                            "explanation": str(item.get("explanation") or item.get("why") or "").strip()[:400],
+                        }
                         for item in (tolerant.get("quiz") or [])
                         if isinstance(item, dict) and str(item.get("question") or "").strip()
                     ][:10]
@@ -3133,6 +3265,12 @@ def chat_stream(payload: ChatRequest):
                 points2, quiz2 = _extract_exam_structured(raw or "")
                 points = points or points2
                 quiz = quiz or quiz2
+            if kind == "quiz" and quiz:
+                # Backfill missing explanations from the cheat-sheet
+                # points (same-document grounding, no invention) so a
+                # quiz never ships bare answers when the model omits
+                # the "explanation" field.
+                quiz = _derive_quiz_explanations(quiz, points)
             if len(points) >= 3 and (kind == "cheat" or len(quiz) >= 5):
                 sheet_bytes = generate_cheat_sheet_pdf(
                     title=topic, points=points, subject="",
@@ -3365,6 +3503,13 @@ def chat_stream(payload: ChatRequest):
             style_hints=style_hints or None,
         )
         answer_text = _clean_answer(fast_answer)
+        # Deterministic rescue (same rule as the sync path): a failed
+        # model answer for an arithmetic question is computed directly
+        # instead of reported as "couldn't verify".
+        if _is_honest_fallback(answer_text) or not answer_text.strip():
+            rescued = _rescue_math_answer(cleaned_query)
+            if rescued:
+                answer_text = rescued
         suggestions = extract_suggestions(answer_text, query=cleaned_query)
         answer_text = trim_answer_suggestions(answer_text)
         instant_confidence = "low" if _is_honest_fallback(answer_text) else "high"
@@ -3384,16 +3529,26 @@ def chat_stream(payload: ChatRequest):
     quick_knowledge = _tag_sources(retrieve_knowledge_context(payload.user_id, retrieval_query, top_k=3), "knowledge") if not _is_greeting(cleaned_query) else []
     if quick_knowledge:
         quick_knowledge, _ = _evaluate_sources(cleaned_query, quick_knowledge, keep=3, excluded_terms=name_terms)
+    # Routing is scored on the user's question, not the shaped
+    # working_query (see the sync path: the profile block in
+    # working_query breaks arithmetic detection and inflates
+    # complexity, so a sum scored as "general").
     quick_score, quick_reason, quick_diagnostics = _routing_score(
-        working_query,
+        cleaned_query,
         quick_knowledge,
         has_model=has_model,
         use_web=auto_use_web,
     )
-    quick_route = _should_try_brain_first(cleaned_query) and quick_score >= 0.78
+    # Deterministic intents bypass the 0.78 score gate (same reason as
+    # the sync path: a short arithmetic question tops out near 0.76,
+    # so the gate silently disabled the Brain-first route).
+    quick_route = _should_try_brain_first(cleaned_query) and (
+        quick_score >= 0.78
+        or _routing_intent(cleaned_query) in {"greeting", "arithmetic"}
+    )
     if quick_route:
         _log_routing("credon_answer_stream", quick_reason, quick_score, quick_diagnostics)
-        brain_answer = credon_answer(working_query, sources=quick_knowledge or None, target_language=target_language)
+        brain_answer = credon_answer(cleaned_query, sources=quick_knowledge or None, target_language=target_language)
         if brain_answer:
             thinking = credon_think(working_query, sources=quick_knowledge or None) if payload.deep_think else ""
             answer_text = _clean_answer(brain_answer)
@@ -3546,10 +3701,24 @@ def chat_stream(payload: ChatRequest):
         if truncated_by_budget:
             answer_text = finalize_truncated_answer(answer_text)
 
-        # If the model returned empty/degraded, say so honestly.
-        if not answer_text or len(answer_text.strip()) < 20:
+        # A computed answer is never refused for being short: the user
+        # asked for one short sentence, so the correct answer IS short
+        # ("2 + 2 = 4."). The old `len < 20` rule replaced every short
+        # model answer with "couldn't verify" — the exact failure in
+        # the 3 Dec bug hunt, twice in Chat mode and once in Think mode
+        # (where the Think trace itself showed "5 + 3 = 8."). Only a
+        # genuinely empty / degenerate answer (no letters or digits at
+        # all — a stray "." from a truncated stream) is refused, and a
+        # deterministic math answer is rescued first, from the question
+        # itself or from the Think trace that already computed it.
+        if _is_honest_fallback(answer_text) or not answer_text.strip():
+            rescued = _rescue_math_answer(cleaned_query, thinking)
+            if rescued:
+                answer_text = rescued
+        if _is_degenerate_answer(answer_text):
             answer_text = (
                 f"I couldn't verify an answer for **\"{cleaned_query}\"** right now. "
+                f"{_model_failure_note()} "
                 "Please try again in a moment, or make the question more specific."
             )
             yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"

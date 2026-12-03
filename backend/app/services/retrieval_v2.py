@@ -408,6 +408,15 @@ def retrieve_sources(query: str, max_results: int = 6) -> list[dict[str, Any]]:
     raw_results: list[dict[str, Any]] = []
     raw_results.extend(_direct_fetch_sources(effective_query))
 
+    # No alphabetic subject, no search: a shaped query that is only
+    # digits ("2 2" for "What is 2 + 2?") has nothing a search engine
+    # can answer — engines latch onto whatever words are left instead
+    # (Bug 9: sentence-writing pages for an arithmetic question).
+    # Direct-URL fetches above are unaffected: a URL in the query is a
+    # real source to fetch, not a search.
+    if not re.search(r"[A-Za-z]", effective_query):
+        return raw_results
+
     # Parallel search across all engines (DDG + LangSearch + Serper)
     search_fns = [
         ("ddg", lambda: _ddg_search(effective_query, max_results)),

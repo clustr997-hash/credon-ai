@@ -63,6 +63,23 @@ export async function renderPdfPages(
 }
 
 export async function extractPdfText(file: File, maxChars = 14000): Promise<{ text: string; pages: number }> {
+  // Send must never hang forever on a damaged/huge PDF: race the real
+  // extraction against a 30s timeout with an honest error.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Reading ${file.name} timed out after 30 seconds — the file may be very large or damaged. Try a smaller file.`)),
+      30_000
+    );
+  });
+  try {
+    return await Promise.race([extractPdfTextInner(file, maxChars), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function extractPdfTextInner(file: File, maxChars = 14000): Promise<{ text: string; pages: number }> {
   const lib = await ensurePdfjs();
   const buffer = await file.arrayBuffer();
   const doc = await lib.getDocument({ data: buffer }).promise;

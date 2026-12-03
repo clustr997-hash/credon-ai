@@ -32,7 +32,7 @@ const GROUPS: { key: string; title: string; blurb: string }[] = [
   { key: "engine", title: "Credon engine", blurb: "The backend that answers, plans and runs agent jobs." },
   { key: "models", title: "Model providers", blurb: "The free-tier models Credon falls back through, in order. When all of these are down, Credon cannot generate fresh answers." },
   { key: "search", title: "Web search", blurb: "Live search used to check answers against real sources." },
-  { key: "storage", title: "Storage", blurb: "Where signed-in chats and saved files live." },
+  { key: "storage", title: "Storage", blurb: "Where signed-in chats and saved files live. If both stores are down, the engine keeps chats and notes in its own on-disk store instead, so your work still saves — it just doesn't sync to other devices until a store is back." },
 ];
 
 const MODEL_ORDER = ["deepseek", "groq", "openrouter", "gemini", "cerebras", "ollama"];
@@ -58,7 +58,6 @@ function shortError(error?: string): string {
 
 export default function StatusPage() {
   const [rows, setRows] = useState<Row[]>([]);
-  const [readyProviders, setReadyProviders] = useState<number | null>(null);
   const [checkedAt, setCheckedAt] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -100,7 +99,12 @@ export default function StatusPage() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as ProvidersResponse;
       const checks = data.checks ?? {};
-      setReadyProviders(typeof data.ready_providers === "number" ? data.ready_providers : null);
+      // The header count comes ONLY from the rows shown below. The
+      // backend's ready_providers counts every ok check — search and
+      // storage included — so printing it next to the model count read
+      // as a contradiction ("1 of 6 responding (3 ready in total)").
+      // If the backend ever needs its own total, it must count models
+      // only; this page no longer mixes the two numbers.
 
       for (const key of MODEL_ORDER) {
         const c = checks[key];
@@ -125,11 +129,21 @@ export default function StatusPage() {
       for (const [key, label] of [["firestore", "Firestore"], ["supabase", "Supabase"]] as const) {
         const c = checks[key];
         if (!c) continue;
+        // A red DOWN here used to read as "nothing saves", while chats
+        // and notes kept persisting fine — the engine falls back to its
+        // own on-disk store when Firestore/Supabase is down (see
+        // chat_store / knowledge_store local fallback). Say so on the
+        // row itself instead of leaving the contradiction standing.
+        const down = !c.ok && c.configured;
         next.push({
           label,
           group: "storage",
           state: c.ok ? "up" : c.configured ? "down" : "off",
-          note: c.ok ? "Connected" : shortError(c.error),
+          note: c.ok
+            ? "Connected"
+            : down && !engineDown
+              ? `${shortError(c.error)} — chats and notes still save to the engine's on-disk store for now, so nothing is lost; sync across devices resumes when a store is back`
+              : shortError(c.error),
         });
       }
     } catch {
@@ -181,8 +195,7 @@ export default function StatusPage() {
             {upModels > 0 ? (
               <>
                 <strong>Credon can answer right now.</strong> {upModels} of {modelRows.length}{" "}
-                model provider{modelRows.length === 1 ? "" : "s"} responding
-                {readyProviders !== null ? ` (${readyProviders} providers ready in total)` : ""}.
+                model provider{modelRows.length === 1 ? "" : "s"} responding.
               </>
             ) : (
               <>

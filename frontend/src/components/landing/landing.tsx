@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { onAuthStateChanged } from "firebase/auth";
+import { firebaseAuth } from "@/lib/firebase-client";
 import { CredonMark } from "@/components/logo";
 import { CredonAvatar } from "@/components/credon-avatar";
 
@@ -97,7 +99,7 @@ const JOBS: {
   },
   {
     title: "Agent jobs",
-    line: "Give it a goal and it plans, writes and runs code in a sandbox, then shows you every step.",
+    line: "Give it a goal and it plans the work, writes the code as files, and shows you every step. Code runs only after you approve it — once, with a timeout, not in a sandbox.",
     sample: "Build a small expense calculator for me",
   },
   {
@@ -140,7 +142,7 @@ const AGENT_STEPS = ["Plan", "Research", "Code", "Report"];
 
 const AGENT_POINTS = [
   "Plans multi-step workflows before touching anything",
-  "Runs Python in a locked-down sandbox with timeouts",
+  "Runs approved Python once, with a timeout — a locked-down execution sandbox lands with the Browser Service, not before",
   "Streams every step live — nothing hidden",
   "Synthesizes a final report with sources",
 ];
@@ -161,13 +163,59 @@ export default function LandingPage() {
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState("");
 
-  function launch(query: string) {
+  /* Is this browser signed in? Firebase restores auth async from
+   * storage, so currentUser can be null on first paint even for a
+   * signed-in user — wait briefly for a user to appear before calling
+   * it signed-out. A slow restore still falls back to guest, but the
+   * draft below is never auto-sent, so the worst case is "opens with
+   * the prompt in the composer", not "sent as a guest". */
+  function waitForSignedIn(timeoutMs = 1500): Promise<boolean> {
+    // Local const so TS narrows the nullable import inside the closure.
+    const auth = firebaseAuth;
+    if (!auth) return Promise.resolve(false);
+    if (auth.currentUser) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value: boolean) => {
+        if (done) return;
+        done = true;
+        resolve(value);
+      };
+      const unsub = onAuthStateChanged(auth, (user) => {
+        if (user) {
+          unsub();
+          finish(true);
+        }
+        // A null callback is not proof of signed-out (restore may still
+        // be in flight) — keep waiting for the timeout.
+      });
+      window.setTimeout(() => {
+        unsub();
+        finish(false);
+      }, timeoutMs);
+    });
+  }
+
+  async function launch(query: string, skill?: string) {
     if (!query.trim() || launching) return;
     setLaunching(true);
     setLaunchError("");
+    // Signed-in users must NOT be marked as guests: the old code set
+    // credon-guest=1 unconditionally, so /app booted a guest session
+    // (and auto-sent the prompt as that guest) even in a browser where
+    // the user was signed in. And nothing is ever auto-sent any more:
+    // the prompt is stored as a DRAFT that /app puts in the composer,
+    // unsent, with the skill noted — the user taps Send.
+    const signedIn = await waitForSignedIn();
     try {
-      localStorage.setItem("credon-pending-query", query.trim());
-      localStorage.setItem("credon-guest", "1");
+      localStorage.setItem(
+        "credon-pending-draft",
+        JSON.stringify({ text: query.trim(), skill: skill ?? null })
+      );
+      // Retire the old auto-send key so a stale one can never fire.
+      localStorage.removeItem("credon-pending-query");
+      if (signedIn) localStorage.removeItem("credon-guest");
+      else localStorage.setItem("credon-guest", "1");
     } catch {
       setLaunching(false);
       setLaunchError(
@@ -282,7 +330,7 @@ export default function LandingPage() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  launch(heroQuery);
+                  void launch(heroQuery);
                 }}
                 className="anim-fade-up d-3 mt-10 max-w-xl"
               >
@@ -337,7 +385,7 @@ export default function LandingPage() {
                     <button
                       key={prompt}
                       type="button"
-                      onClick={() => launch(prompt)}
+                      onClick={() => void launch(prompt)}
                       disabled={launching}
                       className="group flex w-full items-baseline gap-4 border-t border-ink/10 py-3 text-left transition-colors last:border-b hover:bg-ink/[0.02] disabled:opacity-40"
                     >
@@ -439,7 +487,7 @@ export default function LandingPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => launch(job.sample)}
+                      onClick={() => void launch(job.sample, job.title)}
                       disabled={launching}
                       className="group inline-flex items-center gap-1.5 self-start py-2 text-[14px] font-medium text-ember-deep transition-colors hover:text-ember disabled:opacity-40 sm:mt-0.5"
                       title={`Ask Credon: ${job.sample}`}
@@ -672,9 +720,7 @@ function AgentCard() {
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ember-soft" />
           credon-agent · session
         </span>
-        <span className="rounded border border-emerald-400/25 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-emerald-300">
-          sandboxed
-        </span>
+        {/* No "sandboxed" badge here: approved code runs once with a timeout, not in a locked-down sandbox — and this terminal is an illustration of the plan, not a live run. */}
       </div>
       <div className="space-y-2">
         {lines.map((line, i) => (

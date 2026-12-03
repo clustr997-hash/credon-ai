@@ -169,7 +169,7 @@ export function AgentWorkspace({
             <section className={paneVisibility("plan")} aria-label="Plan">
               <PaneTitle label="Plan" />
               {ws.goal && (
-                <p className="mb-2 px-1 text-[12.5px] leading-snug [overflow-wrap:anywhere]" style={{ color: "var(--text-dim)" }}>
+                <p className="mb-2 px-1 text-[12.5px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ color: "var(--text-dim)" }}>
                   <span className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>Goal · </span>
                   {ws.goal}
                 </p>
@@ -212,7 +212,7 @@ export function AgentWorkspace({
                 belongs to another worker. */}
               <div className="overflow-hidden rounded-xl border" style={{ borderColor: "var(--border)", background: "#0a0a0c" }}>
                 <div className="flex items-center justify-between border-b px-3 py-2" style={{ borderColor: "var(--border)" }}>
-                  <span className="font-mono text-[10.5px] tracking-wide text-white/35">credon-agent · sandbox</span>
+                  <span className="font-mono text-[10.5px] tracking-wide text-white/35">credon-agent · workspace</span>
                   <span className="font-mono text-[10px]" style={{ color: streaming ? "rgba(74,222,128,0.8)" : "rgba(255,255,255,0.25)" }}>
                     {streaming ? "● live" : "idle"}
                   </span>

@@ -70,7 +70,7 @@ POLICY: dict[str, str] = {
     "read_notes": ALLOW,
     "draft": ALLOW,            # draft saved in-app, never sent anywhere
     "write_file_local": ALLOW,  # inside Credon's own workspace only
-    "run_code": ASK,           # preview + run in sandbox; never shell/network without Ask
+    "run_code": ASK,           # preview + run after approval, with a timeout (no locked-down sandbox yet)
     "send": ASK,
     "share": ASK,
     "publish": ASK,
@@ -380,8 +380,24 @@ def should_search_web(query: str, *, has_pdf: bool = False,
         return True, "explicit_web_request"
     if is_about_me_query(q):
         return False, "about_me_uses_saved_profile_only"
+    # Strip instruction clauses ("answer in one short sentence") before
+    # the arithmetic test — otherwise the "?" and instruction words
+    # defeat the full-match and an arithmetic question can fall through
+    # to a web search.
+    _arith = re.sub(
+        r"\b(answer|reply|respond)\s+in\s+(one|two|three|a|a few|\d+)\s+"
+        r"(short\s+|brief\s+|simple\s+)?(sentences?|words?|lines?|paragraphs?)\b.*$",
+        "",
+        low,
+    )
+    _arith = re.sub(
+        r"\bin\s+(one|two|three|a|a few|\d+)\s+"
+        r"(short\s+|brief\s+|simple\s+)?(sentences?|words?|lines?|paragraphs?)\b.*$",
+        "",
+        _arith,
+    )
     if _GREETING_RE.search(low) or _ARITHMETIC_RE.match(
-        re.sub(r"^(what is|calculate|compute|solve|equals?)\b", "", low).strip()
+        re.sub(r"^(what is|calculate|compute|solve|equals?)\b", "", _arith).strip().rstrip("?!.")
     ):
         return False, "greeting_or_arithmetic_needs_no_search"
     if has_pdf or has_attachment:
@@ -683,6 +699,52 @@ class ApprovalStore:
                         and not approval.consumed and not approval.is_expired()
                         and all(approval.payload.get(k) == v for k, v in match.items())):
                     return approval
+        return None
+
+    def find_approved_plan(self, user_id: str, session_id: str, goal: str) -> Approval | None:
+        """Return an approved, unexpired, unconsumed ``plan`` approval
+        for this user + session whose goal matches ``goal`` loosely —
+        equal after normalisation, or one goal's words appearing in
+        order in the other (word subsequence, >= 3 words, >= half the
+        words of the longer goal). WITHOUT consuming it; the caller
+        consumes with the approval's exact payload.
+
+        Why: the plan card binds to the exact goal text, but the user
+        re-sends by re-typing — a different case, an extra space, or
+        the skill's "Research report: " prefix dropped — and exact
+        consume() then fails forever, minting a fresh approval card on
+        every re-send (round-4.1 bug 2 loop). Matching is by word
+        subsequence, not substring: the re-typed goal's words must
+        appear in order in the approved goal (or vice versa), with at
+        least 3 words and at least half the words of the longer goal —
+        so "research ai agents in farming" matches "Research report:
+        AI agents in farming" (the "report:" word is skipped), but a
+        one-word goal or a wholly different goal never does.
+        """
+        def _norm(text: str) -> str:
+            return " ".join(str(text or "").split()).casefold()
+
+        def _subseq(small: list[str], big: list[str]) -> bool:
+            i = 0
+            for word in big:
+                if i < len(small) and word == small[i]:
+                    i += 1
+            return i == len(small)
+
+        want = _norm(goal).split()
+        with self._lock:
+            for approval in self._approvals.values():
+                if (approval.tool == "plan" and approval.status == "approved"
+                        and not approval.consumed and not approval.is_expired()
+                        and approval.payload.get("user_id") == user_id
+                        and approval.payload.get("session_id") == session_id):
+                    have = _norm(str(approval.payload.get("goal") or "")).split()
+                    if not want or not have:
+                        continue
+                    short, long_ = (want, have) if len(want) <= len(have) else (have, want)
+                    if (len(short) >= 3 and len(short) * 2 >= len(long_)
+                            and _subseq(short, long_)):
+                        return approval
         return None
 
     def clear(self) -> None:
