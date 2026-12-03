@@ -41,10 +41,12 @@ import { Sidebar } from "./sidebar";
 import { Composer, type ChatMode } from "./composer";
 import { ChatMessage, EmptyStateHero, TypingIndicator } from "./message";
 import { AgentPanel, ScheduleDialog } from "./agent-panel";
+import { AgentWorkspace } from "./agent-workspace";
 import { ArtifactPanel } from "./artifact-panel";
 import { PreviewModal, type PreviewTarget } from "./preview-modal";
 import { SettingsModal } from "@/components/modals/settings-modal";
-import { CredonAvatar, credonStatusText, saveCredonLook } from "@/components/credon-avatar";
+import { credonStatusText, saveCredonLook } from "@/components/credon-avatar";
+import { CredonMark } from "@/components/logo";
 import { CREDON_LOOKS, matchLookCommand, resolveAvatarState } from "@/components/credon-avatar-registry";
 import type { CredonState } from "@/components/credon-avatar-registry";
 import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
@@ -1219,6 +1221,8 @@ export function Workspace() {
               title: String(s.title),
               detail: String(s.detail ?? ""),
               status: "pending",
+              url: String(s.url ?? ""),
+              search_query: String(s.search_query ?? ""),
             }));
             patch({
               agent: { goal: event.goal || goal, steps, activeTerminal: [`$ credon agent --goal "${goal}"`, "◇ plan drafted"], toolEvents: [], filesChanged: [] },
@@ -1527,10 +1531,17 @@ export function Workspace() {
     setArtifact(message);
   }
 
+  /* Default refine instruction: the canvas Refine button is always
+   * enabled, so an empty/blank instruction means "just make this
+   * document better" — improve it without inventing anything. */
+  const DEFAULT_REFINE_INSTRUCTION =
+    "Improve readability, structure and clarity; fix any errors; tighten the wording; keep all facts as they are; do not add new claims.";
+
   function refineArtifact(instruction: string, currentText: string) {
+    const effective = instruction.trim() || DEFAULT_REFINE_INSTRUCTION;
     const docMessage: Message = {
       role: "user",
-      text: `Refine this document — ${instruction}:\n\n${currentText.slice(0, 6000)}`,
+      text: `Refine this document — ${effective}:\n\n${currentText.slice(0, 6000)}`,
       timestamp: Date.now(),
     };
     setMessages((prev) => [...prev, docMessage]);
@@ -1551,7 +1562,7 @@ export function Workspace() {
         setArtifact((prev) => (prev ? { ...prev, text: result } : prev));
         setMessages((prev) => [
           ...prev,
-          { role: "assistant", text: `Updated the document in your workspace — *${instruction}*`, timestamp: Date.now() },
+          { role: "assistant", text: `Updated the document in your workspace — *${instruction.trim() ? effective : "a general polish"}*`, timestamp: Date.now() },
         ]);
         notify("Document refined");
         flashMood("celebrating");
@@ -1611,6 +1622,11 @@ export function Workspace() {
   }
 
   const lastMessage = messages[messages.length - 1];
+  /* Docked Agent Workspace: the latest agent run, fed by live state
+   * (agentFiles from real file events). Older agent runs keep their
+   * state in messages[] but no longer get an inline panel — the
+   * per-message mount in message.tsx was removed with this. */
+  const latestAgentMessage = [...messages].reverse().find((m) => m.agent);
   /* The reaction chip lives on the just-sent user message: only the
    * latest user message gets the current ackKey; every earlier one gets
    * 0, so exactly one chip ever shows. */
@@ -1710,11 +1726,11 @@ export function Workspace() {
           message text, at any scroll position or phone width. The
           controls are small blurred pills so they stay legible without
           becoming a bar again.
-          ONE Credon: avatar top-middle, live status line under it, tap
-          opens Activity. No per-message avatars anywhere. The button is
+          ONE Credon: the official logo top-middle, live status line
+          under it, tap opens Activity. No per-message avatars anywhere. The button is
           ONE mount — the live bundle was audited for the 4-avatar bug
           (22:22 screenshots): the workspace chunk mounts exactly one
-          44px header avatar, and no loop in the tree can produce four,
+          44px header logo, and no loop in the tree can produce four,
           so the copies were a paint artefact of this button, the only
           element that combined backdrop-filter blur with an infinitely
           animating child. The button now has a solid background and NO
@@ -1723,7 +1739,7 @@ export function Workspace() {
           produce four avatars, so there is no longer any path — DOM or
           paint — to four avatars.
           READING MODE: once the list is scrolled down past 72px the
-          header collapses to a small low-opacity chip (avatar scaled
+          header collapses to a small low-opacity chip (logo scaled
           to ~27px, status line folded away, side pills faded) to give
           back room while reading; it springs back to full size at the
           top of the list or while streaming. Only the inner visuals
@@ -1761,7 +1777,10 @@ export function Workspace() {
               <span
                 className={`flex origin-top flex-col items-center gap-0.5 transition-all duration-300 ease-out ${headerFull ? "scale-100 opacity-100" : "scale-[0.62] opacity-80"}`}
               >
-                <CredonAvatar size={44} state={avatarState} />
+                {/* Round-3 phone fix: the top card shows the official
+                  Credon logo (orange swirl C), not the smiley avatar —
+                  Swapnil's screenshot showed the smiley under "Ready". */}
+                <CredonMark size={44} />
                 <span
                   className={`max-w-[62vw] truncate overflow-hidden text-center text-[11.5px] transition-all duration-300 ${headerFull ? "max-h-5 opacity-100" : "max-h-0 opacity-0"}`}
                   style={{ color: streaming ? "var(--accent-text)" : "var(--text-faint)" }}
@@ -1828,6 +1847,16 @@ export function Workspace() {
                   )}
                 </div>
               ))}
+              {latestAgentMessage?.agent && (
+                <AgentWorkspace
+                  agent={latestAgentMessage.agent}
+                  streaming={Boolean(latestAgentMessage.streaming)}
+                  files={agentFiles}
+                  sources={latestAgentMessage.sources ?? []}
+                  reportText={latestAgentMessage.text}
+                  onSchedule={() => setScheduleOpen(true)}
+                />
+              )}
             </div>
           )}
         </div>

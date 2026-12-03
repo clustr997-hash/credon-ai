@@ -2678,9 +2678,11 @@ def chat_stream(payload: ChatRequest):
             _workspace,
         )
         from app.services.doc_generator import (
+            build_cheat_sheet_prompt,
             generate_cheat_sheet_pdf,
             generate_notes_pdf,
             generate_pyq_pdf,
+            normalize_cheat_sheet_points,
         )
 
         q_lower = cleaned_query.lower()
@@ -2754,20 +2756,24 @@ def chat_stream(payload: ChatRequest):
             }
 
         if kind in ("cheat", "quiz"):
-            prompt = (
-                f"Create study material for: {topic}\n\n"
-                "Output ONLY valid JSON, no markdown fences, no other text:\n"
-                '{"cheat_sheet_points": ["8-12 short points"], '
-                '"quiz": [{"question": "...", "answer": "..."}]} with exactly 10 quiz items.\n'
-            )
-            if from_doc:
-                prompt += "Use ONLY the attached document as the source. Do not add facts from elsewhere.\n"
+            # Canonical cheat-sheet prompt: every point explained, never
+            # bare one-line points. Quiz items ride along in the same JSON.
+            prompt = build_cheat_sheet_prompt(topic, from_document=from_doc)
+            if kind == "quiz":
+                prompt += (
+                    '\nAlso include "quiz": [{"question": "...", "answer": "..."}] '
+                    "with exactly 10 quiz items in the same JSON object."
+                )
             raw = generate_grounded_answer(prompt, sources, target_language, model=None, thinking="")
-            points: list[str] = []
+            points: list[str | dict[str, Any]] = []
             quiz: list[dict[str, str]] = []
+            how_to_use = ""
+            common_mistakes: list[str] | None = None
             parsed = _extract_json(raw or "")
             if isinstance(parsed, dict):
-                points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()][:15]
+                points = normalize_cheat_sheet_points(parsed.get("cheat_sheet_points"))
+                how_to_use = str(parsed.get("how_to_use") or "")
+                common_mistakes = [str(m) for m in (parsed.get("common_mistakes") or []) if str(m).strip()]
                 quiz = [
                     {"question": str(item.get("question") or "").strip()[:400], "answer": str(item.get("answer") or "").strip()[:400]}
                     for item in (parsed.get("quiz") or [])
@@ -2780,7 +2786,10 @@ def chat_stream(payload: ChatRequest):
                 points = points or points2
                 quiz = quiz or quiz2
             if len(points) >= 3 and (kind == "cheat" or len(quiz) >= 5):
-                sheet_bytes = generate_cheat_sheet_pdf(title=topic, points=points, subject="")
+                sheet_bytes = generate_cheat_sheet_pdf(
+                    title=topic, points=points, subject="",
+                    how_to_use=how_to_use, common_mistakes=common_mistakes,
+                )
                 file_infos.append(_write_pdf(f"cheat-sheet-{slug}.pdf", sheet_bytes))
                 if kind == "quiz":
                     quiz_bytes = generate_pyq_pdf(f"{topic} — Quiz", quiz, "")

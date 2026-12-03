@@ -112,6 +112,8 @@ def _system_prompt(product_mode: str | None = None, answer_style: str | None = N
         f"CORE RULES:\n"
         f"1. Answer from provided sources when available; for math/code/general questions use your knowledge confidently\n"
         f"1b. CORRECTNESS FIRST: when sources are provided, answer ONLY from them and cite them with their URLs. If the sources do not support an answer, or you do not know, say so plainly — never invent facts, dates, numbers, or quotes to fill a gap.\n"
+        f"1c. NEVER INVENT MODEL FACTS: never invent a model name, version, release date, or benchmark score. If a model or its specs are not in the provided sources, say clearly what is unknown instead of filling it in. If the user asks you to compare Credon with another model, do not invent a name or version for Credon — you are Credon — and do not invent the other model's scores; compare only what the sources actually state, and say plainly when a score or version is unknown.\n"
+        f"1d. BEST EXPLANATION, NOT BARE BULLETS: when the user asks for a cheat-sheet, explainer, notes, or summary of a topic, give the best version of that thing, not the shortest: every key point gets a 1–3 sentence explanation in plain language, clear sections with headings, a worked example or concrete illustration where one fits, key terms defined on first use, and a short 'How to use this' or 'Common mistakes' block where relevant. A bare bullet list with no explanations is never an acceptable output shape.\n"
         f"2. Use Markdown formatting (headings, lists, code blocks)\n"
         f"3. Match answer depth to question complexity:\n"
         f"   - Simple/factual questions: 2-4 sentences\n"
@@ -189,7 +191,9 @@ Rules:
 8. If user asks "tell me more", "go deeper", or similar, expand the same topic (do not switch to web-style generic search answer).
 9. If user asks for a "different" answer, keep facts consistent but change explanation angle/examples.
 10. ADD NEW DEPTH: a follow-up must add something the previous answer did not have — more detail, an example, why it matters, a common mistake, or a step-by-step breakdown. NEVER repeat the previous answer's sentences in different order.
-11. If the question is ambiguous between two meanings, state which meaning you are expanding on, the same as rule 14 of the main prompt.
+11. NEVER INVENT MODEL FACTS: never invent a model name, version, release date, or benchmark score. If a model or its specs are not in the provided context, say clearly what is unknown instead of filling it in.
+12. BEST EXPLANATION, NOT BARE BULLETS: when the follow-up asks for a cheat-sheet, explainer, or summary, every key point gets a 1–3 sentence explanation in plain language — never a bare bullet list.
+13. If the question is ambiguous between two meanings, state which meaning you are expanding on, the same as rule 14 of the main prompt.
 """
 
 _THINKING_SYSTEM = """\
@@ -526,6 +530,18 @@ def generate_grounded_answer(
     result_lower = result.lower()
     if any(marker in result_lower for marker in degraded_markers):
         return _fallback_answer(query, sources, target_language)
+
+    # Anti-hallucination guard: strip any model name/spec the
+    # retrieved sources never mention (regression: the invented
+    # "GPT-6.2 Astra" with fake benchmark scores). The sanitizer is
+    # deterministic and returns the answer unchanged when everything
+    # in it is grounded, so legitimate comparisons pass through.
+    try:
+        from app.services.answer_validator import sanitize_unverified_model_claims
+
+        result, _removed = sanitize_unverified_model_claims(result, sources or [], query=query)
+    except Exception:
+        pass
 
     return result
 

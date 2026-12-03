@@ -42,6 +42,27 @@ only slips verifiable from general knowledge (e.g. "Rankine" claimed
 as a refrigeration cycle, the nonsense rating "SEER-EIR"); anything
 dubious but unverifiable is left untouched.
 
+Best explanation, not bare bullets (round-3 phone test): the shipped
+"How to create a cheat-sheet quickly" PDF was 10 one-line fragments
+with zero explanations, zero examples, zero structure. A cheat sheet
+must now be the BEST version of the thing asked for:
+  * every key point gets a 1-3 sentence explanation in plain language
+    (see ``build_cheat_sheet_prompt`` — the canonical prompt every
+    cheat-sheet caller should use — and the system-prompt rule in
+    ``generation_v2`` that says the same);
+  * points may be structured dicts {"title", "explanation",
+    "example"}; the renderer prints the title bold, the explanation
+    as body text, and the example as an italic line, keeping each
+    point together on one page;
+  * ``generate_cheat_sheet_pdf`` takes optional ``how_to_use`` text
+    and a ``common_mistakes`` list, rendered as their own sections;
+  * ``assess_cheat_sheet_points`` / ``is_bare_bullet_list`` detect
+    the old failure shape deterministically (a point counts as
+    explained when it carries real explanatory text — >= 15 words or
+    >= 2 sentences, or a non-empty explanation field). The renderer
+    cannot invent explanations for bare points, so the check is the
+    gate: callers must not ship a sheet it flags as bare.
+
 Layout guarantees (added after a shipped cheat-sheet + quiz PDF put
 the "Quiz" heading on the same line as the last bullet and split a
 question from its answer across a page break):
@@ -66,13 +87,16 @@ from pathlib import Path
 from typing import Any
 
 try:  # sanity pass over model-generated points / quiz items
-    from .content_sanity import sanitize_points, sanitize_quiz
+    from .content_sanity import sanitize_points, sanitize_quiz, sanitize_text
 except ImportError:  # pragma: no cover - direct module import
     def sanitize_points(points):  # type: ignore[no-redef]
         return list(points), []
 
     def sanitize_quiz(questions):  # type: ignore[no-redef]
         return [dict(q) for q in questions], []
+
+    def sanitize_text(text):  # type: ignore[no-redef]
+        return text, []
 
 # ---------------------------------------------------------------------------
 # Fonts
@@ -755,50 +779,276 @@ def _split_term_point(point: str) -> tuple[str, str] | None:
     return term, definition
 
 
+def build_cheat_sheet_prompt(topic: str, subject: str = "", from_document: bool = False) -> str:
+    """The canonical cheat-sheet prompt every caller should use.
+
+    It asks for the BEST version of a cheat sheet, not the shortest:
+    every point explained in plain language, key terms defined on
+    first use, a worked example, and "how to use" / "common
+    mistakes" blocks. Points come back as structured objects so the
+    renderer can print title + explanation + example instead of a
+    bare bullet list. (The old prompts asked for "8-12 short points,
+    one per line" — that is exactly what produced the shipped
+    10-bare-bullet PDF.)
+    """
+    subject_hint = f" (subject: {subject})" if subject else ""
+    doc_rule = (
+        "Use ONLY the attached document as the source. Do not add facts from elsewhere.\n"
+        if from_document
+        else ""
+    )
+    return (
+        f"Create the BEST cheat sheet for: {topic}{subject_hint}\n\n"
+        f"{doc_rule}"
+        "This must be the best version of a cheat sheet on this topic, not the shortest. "
+        "A bare bullet list with no explanations is NOT acceptable.\n\n"
+        "Requirements:\n"
+        "1. Cover the topic in clear sections with headings (e.g. key concepts, formulas or rules, worked example).\n"
+        "2. EVERY key point gets a 1-3 sentence explanation in plain language — say what it is AND why it matters. "
+        "Never write a bare one-line point with no explanation.\n"
+        "3. Define every key term on first use.\n"
+        "4. Include at least one worked example or concrete illustration where one fits.\n"
+        "5. End with a short 'How to use this sheet' block and a 'Common mistakes' block (2-4 mistakes).\n\n"
+        "Output ONLY valid JSON, no markdown fences, no other text:\n"
+        '{"cheat_sheet_points": [{"title": "Short point title", '
+        '"explanation": "1-3 plain-language sentences: what it is and why it matters.", '
+        '"example": "A concrete example, or empty string if none fits."}], '
+        '"how_to_use": "2-3 sentences on how to revise with this sheet.", '
+        '"common_mistakes": ["Mistake 1: what goes wrong and how to avoid it.", "..."]}\n'
+        "with 8-12 cheat_sheet_points. If JSON is impossible, output one block per point as "
+        '"Title: explanation in 1-3 sentences. Example: ..." instead — never bare one-line points.'
+    )
+
+
+# A point counts as "explained" when it carries real explanatory
+# text. Threshold calibrated on the two known shapes: the shipped
+# failure was 10 fragments of 7-11 words each ("Start with a clear,
+# focused topic statement"), while genuine explained points run
+# 15+ words ("Safety considerations: proper grounding, explosion
+# proof enclosures for refrigerants, and compliance with NFPA
+# 90A/90B codes." is 15). A second sentence also qualifies, since
+# an explanation is usually more than one sentence.
+_MIN_EXPLAINED_WORDS = 15
+_MIN_EXPLANATION_WORDS = 8  # for a structured dict's explanation field
+
+
+def _point_word_count(text: str) -> int:
+    return len(str(text or "").split())
+
+
+def _point_sentence_count(text: str) -> int:
+    return len([s for s in re.split(r"[.!?]+", str(text or "")) if s.strip()])
+
+
+def point_has_explanation(point: str | dict[str, Any]) -> bool:
+    """True when one cheat-sheet point actually explains something.
+
+    A structured dict point qualifies through its ``explanation`` /
+    ``definition`` field (>= 8 words); a plain-string point qualifies
+    when it runs to >= 15 words or >= 2 sentences. A bare fragment
+    like "Start with a clear, focused topic statement" fails both.
+    """
+    if isinstance(point, dict):
+        explanation = str(
+            point.get("explanation") or point.get("definition") or ""
+        ).strip()
+        if explanation:
+            return (
+                _point_word_count(explanation) >= _MIN_EXPLANATION_WORDS
+                or _point_sentence_count(explanation) >= 2
+            )
+        text = str(
+            point.get("title") or point.get("point") or point.get("term") or ""
+        ).strip()
+    else:
+        text = _strip_markdown(str(point)).strip()
+    return (
+        _point_word_count(text) >= _MIN_EXPLAINED_WORDS
+        or _point_sentence_count(text) >= 2
+    )
+
+
+def assess_cheat_sheet_points(points: list[str | dict[str, Any]]) -> dict[str, Any]:
+    """Score a cheat-sheet point list for the bare-bullet failure.
+
+    Returns {"total", "explained", "bare": [indexes of bare points],
+    "bare_bullet_list": bool}. A list is a bare bullet list when
+    fewer than half its points explain anything.
+    """
+    flags = [point_has_explanation(p) for p in (points or [])]
+    explained = sum(flags)
+    total = len(flags)
+    return {
+        "total": total,
+        "explained": explained,
+        "bare": [i for i, f in enumerate(flags) if not f],
+        "bare_bullet_list": bool(total) and explained * 2 < total,
+    }
+
+
+def is_bare_bullet_list(points: list[str | dict[str, Any]]) -> bool:
+    """True when a cheat-sheet point list is (mostly) bare bullets
+    with no explanations — the shipped failure shape."""
+    return bool(assess_cheat_sheet_points(points)["bare_bullet_list"])
+
+
+def normalize_cheat_sheet_points(
+    points: list[Any] | None, limit: int = 15
+) -> list[str | dict[str, Any]]:
+    """Normalize parsed cheat-sheet points for the PDF renderer.
+
+    Structured dict points keep their shape (title / explanation /
+    example) with generous per-field caps — the old ``[:300]`` cap in
+    the callers cut 1-3 sentence explanations in half. Plain-string
+    points are kept whole up to 1200 chars. Empty entries are dropped.
+    """
+    out: list[str | dict[str, Any]] = []
+    for p in points or []:
+        if isinstance(p, dict):
+            title = str(p.get("title") or p.get("point") or p.get("term") or "").strip()
+            explanation = str(p.get("explanation") or p.get("definition") or "").strip()
+            example = str(p.get("example") or "").strip()
+            if not title and not explanation:
+                continue
+            out.append(
+                {
+                    "title": title[:120],
+                    "explanation": explanation[:1200],
+                    "example": example[:600],
+                }
+            )
+        else:
+            text = str(p).strip()
+            if text:
+                out.append(text[:1200])
+    return out[:limit]
+
+
+def _split_title_explanation(text: str) -> tuple[str, str]:
+    """Split a "Title: explanation..." string, or return (text, "").
+
+    Only splits when the head looks like a title (<= 60 chars) and
+    the tail is real explanatory text (>= 8 words) — a plain sentence
+    with a colon in it stays whole.
+    """
+    m = re.match(r"^(?P<title>[^:–—\n]{2,60}?)\s*[:–—]\s*(?P<rest>.+)$", text, re.DOTALL)
+    if m and _point_word_count(m.group("rest")) >= _MIN_EXPLANATION_WORDS:
+        return m.group("title").strip(), m.group("rest").strip()
+    return text, ""
+
+
+def _normalize_cheat_point(point: str | dict[str, Any]) -> tuple[str, str, str]:
+    """Normalise a point to (title, explanation, example).
+
+    Structured dicts carry the fields directly; plain strings are
+    split on "Title: explanation" when shaped that way, otherwise
+    the whole string is the title with no explanation (rendered
+    as-is — the renderer never invents an explanation).
+    """
+    if isinstance(point, dict):
+        title = str(
+            point.get("title") or point.get("point") or point.get("term") or ""
+        ).strip()
+        explanation = str(
+            point.get("explanation") or point.get("definition") or ""
+        ).strip()
+        example = str(point.get("example") or "").strip()
+        if title and not explanation:
+            title, explanation = _split_title_explanation(_strip_markdown(title))
+        return (
+            _strip_markdown(title),
+            _strip_markdown(explanation),
+            _strip_markdown(example),
+        )
+    text = _strip_markdown(str(point)).strip()
+    title, explanation = _split_title_explanation(text)
+    return title, explanation, ""
+
+
+def _render_cheat_point(pdf: Any, index: int, title: str, explanation: str, example: str) -> None:
+    """Render one cheat-sheet point as a keep-together block: bold
+    numbered title, explanation body, italic example line. The whole
+    block is measured first and moves to the next page when it does
+    not fit — a point is never split across a page break."""
+    num_w = 12
+    body_w = _full_width(pdf) - num_w
+    title_text = f"{index}. {title}" if title else ""
+    pdf.set_font(FONT_FAMILY, "B", 10.5)
+    t_lines = (
+        _measure_lines(pdf, _safe_text(title_text), _full_width(pdf), 5.5, markdown=True)
+        if title_text
+        else 0
+    )
+    e_lines = 0
+    if explanation:
+        pdf.set_font(FONT_FAMILY, "", 10.5)
+        e_lines = _measure_lines(pdf, _safe_text(explanation), body_w, 5.5, markdown=True)
+    x_lines = 0
+    if example:
+        pdf.set_font(FONT_FAMILY, "I", 10)
+        x_lines = _measure_lines(
+            pdf, _safe_text(f"Example: {example}"), body_w, 5.5, markdown=True
+        )
+    needed = (t_lines + e_lines + x_lines) * 5.5 + 2
+    if pdf.get_y() + needed > pdf.page_break_trigger:
+        pdf.add_page()
+
+    if title_text:
+        pdf.set_font(FONT_FAMILY, "B", 10.5)
+        _multi_cell_full(pdf, 5.5, _safe_text(title_text), markdown=True)
+    if explanation:
+        pdf.set_font(FONT_FAMILY, "", 10.5)
+        pdf.set_x(pdf.l_margin + num_w)
+        pdf.multi_cell(w=body_w, h=5.5, text=_safe_text(explanation), markdown=True)
+    if example:
+        pdf.set_font(FONT_FAMILY, "I", 10)
+        pdf.set_text_color(*DIM)
+        pdf.set_x(pdf.l_margin + num_w)
+        pdf.multi_cell(
+            w=body_w, h=5.5, text=_safe_text(f"Example: {example}"), markdown=True
+        )
+        pdf.set_text_color(0, 0, 0)
+    pdf.ln(2)
+
+
 def generate_cheat_sheet_pdf(
     title: str,
-    points: list[str],
+    points: list[str | dict[str, Any]],
     subject: str = "",
+    how_to_use: str = "",
+    common_mistakes: list[str] | None = None,
 ) -> bytes:
     """Generate a compact cheat sheet PDF with key points.
 
     Points pass through the content sanity pass first (see
-    ``content_sanity``). The sheet has a "Key points" numbered list
-    and, when at least two points are shaped "Term: definition", a
-    "Key terms at a glance" summary table built from those points —
-    the table recaps what the list already says, it adds no facts.
+    ``content_sanity``) — structured dict points are sanitized
+    field by field. Each point renders as a keep-together block:
+    bold numbered title, explanation body, italic example line.
+    The sheet has a "Key points" numbered list and, when at least
+    two points are shaped "Term: definition", a "Key terms at a
+    glance" summary table built from those points — the table recaps
+    what the list already says, it adds no facts. ``how_to_use``
+    and ``common_mistakes`` render as their own sections after the
+    table. A bare bullet list is not fixed here — the renderer
+    cannot invent explanations — so callers must build points with
+    ``build_cheat_sheet_prompt`` and check them with
+    ``assess_cheat_sheet_points`` first.
     """
-    points, _corrections = sanitize_points(points)
+    points = _sanitize_cheat_points(points)
     pdf = _new_pdf()
     _brand_header(pdf)
     _title_block(pdf, f"Cheat Sheet: {title}", f"Subject: {subject.title()}" if subject else "")
 
     _section_heading(pdf, "Key points")
-    num_w = 12
     for i, point in enumerate(points, 1):
-        clean_point = _strip_markdown(point).strip()
-        if not clean_point:
+        point_title, explanation, example = _normalize_cheat_point(point)
+        if not point_title and not explanation:
             continue
-        # Don't start a point with a single orphan line at the bottom
-        # of a page — move it whole to the next page instead.
-        pdf.set_font(FONT_FAMILY, "", 10.5)
-        if _remaining_height(pdf) < 12:
-            pdf.add_page()
-        pdf.set_font(FONT_FAMILY, "B", 10.5)
-        pdf.set_x(pdf.l_margin)
-        pdf.cell(num_w, 5.5, f"{i}.")
-        pdf.set_font(FONT_FAMILY, "", 10.5)
-        pdf.multi_cell(
-            w=pdf.w - pdf.l_margin - pdf.r_margin - num_w,
-            h=5.5,
-            text=_safe_text(clean_point),
-            markdown=True,
-        )
-        pdf.ln(2)
+        _render_cheat_point(pdf, i, point_title, explanation, example)
 
     term_rows = [
         row
-        for row in (_split_term_point(_strip_markdown(p).strip()) for p in points)
+        for row in (_split_term_point(_cheat_point_table_text(p)) for p in points)
         if row is not None
     ][:_MAX_TABLE_ROWS]
     if len(term_rows) >= 2:
@@ -828,7 +1078,68 @@ def generate_cheat_sheet_pdf(
                 row.cell(_safe_text(term))
                 row.cell(_safe_text(definition))
 
+    if how_to_use and how_to_use.strip():
+        _section_heading(pdf, "How to use this sheet")
+        pdf.set_font(FONT_FAMILY, "", 10.5)
+        _multi_cell_full(pdf, 5.5, _safe_text(_strip_markdown(how_to_use.strip())), markdown=True)
+        pdf.ln(2)
+
+    if common_mistakes:
+        mistakes = [m for m in (_strip_markdown(str(m)).strip() for m in common_mistakes) if m]
+        if mistakes:
+            _section_heading(pdf, "Common mistakes")
+            for mistake in mistakes:
+                pdf.set_font(FONT_FAMILY, "", 10.5)
+                pdf.set_x(pdf.l_margin + 6)
+                pdf.multi_cell(
+                    w=pdf.w - pdf.l_margin - pdf.r_margin - 6,
+                    h=5.5,
+                    text=_safe_text(f"\u2022 {mistake}"),
+                    markdown=True,
+                )
+                pdf.ln(1)
+
     return _pdf_bytes(pdf)
+
+
+def _sanitize_cheat_points(
+    points: list[str | dict[str, Any]],
+) -> list[str | dict[str, Any]]:
+    """Run the content sanity pass over cheat-sheet points.
+
+    Plain strings go through as before; structured dict points are
+    sanitized field by field so a dict is never stringified into
+    "{'title': ...}" by the text-only sanitizer.
+    """
+    cleaned: list[str | dict[str, Any]] = []
+    for point in points or []:
+        if isinstance(point, dict):
+            new_point = dict(point)
+            for field in ("title", "point", "term", "explanation", "definition", "example"):
+                value = new_point.get(field)
+                if isinstance(value, str) and value.strip():
+                    fixed, _notes = sanitize_text(value)
+                    new_point[field] = fixed
+            cleaned.append(new_point)
+        else:
+            fixed, _notes = sanitize_text(str(point))
+            cleaned.append(fixed)
+    return cleaned
+
+
+def _cheat_point_table_text(point: str | dict[str, Any]) -> str:
+    """The "Term: definition" string a point contributes to the
+    key-terms table: the raw string for plain points, "title:
+    explanation" for structured ones."""
+    if isinstance(point, dict):
+        title = str(
+            point.get("title") or point.get("point") or point.get("term") or ""
+        ).strip()
+        explanation = str(
+            point.get("explanation") or point.get("definition") or ""
+        ).strip()
+        return f"{title}: {explanation}" if title and explanation else title
+    return _strip_markdown(str(point)).strip()
 
 
 def generate_pyq_pdf(

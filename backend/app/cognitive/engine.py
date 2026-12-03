@@ -31,6 +31,20 @@ def _entities(q: str) -> list[str]:
     return re.findall(r"\b([A-Z][a-z]{2,}|\d{4})\b", q)[:8]
 
 
+def _strip_unverified_models(answer: str, query: str, sources: list) -> str:
+    """Drop model names/specs the retrieved sources never mention
+    (regression: the invented "GPT-6.2 Astra" with fake benchmark
+    scores). Deterministic, returns the answer unchanged when
+    everything in it is grounded; never raises."""
+    try:
+        from app.services.answer_validator import sanitize_unverified_model_claims
+
+        cleaned, _claims = sanitize_unverified_model_claims(answer, sources or [], query=query)
+        return cleaned
+    except Exception:
+        return answer
+
+
 class CognitiveEngine:
     def __init__(self) -> None:
         self._states: dict[str, CognitiveState] = {}
@@ -211,14 +225,14 @@ class CognitiveEngine:
             from app.services.credon_brain import credon_answer
             b = credon_answer(query, sources=sources or None, target_language="en")
             if b and len(b.strip()) > 60:
-                return b.strip()
+                return _strip_unverified_models(b.strip(), query, sources)
         except Exception:
             pass
         try:
             from app.services.generation_v2 import generate_grounded_answer
             g = generate_grounded_answer(prompt, sources or [], "en", thinking="")
             if g and len(g.strip()) > 40:
-                return g.strip()
+                return _strip_unverified_models(g.strip(), query, sources)
         except Exception:
             pass
         if _detect_intent(query) == "greeting":

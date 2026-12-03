@@ -4,9 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Message, SessionSummary, Source, WorkspaceFile } from "@/lib/api";
 import { API, domainOf, faviconFor } from "@/lib/api";
 import { Markdown } from "./markdown";
-import { AgentPanel } from "./agent-panel";
 import { RequestError } from "./request-error";
-import { CredonAvatar } from "@/components/credon-avatar";
 import type { CredonState } from "@/components/credon-avatar-registry";
 import { getRate, onSpeakingChange, setRate, TTS_RATES } from "@/lib/speech";
 import {
@@ -343,9 +341,6 @@ export function ChatMessage({
   message,
   index,
   streaming,
-  ackKey = 0,
-  avatarState,
-  isLatestUser = false,
   onRegenerate,
   onFeedback,
   onSuggestion,
@@ -359,25 +354,14 @@ export function ChatMessage({
   message: Message;
   index: number;
   streaming: boolean;
-  /** Ack key for the just-sent user message (0 everywhere else): the
-   * avatar reaction lives ON this message, not in the header. The
-   * workspace passes the current key only to the latest user message,
-   * so exactly one chip ever shows. */
+  /** Retained for call-site compatibility (the workspace still passes
+   * them). They are currently unused: the small avatar chip that used
+   * to sit on the latest user bubble was removed in the round-3 phone
+   * fixes (Swapnil: the sunglasses-smiley next to his own messages
+   * had to go). Avatar reactions live in the header / Activity panel
+   * only now. */
   ackKey?: number;
-  /** The workspace's resolved avatar state (registry's
-   * resolveAvatarState) — the chip mirrors it, so the avatar on the
-   * latest user message REACTS with the run instead of sitting as a
-   * static image: thinking while the model reasons, working at its
-   * laptop while a job runs, celebrating when the answer lands,
-   * confused on an error, sorry when Credon can't do something,
-   * sleeping when the net is off. Same state the header avatar
-   * shows; the ack (ackKey) only adds the ~1.2s happy bounce/bubble
-   * on top. When omitted the chip is idle. */
   avatarState?: CredonState;
-  /** True only for the latest user message: the chip renders on that
-   * bubble whenever it is the latest one — so the reaction is there
-   * after a reload too, not only in the session it was sent in — and
-   * never on older user messages, so there is never a row of avatars. */
   isLatestUser?: boolean;
   onRegenerate?: () => void;
   onFeedback?: (rating: "up" | "down", reason?: string) => void;
@@ -500,31 +484,6 @@ export function ChatMessage({
             style={{ background: "var(--accent-soft)", color: "var(--text)" }}
           >
             {message.text}
-            {/* Credon's reaction, ON the message: a small avatar chip
-              pinned to the bubble's bottom-left corner, on the latest
-              user message only. It is the registry avatar, not a static
-              image: it takes the workspace's resolved `avatarState`, so
-              it reacts with the run — thinking (thought bubble) while
-              the model reasons, working (laptop, typing) while a job
-              runs, celebrating (hops + sparkles) when the answer lands,
-              confused on an error, sorry when Credon can't do something,
-              sleeping when the net is off — the same state the header
-              avatar shows. On a send (ackKey) it first does the ~1.2s
-              ack bounce + happy eyes + its own mini C-mark bubble, then
-              settles into the live state. The look follows the stored
-              look, so changing it in the Activity panel or by a chat
-              command ("wear the wizard hat") changes this chip too.
-              pointer-events-none so it can never block the Edit button
-              or text selection. */}
-            {isLatestUser && (
-              <span
-                className="pointer-events-none absolute -bottom-2.5 -left-2.5"
-                title="Credon got it"
-                aria-hidden
-              >
-                <CredonAvatar size={26} state={avatarState ?? "idle"} ackKey={ackKey} />
-              </span>
-            )}
           </div>
           {!streaming && onEdit && (
             <div className="msg-action-row mt-1 flex justify-end">
@@ -563,7 +522,9 @@ export function ChatMessage({
         on wrong answers (the "Answers" reply about answers.com) and on
         fallback synthesis, so it was a fake signal, not information. */}
 
-      {message.agent && <AgentPanel agent={message.agent} streaming={Boolean(message.streaming)} files={attached} />}
+      {/* The Agent Workspace now docks once below the messages
+        (workspace.tsx) instead of mounting inside every agent
+        message — one workspace per run, fed by live state. */}
 
       <ThinkingBlock
         thinking={message.thinking || ""}

@@ -1,59 +1,21 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { AgentState, ScheduledJob, WorkspaceFile } from "@/lib/api";
+import type { AgentState, ScheduledJob, Source, WorkspaceFile } from "@/lib/api";
 import { API } from "@/lib/api";
-import { IconCheck, IconChevronDown, IconChevronRight, IconClock, IconFolder, IconList, IconTerminalSquare, IconX } from "./icons";
+import { IconClock, IconX } from "./icons";
+import { AgentWorkspace } from "./agent-workspace";
 
-const KIND_LABEL: Record<string, string> = {
-  research: "Research",
-  browse: "Browse",
-  reason: "Reasoning",
-  code: "Code",
-};
+export { AgentWorkspace } from "./agent-workspace";
 
-/* ── Verified step outcomes ─────────────────────────────────────
-   The backend emits one marker line per finished step into the
-   terminal stream: "◇ step <id> outcome: ok|empty|deferred - <summary>".
-   A step counts as done ONLY when its marker says it produced
-   verifiable output (sources / a file / run output). A step that ran
-   but produced nothing shows as empty, never as a green tick. A step
-   the backend deliberately deferred (exam-prep write-files: the PDFs
-   are generated from the final answer, after the steps) shows as
-   WAITING — a clock, neutral styling, never a red ✗. The PDF step
-   later re-emits the marker as ok (files landed) or empty (genuine
-   PDF failure); the later marker wins.
-   Runs streamed before this change have no markers; those fall back
-   to the step status so old history still renders. */
-const OUTCOME_RE = /^◇ step (\d+) outcome: (ok|empty|deferred) - (.*)$/;
-
-type StepOutcome = { ok: boolean; deferred: boolean; note: string };
-
-function parseStepOutcomes(terminal: string[]): Map<number, StepOutcome> {
-  const outcomes = new Map<number, StepOutcome>();
-  for (const line of terminal ?? []) {
-    const m = line.match(OUTCOME_RE);
-    if (m) outcomes.set(Number(m[1]), { ok: m[2] === "ok", deferred: m[2] === "deferred", note: m[3] });
-  }
-  return outcomes;
-}
-
-type Tab = "plan" | "tools" | "terminal" | "files" | "report";
-
-/* ── file downloads ─────────────────────────────────────────────
-   Every file info the agent emits carries `download_url`
-   (GET /api/v1/agent/file?user_id&session_id&path=…), served as an
-   attachment. The Files tab renders a real Download button from it —
-   the file is never only a text preview, and never a bare URL in the
-   answer. WorkspaceFile in lib/api.ts does not declare download_url
-   yet (patch owed there); read it through this local extension so old
-   runs without a URL simply show no button instead of breaking. */
-type DownloadableFile = WorkspaceFile & { download_url?: string };
-
-function downloadHref(file: WorkspaceFile): string | null {
-  const url = (file as DownloadableFile).download_url;
-  return url ? `${API}${url}` : null;
-}
+/* ── AgentPanel is now a thin host ───────────────────────────────
+   The workspace itself lives in agent-workspace.tsx (Plan / Terminal
+   / Browser / Files panes, driven by useAgentWorkspace). This file
+   keeps the two pieces that belong to the panel chrome and must keep
+   working at the existing mount point (message.tsx renders
+   <AgentPanel agent streaming files /> for every agent message):
+   the §5 approval / denial / clarification cards, and the schedule
+   dialog. Nothing about the agent run flow changes. */
 
 /* ── Approval cards (§5.5 rule 5) ───────────────────────────────────
    The executor never runs an ASK tool without a stored approval. When
@@ -163,7 +125,7 @@ function ApprovalCards({ agent }: { agent: AgentState }) {
   }
 
   return (
-    <div className="space-y-2.5 border-b px-4 py-3" style={{ borderColor: "var(--border)" }}>
+    <div className="anim-scale-in mb-3 space-y-2.5 overflow-hidden rounded-2xl border px-4 py-3" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
       {events.map((e, i) => {
         const key = e.approval_id ?? `${e.kind}-${i}`;
         const detail = (e.approval_id ? details[e.approval_id] : undefined) ?? {};
@@ -360,301 +322,36 @@ export function AgentPanel({
   streaming,
   files = [],
   reportText = "",
+  sources = [],
   onSchedule,
 }: {
   agent: AgentState;
   streaming: boolean;
   files?: WorkspaceFile[];
   reportText?: string;
+  /** Sources from the run's `done` event — feeds the Browser pane's
+   * "Sources this run used" list. Optional: without it the pane still
+   * shows the real search/page trail from the terminal lines. Pass
+   * message.sources at the mount point to enable it. */
+  sources?: Source[];
   onSchedule?: () => void;
 }) {
-  const [open, setOpen] = useState(true);
-  const [tab, setTab] = useState<Tab>("plan");
-  const termRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (tab === "terminal") termRef.current?.scrollTo({ top: termRef.current.scrollHeight });
-  }, [agent?.activeTerminal?.length, tab]);
-
-  useEffect(() => {
-    if (files.length > 0 && tab === "plan" && !streaming) setTab("files");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [files.length]);
-
-  useEffect(() => {
-    if (reportText && !streaming) setTab("report");
-  }, [reportText, streaming]);
-
   if (!agent) return null;
-
-  const outcomes = parseStepOutcomes(agent.activeTerminal ?? []);
-  // The counter counts only steps the backend verified as productive.
-  // With no markers (old runs) it falls back to the step status.
-  const doneCount =
-    outcomes.size > 0
-      ? agent.steps.filter((s) => outcomes.get(s.id)?.ok).length
-      : agent.steps.filter((s) => s.status === "done").length;
-  const running = agent.steps.some((s) => s.status === "running");
-  const terminal = agent.activeTerminal ?? [];
-
-  const tabs: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
-    { id: "plan", label: "Plan", icon: <IconList size={13} />, badge: agent.steps.length },
-    { id: "tools", label: "Tools", icon: <IconTerminalSquare size={13} />, badge: agent.toolEvents?.length },
-    { id: "terminal", label: "Terminal", icon: <IconTerminalSquare size={13} /> },
-    { id: "files", label: "Files", icon: <IconFolder size={13} />, badge: files.length },
-    { id: "report", label: "Report", icon: <IconCheck size={13} /> },
-  ];
-
   return (
-    <div className="anim-scale-in mb-3 overflow-hidden rounded-2xl border" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-      {/* header */}
-      <div className="flex items-center gap-2.5 px-4 py-3">
-        <button onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
-          <span className="flex h-6 w-6 items-center justify-center rounded-lg text-[12px]" style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}>
-            ◈
-          </span>
-          <span className="truncate text-[13px] font-medium">Credon Agent</span>
-          <span className="rounded-full px-2 py-0.5 font-mono text-[11px]" style={{ background: "var(--surface-2)", color: "var(--text-dim)" }}>
-            {doneCount}/{agent.steps.length}
-          </span>
-          {running && (
-            <span className="flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px]" style={{ background: "var(--accent-softer)", color: "var(--accent-text)" }}>
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
-              working
-            </span>
-          )}
-          <span className="ml-auto text-[var(--text-faint)]">
-            {open ? <IconChevronDown size={15} /> : <IconChevronRight size={15} />}
-          </span>
-        </button>
-        {onSchedule && (
-          <button
-            onClick={onSchedule}
-            title="Schedule this goal to run later"
-            className="flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.05]"
-            style={{ color: "var(--text-faint)" }}
-          >
-            <IconClock size={14} />
-          </button>
-        )}
-      </div>
-
-      {open && (
-        <>
-          {/* approval / denial / clarification cards (§5) */}
-          <ApprovalCards agent={agent} />
-
-          {/* tab bar */}
-          <div className="flex gap-1 border-t px-3 pt-2" style={{ borderColor: "var(--border)" }}>
-            {tabs.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => setTab(t.id)}
-                className="flex items-center gap-1.5 rounded-t-lg border-b-2 px-2.5 py-1.5 text-[12px] font-medium transition-colors"
-                style={{
-                  borderColor: tab === t.id ? "var(--accent)" : "transparent",
-                  color: tab === t.id ? "var(--text)" : "var(--text-faint)",
-                }}
-              >
-                {t.icon}
-                {t.label}
-                {t.badge ? (
-                  <span className="rounded-full px-1.5 text-[10px]" style={{ background: "var(--surface-3)", color: "var(--text-dim)" }}>
-                    {t.badge}
-                  </span>
-                ) : null}
-              </button>
-            ))}
-          </div>
-
-          <div className="border-t p-4" style={{ borderColor: "var(--border)" }}>
-            {tab === "plan" && (
-              <div className="space-y-0.5">
-                {agent.steps.map((step, i) => {
-                  const outcome = outcomes.get(step.id);
-                  const verifiedDone = outcome?.ok === true;
-                  // Deferred is neither done nor empty: the step is waiting
-                  // on a later stage by design. It must never render red.
-                  const isDeferred = outcome?.deferred === true;
-                  const verifiedEmpty = outcome?.ok === false && !isDeferred;
-                  // With an outcome marker, the marker decides: a step the
-                  // backend reported as empty never shows a green tick.
-                  const showDone = outcome ? verifiedDone : step.status === "done";
-                  return (
-                    <div key={step.id} className="anim-fade-up flex items-start gap-3 rounded-lg px-2 py-1.5" style={{ animationDelay: `${i * 0.05}s` }}>
-                      <span
-                        className={`mt-[1px] flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full text-[10px] ${
-                          showDone
-                            ? "text-emerald-400"
-                            : verifiedEmpty
-                              ? "text-red-400"
-                              : isDeferred
-                                ? ""
-                                : step.status === "running"
-                                  ? "pulse-dot text-[var(--accent-text)]"
-                                  : ""
-                        }`}
-                        style={{
-                          background: showDone ? "rgba(74,222,128,0.15)" : verifiedEmpty ? "rgba(248,113,113,0.15)" : isDeferred ? "var(--surface-2)" : step.status === "running" ? "var(--accent-soft)" : "transparent",
-                          border: step.status === "pending" && !verifiedEmpty && !isDeferred ? "1px solid var(--border-strong)" : "none",
-                          color: isDeferred ? "var(--text-dim)" : undefined,
-                        }}
-                      >
-                        {showDone ? "✓" : verifiedEmpty ? "✕" : isDeferred ? <IconClock size={11} /> : step.status === "running" ? "•" : ""}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-[13.5px] leading-snug" style={{ color: step.status === "pending" ? "var(--text-faint)" : "var(--text)" }}>
-                          {step.title}
-                        </p>
-                        {step.status !== "pending" && (
-                          <p className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>
-                            {KIND_LABEL[step.kind] ?? step.kind}
-                            {step.status === "running" && !outcome && <span className="shimmer-text"> · in progress…</span>}
-                            {isDeferred && <span> · waiting</span>}
-                          </p>
-                        )}
-                        {outcome && (
-                          <p className="mt-0.5 text-[11.5px] leading-snug" style={{ color: verifiedEmpty ? "rgba(248,113,113,0.85)" : "var(--text-faint)" }}>
-                            {isDeferred ? `Waiting — ${outcome.note}` : verifiedEmpty ? `Empty — ${outcome.note}` : outcome.note}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {tab === "tools" && (
-              <div className="space-y-3">
-                <div className="rounded-xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                  <p className="text-[12px] font-semibold" style={{ color: "var(--text)" }}>Server-authorized capabilities</p>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {Object.entries(agent.capabilities || {}).map(([name, enabled]) => (
-                      <span key={name} className="rounded-full px-2 py-0.5 font-mono text-[10.5px]" style={{ background: enabled ? "rgba(74,222,128,0.14)" : "rgba(248,113,113,0.10)", color: enabled ? "rgba(74,222,128,0.9)" : "rgba(248,113,113,0.8)" }}>
-                        {enabled ? "✓" : "×"} {name}
-                      </span>
-                    ))}
-                  </div>
-                  {!agent.unsafeEnabled && <p className="mt-2 text-[11.5px]" style={{ color: "var(--text-faint)" }}>Unsafe operations remain disabled until the authenticated owner enables them server-side.</p>}
-                </div>
-                {(agent.toolEvents || []).length === 0 ? (
-                  <p className="py-6 text-center text-[12.5px]" style={{ color: "var(--text-faint)" }}>
-                    {streaming ? "Tool calls will appear here as the agent runs." : "No tools were used in this run — nothing was produced here."}
-                  </p>
-                ) : (agent.toolEvents || []).map((evt, i) => (
-                  <div key={`${evt.name}-${i}`} className="rounded-xl border p-3" style={{ borderColor: "var(--border)" }}>
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="font-mono text-[12px]" style={{ color: "var(--text)" }}>{evt.name}</span>
-                      <span className="rounded-full px-2 py-0.5 font-mono text-[10px]" style={{ background: "var(--surface-2)", color: evt.status === "ok" ? "rgba(74,222,128,0.9)" : "rgba(248,113,113,0.85)" }}>{evt.status}</span>
-                    </div>
-                    {evt.output && <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-[11px]" style={{ color: "var(--text-dim)" }}>{evt.output}</pre>}
-                    {!!evt.files_changed?.length && <p className="mt-2 font-mono text-[10.5px]" style={{ color: "var(--text-faint)" }}>changed: {evt.files_changed.join(", ")}</p>}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {tab === "terminal" && (
-              <div className="overflow-hidden rounded-xl border" style={{ borderColor: "var(--border)", background: "#0a0a0c" }}>
-                <div className="flex items-center justify-between border-b px-3 py-2" style={{ borderColor: "var(--border)" }}>
-                  <span className="font-mono text-[10.5px] tracking-wide text-white/35">credon-agent · sandbox</span>
-                  <span className="font-mono text-[10px]" style={{ color: streaming ? "rgba(74,222,128,0.8)" : "rgba(255,255,255,0.25)" }}>
-                    {streaming ? "● live" : "idle"}
-                  </span>
-                </div>
-                <div ref={termRef} className="max-h-64 min-h-[120px] overflow-y-auto p-3">
-                  {terminal.length === 0 && (
-                    <div className="term-line" style={{ color: "rgba(255,255,255,0.25)" }}>
-                      {streaming ? "waiting for steps…" : "No terminal output was produced in this run."}
-                    </div>
-                  )}
-                  {terminal.map((line, i) => (
-                    <div
-                      key={i}
-                      className="term-line"
-                      style={{
-                        color: line.startsWith("✓") || line.startsWith("→")
-                          ? "rgba(74,222,128,0.9)"
-                          : line.startsWith("$") || line.startsWith("◇") || line.startsWith("[")
-                            ? "rgba(240,149,108,0.85)"
-                            : line.startsWith("stderr") || line.toLowerCase().includes("error") || line.startsWith("✕")
-                              ? "rgba(248,113,113,0.85)"
-                              : "rgba(255,255,255,0.62)",
-                      }}
-                    >
-                      {line}
-                    </div>
-                  ))}
-                  {streaming && <div className="term-line term-caret" style={{ color: "rgba(255,255,255,0.3)" }} />}
-                </div>
-              </div>
-            )}
-
-            {tab === "files" && (
-              <div className="space-y-1.5">
-                {agent.filesChanged?.length ? (
-                  <div className="rounded-xl border p-3 font-mono text-[11px]" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
-                    Changed in this run: {agent.filesChanged.join(", ")}
-                  </div>
-                ) : null}
-                {files.length === 0 && (
-                  <p className="py-6 text-center text-[12.5px]" style={{ color: "var(--text-faint)" }}>
-                    {streaming
-                      ? "Files the agent writes will appear here — scripts, outputs, reports."
-                      : "No files were written in this run."}
-                  </p>
-                )}
-                {files.map((file) => {
-                  const href = downloadHref(file);
-                  return (
-                    <div key={file.path} className="rounded-xl border" style={{ borderColor: "var(--border)" }}>
-                      <div className="flex items-center gap-2.5 px-3.5 py-2.5 text-[13px]">
-                        <IconFolder size={14} style={{ color: "var(--text-faint)" }} />
-                        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" style={{ color: "var(--text)" }}>
-                          {file.path}
-                        </span>
-                        <span className="font-mono text-[10.5px]" style={{ color: "var(--text-faint)" }}>
-                          {file.size > 1024 ? `${(file.size / 1024).toFixed(1)}kb` : `${file.size}b`}
-                        </span>
-                        {href && (
-                          <a
-                            href={href}
-                            download={file.path.split("/").pop()}
-                            className="shrink-0 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-white"
-                            style={{ background: "var(--accent)" }}
-                          >
-                            Download
-                          </a>
-                        )}
-                      </div>
-                      <details className="group">
-                        <summary className="cursor-pointer px-3.5 pb-2 text-[11.5px]" style={{ color: "var(--text-faint)" }}>
-                          Preview
-                        </summary>
-                        <pre className="max-h-48 overflow-auto border-t px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
-                          {file.preview}
-                        </pre>
-                      </details>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {tab === "report" && (
-              <div className="max-h-64 overflow-y-auto rounded-xl border p-3.5 text-[13px] leading-relaxed whitespace-pre-wrap" style={{ borderColor: "var(--border)", color: "var(--text-dim)" }}>
-                {reportText
-                  ? `${reportText.slice(0, 2400)}${reportText.length > 2400 ? "\n…" : ""}`
-                  : streaming
-                    ? "The final report will appear here when the run completes."
-                    : "No report was produced in this run."}
-              </div>
-            )}
-          </div>
-        </>
-      )}
-    </div>
+    <>
+      {/* Approval cards sit above the workspace so an ASK is never
+        buried under a tab. They render only when the run emitted a
+        tool event for one. */}
+      <ApprovalCards agent={agent} />
+      <AgentWorkspace
+        agent={agent}
+        streaming={streaming}
+        files={files}
+        sources={sources}
+        reportText={reportText}
+        onSchedule={onSchedule}
+      />
+    </>
   );
 }
 

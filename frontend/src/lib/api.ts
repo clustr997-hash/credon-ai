@@ -31,6 +31,8 @@ export type AgentStep = {
   detail?: string;
   status?: "pending" | "running" | "done";
   terminal?: string[];
+  url?: string;
+  search_query?: string;
 };
 
 export type AgentToolEvent = {

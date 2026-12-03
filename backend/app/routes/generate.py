@@ -6,6 +6,7 @@ Supports JSON (for frontend rendering) and PDF (for download).
 from __future__ import annotations
 
 import io
+import json
 from datetime import datetime
 
 from fastapi import APIRouter, Query
@@ -16,9 +17,11 @@ from app.services.generation_v2 import generate_grounded_answer
 from app.services.retrieval_v2 import retrieve_sources
 from app.services.credon_brain import credon_answer
 from app.services.doc_generator import (
+    build_cheat_sheet_prompt,
     generate_notes_pdf,
     generate_cheat_sheet_pdf,
     generate_pyq_pdf,
+    normalize_cheat_sheet_points,
 )
 from app.services.chat_store import get_transcript, list_sessions
 
@@ -104,17 +107,9 @@ async def generate_cheatsheet(
     user_id: str = Query("anonymous"),
 ):
     """Generate a micro cheat sheet for quick revision."""
-    prompt = (
-        f"Create a MICRO CHEAT SHEET for: {topic}\n\n"
-        f"Format it as:\n"
-        f"- Maximum 1 page\n"
-        f"- Key formulas/rules in boxes\n"
-        f"- One-liner definitions\n"
-        f"- Must-remember facts\n"
-        f"- Common exam tricks\n"
-        f"- Mnemonics if applicable\n\n"
-        f"Keep it extremely concise — this is for last-minute revision!"
-    )
+    # Canonical prompt: best version, every point explained — never
+    # the old "one-liner definitions" shape that shipped bare bullets.
+    prompt = build_cheat_sheet_prompt(topic)
 
     sources = retrieve_sources(topic, max_results=3)
     cheatsheet = generate_grounded_answer(prompt, sources, "en", model=None, thinking="")
@@ -223,26 +218,42 @@ async def export_cheatsheet_pdf(
     user_id: str = Query("anonymous"),
 ):
     """Generate and download a cheat sheet as PDF."""
-    prompt = (
-        f"Create a MICRO CHEAT SHEET for: {topic}\n\n"
-        f"Format: Maximum 1 page, key formulas, one-liner definitions, must-remember facts, exam tricks, mnemonics.\n"
-        f"Output ONLY the cheat sheet points, one per line, no headers."
-    )
+    prompt = build_cheat_sheet_prompt(topic, subject)
 
     sources = retrieve_sources(topic, max_results=3)
     raw = generate_grounded_answer(prompt, sources, "en", model=None, thinking="")
     if not raw or len(raw) < 30:
         raw = f"Key points about {topic} — content generation limited."
 
-    # Split into points
-    points = [line.strip() for line in raw.split("\n") if line.strip() and not line.strip().startswith("#")]
+    # The canonical prompt returns structured JSON: explained points
+    # plus how-to-use / common-mistakes. Fall back to line-split
+    # strings only when the model did not return JSON.
+    points: list[str | dict[str, Any]] = []
+    how_to_use = ""
+    common_mistakes: list[str] | None = None
+    parsed = None
+    try:
+        text = raw.strip()
+        if text.startswith("```"):
+            text = text.strip("`").strip()
+            if text.lower().startswith("json"):
+                text = text[4:].strip()
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001 - fall back to line-split below
+        parsed = None
+    if isinstance(parsed, dict):
+        points = normalize_cheat_sheet_points(parsed.get("cheat_sheet_points"))
+        how_to_use = str(parsed.get("how_to_use") or "")
+        common_mistakes = [str(m) for m in (parsed.get("common_mistakes") or []) if str(m).strip()]
     if not points:
-        points = [raw]
+        points = [line.strip() for line in raw.split("\n") if line.strip() and not line.strip().startswith("#")]
 
     pdf_bytes = generate_cheat_sheet_pdf(
         title=topic,
         points=points,
         subject=subject,
+        how_to_use=how_to_use,
+        common_mistakes=common_mistakes,
     )
 
     safe_name = topic[:30].replace(" ", "-").replace("/", "-")

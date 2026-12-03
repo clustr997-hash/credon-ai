@@ -113,31 +113,33 @@ export function ArtifactPanel({
         )}
       </div>
 
-      {/* refine bar */}
+      {/* refine bar — the input is OPTIONAL extra instruction only:
+        Refine is always enabled, and tapping it (or Enter) with an
+        empty input refines immediately with the default instruction
+        (workspace.tsx refineArtifact). The old disabled-until-typed
+        behaviour left Swapnil stuck at "Refine this document" with no
+        way forward unless he typed something. */}
       <div className="border-t p-3" style={{ borderColor: "var(--border)" }}>
         <div className="flex items-center gap-2">
           <input
             value={refineInput}
             onChange={(e) => setRefineInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && refineInput.trim()) {
+              if (e.key === "Enter") {
                 onRefine(refineInput.trim(), text);
                 setRefineInput("");
               }
             }}
-            placeholder="Tell Credon what to change in this document…"
+            placeholder="Tell Credon what to change (optional — Refine works without it)…"
             className="h-10 min-w-0 flex-1 rounded-xl border px-3.5 text-[13.5px] outline-none placeholder:text-[var(--text-faint)]"
             style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text)" }}
           />
           <button
             onClick={() => {
-              if (refineInput.trim()) {
-                onRefine(refineInput.trim(), text);
-                setRefineInput("");
-              }
+              onRefine(refineInput.trim(), text);
+              setRefineInput("");
             }}
-            disabled={!refineInput.trim()}
-            className="h-10 shrink-0 rounded-xl px-4 text-[13px] font-medium text-white transition-transform hover:-translate-y-px disabled:opacity-40"
+            className="h-10 shrink-0 rounded-xl px-4 text-[13px] font-medium text-white transition-transform hover:-translate-y-px"
             style={{ background: "var(--accent)" }}
           >
             Refine

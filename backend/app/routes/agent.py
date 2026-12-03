@@ -329,9 +329,13 @@ def _exam_prep_plan(goal: str) -> list[dict[str, Any]]:
         {"id": 2, "kind": "reason", "title": "Draft cheat-sheet and quiz",
          "detail": (
              "From the research above, write 8-12 cheat-sheet points and exactly "
-             "10 quiz questions with short answers. Output them ONLY as a JSON block: "
-             '{"cheat_sheet_points": ["..."], '
-             '"quiz": [{"question": "...", "answer": "..."}]}'
+             "10 quiz questions with short answers. Every cheat-sheet point must be "
+             "EXPLAINED: output them ONLY as a JSON block: "
+             '\'{"cheat_sheet_points": [{"title": "Short point title", '
+             '"explanation": "1-3 plain-language sentences: what it is and why it matters.", '
+             '"example": "A concrete example, or empty string."}], '
+             '"quiz": [{"question": "...", "answer": "..."}]}\' '
+             "Never write bare one-line points with no explanation."
          )},
         {"id": 3, "kind": "code", "title": "Write cheat-sheet and quiz files",
          "detail": "Files are generated from the structured cheat-sheet and quiz in the final PDF step; no Python needed for this step.",
@@ -636,7 +640,12 @@ def _extract_exam_structured(text: str) -> tuple[list[str], list[dict[str, str]]
     """
     parsed = _extract_json(text)
     if isinstance(parsed, dict):
-        points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()]
+        # Points may be structured dicts {title, explanation, example}
+        # — normalize keeps that shape with generous caps. The old
+        # [:300] cut 1-3 sentence explanations in half.
+        from app.services.doc_generator import normalize_cheat_sheet_points
+
+        points = normalize_cheat_sheet_points(parsed.get("cheat_sheet_points"))
         quiz: list[dict[str, str]] = []
         for item in (parsed.get("quiz") or []):
             if not isinstance(item, dict):
@@ -663,7 +672,7 @@ def _extract_exam_structured(text: str) -> tuple[list[str], list[dict[str, str]]
                 current_section = ""
             continue
         if current_section == "sheet" and re.match(r"^([-*•]|\d+[.)])\s+", stripped):
-            points.append(re.sub(r"^([-*•]|\d+[.)])\s+", "", stripped)[:300])
+            points.append(re.sub(r"^([-*•]|\d+[.)])\s+", "", stripped)[:1200])
         elif current_section == "quiz":
             m_q = re.match(r"^(?:Q\s*\d+|\d+)[.)]\s+(.+)", stripped)
             m_a = re.match(r"^(?:Ans(?:wer)?)\s*[:\-]\s*(.+)", stripped, re.I)
@@ -706,13 +715,18 @@ def _make_exam_pdfs(
             "You are extracting structured exam-prep data. Use ONLY the report below.\n"
             f"Goal: {req.goal}\n\nReport:\n{final_answer[:6000]}\n\n"
             "Return ONLY valid JSON, no markdown fences, no other text:\n"
-            '{"cheat_sheet_points": ["8-12 short points"], '
-            '"quiz": [{"question": "...", "answer": "..."}]} with exactly 10 quiz items.'
+            '{"cheat_sheet_points": [{"title": "Short point title", '
+            '"explanation": "1-3 plain-language sentences: what it is and why it matters.", '
+            '"example": "A concrete example, or empty string."}], '
+            '"quiz": [{"question": "...", "answer": "..."}]} with 8-12 cheat-sheet points '
+            "and exactly 10 quiz items. Never write bare one-line points with no explanation."
         )
         try:
             parsed = _extract_json(generate_agent_sync([{"role": "user", "content": struct_prompt}]) or "")
             if isinstance(parsed, dict):
-                points = [str(p).strip()[:300] for p in (parsed.get("cheat_sheet_points") or []) if str(p).strip()][:15]
+                from app.services.doc_generator import normalize_cheat_sheet_points
+
+                points = normalize_cheat_sheet_points(parsed.get("cheat_sheet_points"))
                 quiz = [
                     {"question": str(item.get("question") or "").strip()[:400],
                      "answer": str(item.get("answer") or "").strip()[:400]}
@@ -937,7 +951,11 @@ async def _agent_stream(req: AgentRunRequest) -> AsyncGenerator[str, None]:
     yield _sse({"type": "status", "stage": "planning", "message": f"{engine}: analyzing goal and drafting plan..."})
     plan = _build_plan(req.goal, req.max_steps, req.context, ws, req.is_follow_up)
     yield _sse({"type": "plan", "goal": req.goal, "steps": [
-        {k: step[k] for k in ("id", "kind", "title", "detail")} for step in plan
+        # url / search_query ride along so the workspace's Browser pane
+        # can show the exact sites a browse step plans to visit and the
+        # exact query a research step plans to run — before the step
+        # runs. .get() because the forced exam-prep plan has no url key.
+        {k: step.get(k, "") for k in ("id", "kind", "title", "detail", "url", "search_query")} for step in plan
     ]})
     yield _sse({"type": "capabilities", "capabilities": tools.capabilities(), "unsafe_enabled": tools.unsafe_enabled})
 
