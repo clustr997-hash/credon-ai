@@ -83,7 +83,10 @@ print("OK: GPU present.")
 # for Granite 4.2 (separate lm_head) — see the intro cell. Plain transformers +
 # PEFT is the loader for this notebook, so only those packages are installed.
 # jinja2 is required: apply_chat_template renders the shipped chat template.
-!pip install trl peft accelerate bitsandbytes datasets transformers jinja2
+# trl + transformers are PINNED: the unpinned install pulled TRL 1.x + transformers 5.x,
+# whose SFTConfig/SFTTrainer APIs dropped warmup_ratio, tokenizer=, max_seq_length —
+# the train cell below is written for exactly this combo (verified 3 Dec 2026).
+!pip install trl==1.19.0 transformers==5.25.1 peft accelerate bitsandbytes datasets jinja2
 
 # --- cell 3 (code) ---
 print("=== Cell 3: import check ===")
@@ -261,17 +264,22 @@ else:
         ),
     )
     model.print_trainable_parameters()
+    # TRL 1.x API (trl 1.19.0 + transformers 5.25.1, pinned above): the trainer takes
+    # processing_class (not tokenizer), and dataset_text_field / max_length / packing live
+    # in SFTConfig (max_seq_length was renamed max_length). transformers 5.x also dropped
+    # warmup_ratio — warmup_steps is used instead.
     trainer = SFTTrainer(
         model=model,
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         train_dataset=train_ds,
-        dataset_text_field="text",
-        max_seq_length=MAX_SEQ_LENGTH,
-        packing=False,
         args=SFTConfig(
+            dataset_text_field="text",
+            max_length=MAX_SEQ_LENGTH,
+            packing=False,
             per_device_train_batch_size=1,
             gradient_accumulation_steps=8,
-            warmup_ratio=0.05,
+            # 10 steps is ~5% of the 189 total steps — the same warmup as before.
+            warmup_steps=10,
             num_train_epochs=NUM_EPOCHS,
             learning_rate=LEARNING_RATE,
             logging_steps=1,
@@ -292,7 +300,7 @@ else:
             gradient_checkpointing_kwargs={"use_reentrant": False},
         ),
     )
-    print(f"Training: {len(rows)} examples, {NUM_EPOCHS} epochs, effective batch 8 (1 x 8), lr {LEARNING_RATE} cosine, warmup 5%")
+    print(f"Training: {len(rows)} examples, {NUM_EPOCHS} epochs, effective batch 8 (1 x 8), lr {LEARNING_RATE} cosine, warmup 10 steps")
     print(f"Checkpoints: every {SAVE_STEPS} steps into {OUT_DIR}/checkpoint-* (keep last {SAVE_TOTAL_LIMIT}); resume with RESUME_FROM_CHECKPOINT.")
     print("Note: per-device batch is 1 (not 2 as in the Colab version) — training VRAM on the 15 GB T4")
     print("exceeds the 9.7 GB inference peak from the bake-off, so the smaller batch is the safer choice.")
