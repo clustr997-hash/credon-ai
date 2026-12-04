@@ -190,7 +190,7 @@ if _free_gb < MIN_SCRATCH_GB:
 BNB = BitsAndBytesConfig(
     load_in_4bit=True,
     bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype=torch.bfloat16,
+    bnb_4bit_compute_dtype=torch.float16,
     bnb_4bit_use_double_quant=True,
 )
 tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
@@ -202,14 +202,14 @@ if tokenizer.pad_token is None:
 print("Chat template: the tokenizer's own shipped template (left as-is).")
 print("Pad token:", tokenizer.pad_token, "| eos token:", tokenizer.eos_token)
 # device_map={"": "cuda:0"} is REQUIRED — never "auto". "auto" sizes placement
-# from the bf16 weights (~17 GB), decides the 15 GB T4 cannot hold the model,
+# from the full-precision weights (~17 GB), decides the 15 GB T4 cannot hold the model,
 # and offloads modules to CPU — which the 4-bit loader then refuses.
 # The quantized weights are ~5-7 GB and fit on the single GPU.
 model = AutoModelForCausalLM.from_pretrained(
     BASE_MODEL,
     quantization_config=BNB,
     device_map={"": "cuda:0"},
-    torch_dtype=torch.bfloat16,
+    torch_dtype=torch.float16,
     attn_implementation="sdpa",
 )
 model.config.use_cache = False
@@ -217,7 +217,7 @@ model = prepare_model_for_kbit_training(
     model, use_gradient_checkpointing=True,
     gradient_checkpointing_kwargs={"use_reentrant": False},
 )
-print(f"Model loaded: {BASE_MODEL}, 4-bit NF4, bf16 compute, max_seq_length={MAX_SEQ_LENGTH}")
+print(f"Model loaded: {BASE_MODEL}, 4-bit NF4, fp16 compute, max_seq_length={MAX_SEQ_LENGTH}")
 print("OK: base model ready. The LoRA adapter is attached in Cell 8 (fresh train) or loaded from disk there (re-run).")
 
 # --- cell 7 (code) ---
@@ -305,14 +305,17 @@ else:
     import math
     _planned_steps = math.ceil(len(rows) / 8) * NUM_EPOCHS
     print(f"Planned training steps: {_planned_steps} ({len(rows)} examples x {NUM_EPOCHS} epochs, effective batch 8)")
-    # AMP GUARD (Version 3 lesson): the mixed-precision flags MUST match the
-    # model dtype. Cell 6 loads the model in bf16 (BNB compute dtype bf16 +
-    # torch_dtype bf16), so the LoRA gradients are bf16. fp16=True builds a
-    # GradScaler, and GradScaler cannot unscale bf16 gradients — Version 3
-    # died on the first training step with NotImplementedError
-    # '_amp_foreach_non_finite_check_and_unscale_cuda' not implemented for
-    # 'BFloat16'. Derive the flags from the BNB config so they can never
-    # drift from the model dtype again; print them so the log shows them.
+    # AMP GUARD (Version 3 + 4 lessons): the mixed-precision flags MUST match
+    # the model dtype. Cell 6 loads the model in fp16 (BNB compute dtype fp16
+    # + torch_dtype fp16), so fp16=True here is CORRECT — GradScaler is the
+    # right scaler for fp16, and the 50-example pilot trained fine this way
+    # on a T4. Do NOT switch the model back to bf16: Version 3 died because
+    # fp16 flags (GradScaler) cannot unscale bf16 gradients, and Version 4
+    # died the other way — pure bf16 hits "gemm input type BFloat16 and
+    # output type float is only supported for CUDA devices with compute
+    # capability 8.0 or higher" on the T4 (sm75). Derive the flags from the
+    # BNB config so they can never drift from the model dtype again; print
+    # them so the log shows them.
     _COMPUTE_DTYPE = BNB.bnb_4bit_compute_dtype
     _USE_BF16 = _COMPUTE_DTYPE == torch.bfloat16
     _USE_FP16 = _COMPUTE_DTYPE == torch.float16
@@ -345,13 +348,14 @@ else:
             save_steps=SAVE_STEPS,
             save_total_limit=SAVE_TOTAL_LIMIT,
             report_to="none",
-            # Pure bf16, no GradScaler — flags come from the AMP guard above
-            # (derived from the model's bf16 compute dtype). Never set fp16
-            # here while the model is bf16: GradScaler cannot unscale bf16
-            # gradients (Version 3, first step). The T4 has no bf16 tensor
-            # cores so bf16 runs slower than on Ampere — but it runs (the
-            # bake-off ran bf16 inference on this same T4), and torch reports
-            # bf16 as supported on it, so transformers accepts bf16 here.
+            # Pure fp16 with GradScaler — flags come from the AMP guard above
+            # (derived from the model's fp16 compute dtype). GradScaler is
+            # correct for fp16; it is only wrong for bf16 (Version 3, first
+            # step). bf16 was tried in Version 4 and failed on the T4 anyway:
+            # the bf16->float GEMM needs compute capability 8.0+, the T4 is
+            # 7.5. So fp16 is the T4 recipe — the same one the 50-example
+            # pilot trained fine with. (bf16 inference worked in the
+            # bake-off, but training's GEMM step is what breaks.)
             bf16=_USE_BF16,
             fp16=_USE_FP16,
             gradient_checkpointing=True,
