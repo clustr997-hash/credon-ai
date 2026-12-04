@@ -11,7 +11,7 @@
 #
 # **Loader decision — plain transformers + PEFT, NO Unsloth for Granite.** Unsloth's optimised Granite path is disabled in current main (its loader dispatches only llama/mistral/gemma/gemma2/qwen2/qwen3), and its patcher assumes tied weights (`lm_head == embed_tokens`), which is FALSE for Granite 4.2 (`tie_word_embeddings: false`, separate `lm_head`) — forcing it would silently discard the real `lm_head`. Granite 4.2 8B is a plain dense transformer (native `GraniteForCausalLM` in transformers >= 4.57, no remote code needed), so the standard bitsandbytes + PEFT path below is the correct one. LoRA targets are the same list as the Colab v1 notebook: `q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj`.
 #
-# **Kaggle settings (set before running):** Settings panel → Accelerator **GPU T4 x2**, Internet **ON** (needs a phone-verified Kaggle account — Kaggle asks for phone verification before enabling internet/GPU). Run with **Save & Run All** (runs as its own session, no idle timeout) rather than running cells by hand. Tested account: **Shinde090907** (phone-verified).
+# **Kaggle settings (set before running):** Settings panel → Accelerator **GPU T4 x2**, Internet **ON** (needs a phone-verified Kaggle account — Kaggle asks for phone verification before enabling internet/GPU). Run with **Save & Run All** (runs as its own session, no idle timeout) rather than running cells by hand. Tested account: **Shinde090907** (phone-verified). The notebook itself hides the second T4 (Cell 1 sets `CUDA_VISIBLE_DEVICES=0`) — TRL's SFTTrainer refuses DataParallel, so training must see exactly one GPU (Version 2 died on this, 4 Dec 2026).
 #
 # **Time:** roughly **60–120 minutes** total (install ~5–10 min, model load ~3–5 min, training ~30–60 min, eval ~10–20 min) — inside Kaggle's 12-hour session limit. That is ~2 hours of the 30 hrs/week free GPU quota.
 #
@@ -24,6 +24,14 @@
 # --- cell 1 (code) ---
 # === Cell 1: v1 config (Kaggle) — change these, then Run all ===
 import os, shutil, subprocess, sys
+# SINGLE GPU ONLY — Kaggle T4 x2 exposes 2 GPUs, and TRL's SFTTrainer REFUSES
+# nn.DataParallel (ValueError at trainer creation — Version 2 died on this,
+# 4 Dec 2026 ~01:18 IST, before any training step). Hiding the second GPU here,
+# BEFORE torch is imported in the env check below, makes torch see exactly 1
+# device, so Trainer never wraps the model in DataParallel. nvidia-smi still
+# shows 2 GPUs (it ignores this variable); only torch honours it.
+# Never remove this line.
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 # Kaggle: point the Hugging Face cache at SCRATCH disk (/tmp), not /kaggle/working.
 # /kaggle/working is the 20 GB saved-output area — a single full-precision model
 # download (~17 GB for Granite 4.2 8B) would nearly fill it. /tmp is wiped when
@@ -73,11 +81,17 @@ print("CUDA available:", torch.cuda.is_available())
 if torch.cuda.is_available():
     print("GPU:", torch.cuda.get_device_name(0))
     print("GPU memory (GB):", round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1))
+    print("Visible GPUs to torch:", torch.cuda.device_count(), "(CUDA_VISIBLE_DEVICES=0 hides the 2nd T4 — the trainer must see exactly 1)")
 assert torch.cuda.is_available(), "NO GPU — in Kaggle, open Settings (right panel) > Accelerator > GPU T4 x2, then run again."
+assert torch.cuda.device_count() == 1, f"Expected exactly 1 visible GPU, got {torch.cuda.device_count()} — SFTTrainer refuses DataParallel on 2 GPUs; check Cell 1 sets CUDA_VISIBLE_DEVICES=0 before torch is imported."
 print("OK: GPU present.")
 
 # --- cell 2 (code) ---
-%%capture
+# No %%capture on this cell, on purpose: if this install fails, its error must
+# be VISIBLE in the log. Version 2 (4 Dec 2026) ran on Kaggle's pre-installed
+# trl 0.27.1 + transformers 4.57.3 because a failed install was hidden by
+# %%capture (`!` never raises) — Cell 3 below asserts the pins and stops the
+# run if they did not apply.
 # NOTE: no Unsloth install here, on purpose. Unsloth's optimised Granite path is
 # disabled in current main and its patcher assumes tied weights, which is false
 # for Granite 4.2 (separate lm_head) — see the intro cell. Plain transformers +
@@ -85,8 +99,9 @@ print("OK: GPU present.")
 # jinja2 is required: apply_chat_template renders the shipped chat template.
 # trl + transformers are PINNED: the unpinned install pulled TRL 1.x + transformers 5.x,
 # whose SFTConfig/SFTTrainer APIs dropped warmup_ratio, tokenizer=, max_seq_length —
-# the train cell below is written for exactly this combo (verified 3 Dec 2026).
+# the Cell 8 call below is written for exactly this combo (verified 3 Dec 2026).
 !pip install trl==1.19.0 transformers==5.25.1 peft accelerate bitsandbytes datasets jinja2
+!pip show trl transformers datasets | grep -E "^(Name|Version):"
 
 # --- cell 3 (code) ---
 print("=== Cell 3: import check ===")
@@ -99,6 +114,13 @@ print("datasets:", datasets.__version__)
 print("transformers:", transformers.__version__)
 print("jinja2:", jinja2.__version__)
 print("OK: all imports work. If this cell failed, the install in Cell 2 did not complete — re-run Cell 2 and read its error.")
+# FAIL FAST on the pins: the pinned versions must be what actually runs. If
+# Cell 2's install failed (e.g. a package-mirror lag), Kaggle's pre-installed
+# trl 0.27.1 + transformers 4.57.3 would silently take over — stop here instead
+# of breaking halfway through training. Re-run Cell 2 and read its error.
+assert trl.__version__ == "1.19.0", f"trl is {trl.__version__}, expected 1.19.0 — Cell 2's install did not apply; re-run Cell 2 and read its error."
+assert transformers.__version__ == "5.25.1", f"transformers is {transformers.__version__}, expected 5.25.1 — Cell 2's install did not apply; re-run Cell 2 and read its error."
+print("OK: pinned versions confirmed (trl 1.19.0, transformers 5.25.1).")
 
 # --- cell 4 (code) ---
 print("=== Cell 4: Kaggle paths ===")
@@ -264,10 +286,25 @@ else:
         ),
     )
     model.print_trainable_parameters()
-    # TRL 1.x API (trl 1.19.0 + transformers 5.25.1, pinned above): the trainer takes
+    # TRL 1.x API (trl 1.19.0 + transformers 5.25.1, pinned in Cell 2): the trainer takes
     # processing_class (not tokenizer), and dataset_text_field / max_length / packing live
     # in SFTConfig (max_seq_length was renamed max_length). transformers 5.x also dropped
     # warmup_ratio — warmup_steps is used instead.
+    # SINGLE-GPU GUARD: SFTTrainer refuses nn.DataParallel, which Trainer builds
+    # when it sees 2 GPUs (Kaggle T4 x2). Cell 1 hides the second GPU via
+    # CUDA_VISIBLE_DEVICES=0; if that ever stops working, stop here with a clear
+    # error instead of dying inside SFTTrainer.__init__.
+    assert torch.cuda.device_count() == 1, (
+        f"Expected 1 visible GPU, got {torch.cuda.device_count()} — SFTTrainer refuses "
+        "DataParallel. Check that Cell 1 sets CUDA_VISIBLE_DEVICES=0 before torch is imported."
+    )
+    # Planned steps, printed so the log is unambiguous: ceil(500 / 8) = 63 optimizer
+    # steps per epoch x 3 epochs = 189. (A "187" in Version 2's log was reported as
+    # the dataset size — the dataset is 500 examples, asserted in Cell 5; this print
+    # makes the step count explicit so the two can't be confused.)
+    import math
+    _planned_steps = math.ceil(len(rows) / 8) * NUM_EPOCHS
+    print(f"Planned training steps: {_planned_steps} ({len(rows)} examples x {NUM_EPOCHS} epochs, effective batch 8)")
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,

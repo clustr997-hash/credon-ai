@@ -248,3 +248,15 @@ hrs/week quota). A plain `.py` script version
 as a fallback if the GitHub-raw import ever fails. GPU steps are
 untested until this run — dry-run validated only, as for the Colab
 version.
+
+**Version 2 failed (4 Dec 2026, 01:18 IST, 3m 40s in):** Cell 8 died
+creating the SFTTrainer — `ValueError: SFTTrainer does not support
+nn.DataParallel` — because Kaggle's T4 x2 exposes 2 GPUs. Fixed in
+the notebook: Cell 1 sets `CUDA_VISIBLE_DEVICES=0` before torch is
+imported (training sees exactly one GPU), Cell 8 asserts one visible
+GPU before creating the trainer, and Cell 3 asserts the pinned
+`trl==1.19.0` / `transformers==5.25.1` actually installed — Version 2
+had silently run on Kaggle's pre-installed trl 0.27.1 +
+transformers 4.57.3 because the install cell hid its failure behind
+`%%capture`. Same single-GPU guard was added to the Colab notebook,
+whose train cell was also migrated to the TRL 1.x API.
