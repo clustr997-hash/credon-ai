@@ -305,6 +305,22 @@ else:
     import math
     _planned_steps = math.ceil(len(rows) / 8) * NUM_EPOCHS
     print(f"Planned training steps: {_planned_steps} ({len(rows)} examples x {NUM_EPOCHS} epochs, effective batch 8)")
+    # AMP GUARD (Version 3 lesson): the mixed-precision flags MUST match the
+    # model dtype. Cell 6 loads the model in bf16 (BNB compute dtype bf16 +
+    # torch_dtype bf16), so the LoRA gradients are bf16. fp16=True builds a
+    # GradScaler, and GradScaler cannot unscale bf16 gradients — Version 3
+    # died on the first training step with NotImplementedError
+    # '_amp_foreach_non_finite_check_and_unscale_cuda' not implemented for
+    # 'BFloat16'. Derive the flags from the BNB config so they can never
+    # drift from the model dtype again; print them so the log shows them.
+    _COMPUTE_DTYPE = BNB.bnb_4bit_compute_dtype
+    _USE_BF16 = _COMPUTE_DTYPE == torch.bfloat16
+    _USE_FP16 = _COMPUTE_DTYPE == torch.float16
+    assert _USE_BF16 != _USE_FP16, (
+        f"Model compute dtype is {_COMPUTE_DTYPE} — expected bf16 or fp16. "
+        "Set bnb_4bit_compute_dtype in Cell 6, then re-run."
+    )
+    print(f"AMP: model compute dtype={_COMPUTE_DTYPE}, bf16={_USE_BF16}, fp16={_USE_FP16}")
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,
@@ -329,10 +345,15 @@ else:
             save_steps=SAVE_STEPS,
             save_total_limit=SAVE_TOTAL_LIMIT,
             report_to="none",
-            # T4 (sm75) has no bf16 tensor cores — the pilot used fp16 there;
-            # Ampere+ (sm80+) uses bf16. Detect it, never hardcode it.
-            bf16=torch.cuda.get_device_capability(0)[0] >= 8,
-            fp16=torch.cuda.get_device_capability(0)[0] < 8,
+            # Pure bf16, no GradScaler — flags come from the AMP guard above
+            # (derived from the model's bf16 compute dtype). Never set fp16
+            # here while the model is bf16: GradScaler cannot unscale bf16
+            # gradients (Version 3, first step). The T4 has no bf16 tensor
+            # cores so bf16 runs slower than on Ampere — but it runs (the
+            # bake-off ran bf16 inference on this same T4), and torch reports
+            # bf16 as supported on it, so transformers accepts bf16 here.
+            bf16=_USE_BF16,
+            fp16=_USE_FP16,
             gradient_checkpointing=True,
             gradient_checkpointing_kwargs={"use_reentrant": False},
         ),
