@@ -53,6 +53,7 @@ import { CREDON_LOOKS, matchLookCommand, resolveAvatarState } from "@/components
 import type { CredonState } from "@/components/credon-avatar-registry";
 import { AvatarPanel, type ActivityStep, type AvatarActivityItem } from "./avatar-panel";
 import { SkillsPanel, type SkillId, type SkillRunRequest, type SkillRunResult } from "./skills-panel";
+import { TeamPanel, type TeamRunResult } from "./team-panel";
 import { OfflineBanner } from "./request-error";
 import { DownloadsModal } from "@/components/modals/downloads-modal";
 import { ProfileModal, type MemoryProfile } from "@/components/modals/profile-modal";
@@ -237,6 +238,9 @@ export function Workspace() {
   /* ── skills: which named skill is running, and its last outcome ── */
   const [skillRunning, setSkillRunning] = useState<SkillId | null>(null);
   const [skillResult, setSkillResult] = useState<SkillRunResult | null>(null);
+  /* ── team: whether a Team run is live, and its last outcome ── */
+  const [teamRunning, setTeamRunning] = useState(false);
+  const [teamResult, setTeamResult] = useState<TeamRunResult | null>(null);
   /* ── skill hint: timestamp of the assistant message whose
    * metadata.suggested_skill chip the user dismissed (or ran). ── */
   const [dismissedSkillHint, setDismissedSkillHint] = useState<number | null>(null);
@@ -796,6 +800,13 @@ export function Workspace() {
   }
 
   /* ── send ── */
+  /* ── team ──
+   * The default task when the composer is empty: the AI Team demo's own
+   * job (ai-team-demo/README.md) — a study streak tracker CLI the five
+   * agents build, test, review and judge end to end. */
+  const DEFAULT_TEAM_TASK =
+    "Build a study streak tracker CLI in Python — commands: add <minutes>, streak, total, reset, data in streaks.json. Write the code, write pytest tests, run them, review the code and the test report, then score the result 0–1 against this request.";
+
   /* ── skills: a named skill runs through the existing Agent mode.
    * Refinery is excluded — the panel runs it inline against its own
    * endpoint. The goal carries the skill's input; the context (notes)
@@ -845,6 +856,39 @@ export function Workspace() {
       setSkillResult({ skill: req.skill, ok: false, message: "The skill run failed. See the chat above for what happened." });
     } finally {
       setSkillRunning(null);
+    }
+  }
+
+  /* ── team: a Team run goes through send() with forceMode "team",
+   * exactly the way a skill goes through send() with forceMode
+   * "agent" — same user/assistant message pair, same streaming
+   * pattern, same session. The task is the composer's current text;
+   * with an empty composer the team builds the default study streak
+   * tracker. The panel result mirrors what the run actually did:
+   * an error message or an empty answer counts as not finished
+   * cleanly — a run that ended with a verdict (even a low score) is
+   * a finished run, not a failure. */
+  async function handleRunTeam() {
+    if (streaming || teamRunning) return;
+    const task = query.trim() || DEFAULT_TEAM_TASK;
+    setTeamRunning(true);
+    setTeamResult(null);
+    const startedAt = Date.now();
+    try {
+      await send(task, { forceMode: "team" });
+      const lastAssistant = [...messagesRef.current]
+        .reverse()
+        .find((m) => m.role === "assistant" && !m.streaming && m.timestamp >= startedAt);
+      const text = (lastAssistant?.text ?? "").trim();
+      if (!lastAssistant || lastAssistant.error === true || !text) {
+        setTeamResult({ ok: false, message: "The Team run did not finish cleanly. See the chat above for what happened." });
+      } else {
+        setTeamResult({ ok: true, message: "Finished — the result and the Judge's verdict are in the chat above." });
+      }
+    } catch {
+      setTeamResult({ ok: false, message: "The Team run failed. See the chat above for what happened." });
+    } finally {
+      setTeamRunning(false);
     }
   }
 
@@ -909,7 +953,7 @@ export function Workspace() {
     );
   }
 
-  async function send(rawText?: string, opts: { feedbackNote?: string; forceMode?: ChatMode } = {}) {
+  async function send(rawText?: string, opts: { feedbackNote?: string; forceMode?: ChatMode | "team" } = {}) {
     let text = (rawText ?? query).trim();
     const attached = [...attachments];
     // Attachment-only send: a file alone is a message. With no typed
@@ -945,7 +989,7 @@ export function Workspace() {
     /* link awareness: pasted URL → Credon reads the page first */
     const urlMatch = text.match(/https?:\/\/[^\s)]+/);
     let linkContext = "";
-    if (urlMatch && backendReachable() && runMode !== "agent") {
+    if (urlMatch && backendReachable() && runMode !== "agent" && runMode !== "team") {
       // Real work before the run starts: the avatar must show it,
       // not "Ready". Cleared right after — before the image-gen early
       // return below, so no label can leak past this block.
@@ -1043,7 +1087,7 @@ export function Workspace() {
     setMessages((prev) => [...prev, userMessage, assistantMessage]);
     setQuery("");
     setStreaming(true);
-    setStage(runMode === "agent" ? "planning" : "searching");
+    setStage(runMode === "agent" || runMode === "team" ? "planning" : "searching");
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1078,6 +1122,8 @@ export function Workspace() {
     try {
       if (runMode === "agent") {
         await runAgent(text, pdfContext, controller.signal, patchAssistant);
+      } else if (runMode === "team") {
+        await runTeam(text, controller.signal, patchAssistant);
       } else {
         await runChat(text, pdfContext, attached, controller.signal, patchAssistant, opts.feedbackNote);
       }
@@ -1600,6 +1646,250 @@ export function Workspace() {
       base
     );
     patch({ streaming: false });
+  }
+
+  /* ── team pipeline ──
+   * Mirrors runAgent/engineAgent exactly, against POST /api/v1/team/run
+   * instead of /api/v1/agent/run: same re-probe-and-retry-once rule
+   * (one failure is not proof the engine is dead — Render cold-starts),
+   * same "engine waking up" fallback, same folding of plan /
+   * step_start / step_done / file / done events into the streaming
+   * message's `agent: AgentState`, so the same AgentWorkspace renders
+   * the five agents' live states, terminal lines and files. No
+   * approvals exist in team runs, so there is no pause handling here.
+   * The `done` event's verdict is shown twice — as a terminal line
+   * (`◇ verdict: Score 0.9 — <reason>`, visible in the workspace
+   * Terminal pane) and in the message text — and only when the backend
+   * actually sent one: a failed run shows its honest error and never
+   * a fake verdict or fake score. */
+  async function runTeam(task: string, signal: AbortSignal, patch: (p: Partial<Message>) => void) {
+    // A previous failure marked the engine unreachable — re-probe before
+    // giving up. The backend may have woken up since (cold start / deploy).
+    if (!backendReachable()) {
+      resetBackendProbe();
+      await getLiveApiBase();
+    }
+
+    if (backendReachable()) {
+      try {
+        await engineTeam(task, signal, patch);
+        return;
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") throw error;
+        // Same rule as chat/agent: one failure is not proof the backend
+        // is dead. Re-probe and try once more before declaring it unreachable.
+        if (backendProbeOk()) {
+          resetBackendProbe();
+          await getLiveApiBase();
+        }
+        try {
+          await engineTeam(task, signal, patch);
+          return;
+        } catch (retryError) {
+          if (retryError instanceof DOMException && retryError.name === "AbortError") throw retryError;
+        }
+        markBackendUnreachable();
+      }
+    }
+    patch({ streaming: false, error: true, text: "Team mode needs the Credon engine. It is waking up — it can take up to a minute on the free tier. Tap Regenerate to try again." });
+    // Team mode with no engine at all: Credon can't do this one.
+    flashMood("sorry");
+  }
+
+  async function engineTeam(task: string, signal: AbortSignal, patch: (p: Partial<Message>) => void) {
+    const base = await getLiveApiBase();
+    // run_id arrives on the `done` event (captured from any event that
+    // carries it, in case the backend adds it earlier) — it is what the
+    // post-run GET /api/v1/team/files call needs.
+    let runId = "";
+    await streamSSE(
+      "/api/v1/team/run",
+      {
+        user_id: userId,
+        session_id: currentSession,
+        task,
+        auth_email: user?.email || "",
+        stub: false,
+      },
+      (event) => {
+        if (typeof event.run_id === "string" && event.run_id) runId = event.run_id;
+        switch (event.type) {
+          case "plan": {
+            setStage("planning");
+            const steps: AgentStep[] = (event.steps || []).map((s: Record<string, unknown>) => ({
+              id: Number(s.id),
+              kind: "code",
+              title: String(s.title),
+              detail: String(s.detail ?? ""),
+              status: "pending",
+            }));
+            patch({
+              agent: { goal: event.goal || task, steps, activeTerminal: [`$ credon team --task "${task}"`, "◇ plan drafted — Planner, Coder, Tester, Reviewer, Judge"], toolEvents: [], filesChanged: [] },
+            });
+            break;
+          }
+          case "step_start":
+            setStage("working");
+            setMessages((prev) => {
+              const next = [...prev];
+              const idx = next.findIndex((m) => m.streaming);
+              if (idx >= 0 && next[idx].agent) {
+                const agent = next[idx].agent!;
+                next[idx] = {
+                  ...next[idx],
+                  agent: {
+                    ...agent,
+                    steps: agent.steps.map((s) =>
+                      s.id === event.step_id ? { ...s, status: "running" as const } : s.status === "running" ? { ...s, status: "done" as const } : s
+                    ),
+                    activeTerminal: [...agent.activeTerminal, `$ code step: ${String(event.title)}`].slice(-80),
+                  },
+                };
+              }
+              return next;
+            });
+            break;
+          case "step_done":
+            setMessages((prev) => {
+              const next = [...prev];
+              const idx = next.findIndex((m) => m.streaming);
+              if (idx >= 0 && next[idx].agent) {
+                const agent = next[idx].agent!;
+                next[idx] = {
+                  ...next[idx],
+                  agent: {
+                    ...agent,
+                    steps: agent.steps.map((s) => (s.id === event.step_id ? { ...s, status: "done" as const } : s)),
+                    activeTerminal: [...agent.activeTerminal, ...(Array.isArray(event.terminal) ? (event.terminal as string[]) : []), "──────────"].slice(-90),
+                  },
+                };
+              }
+              return next;
+            });
+            break;
+          case "file":
+            setStage("working");
+            setAgentFiles((prev) => {
+              const exists = prev.find((f) => f.path === event.file.path);
+              if (exists) return prev.map((f) => (f.path === event.file.path ? event.file : f));
+              return [...prev, event.file];
+            });
+            break;
+          case "done": {
+            const files: WorkspaceFile[] = Array.isArray(event.files) ? (event.files as WorkspaceFile[]) : [];
+            const answer = typeof event.answer === "string" ? event.answer : "";
+            const verdict = (event.verdict ?? null) as { score?: unknown; text?: unknown } | null;
+            const score = verdict && typeof verdict.score === "number" ? verdict.score : null;
+            const verdictText = verdict && typeof verdict.text === "string" ? verdict.text.trim() : "";
+            // The verdict line, only from what the backend actually
+            // sent — a null score means no score is shown at all.
+            const verdictLine =
+              score !== null
+                ? `◇ verdict: Score ${score} — ${verdictText}`
+                : verdictText
+                  ? `◇ verdict: ${verdictText}`
+                  : "";
+            if (event.error) {
+              const reason = answer || String(event.error);
+              setMessages((prev) => {
+                const next = [...prev];
+                const idx = next.findIndex((m) => m.streaming);
+                if (idx >= 0 && next[idx].agent) {
+                  const agent = next[idx].agent!;
+                  next[idx] = {
+                    ...next[idx],
+                    agent: { ...agent, activeTerminal: [...agent.activeTerminal, `✕ team run failed — ${reason}`].slice(-90) },
+                  };
+                }
+                return next;
+              });
+              patch({ streaming: false, error: true, text: reason, files });
+              flashMood("sorry");
+            } else {
+              if (verdictLine) {
+                setMessages((prev) => {
+                  const next = [...prev];
+                  const idx = next.findIndex((m) => m.streaming);
+                  if (idx >= 0 && next[idx].agent) {
+                    const agent = next[idx].agent!;
+                    next[idx] = {
+                      ...next[idx],
+                      agent: { ...agent, activeTerminal: [...agent.activeTerminal, verdictLine].slice(-90) },
+                    };
+                  }
+                  return next;
+                });
+              }
+              const verdictSuffix =
+                score !== null
+                  ? `\n\n**Team verdict: ${score} / 1**${verdictText ? ` — ${verdictText}` : ""}`
+                  : verdictText
+                    ? `\n\n**Team verdict:** ${verdictText}`
+                    : "";
+              patch({ streaming: false, text: `${answer}${verdictSuffix}`, files });
+              flashMood("celebrating");
+              if (voiceReplies && answer) speak(String(answer));
+            }
+            // The run's files, re-listed from the backend so anything
+            // the `done` payload missed still lands in the workspace
+            // Files pane and on the message's download chips.
+            if (runId) void fetchTeamFiles(runId);
+            break;
+          }
+        }
+      },
+      signal,
+      base
+    );
+    patch({ streaming: false });
+  }
+
+  /* After a team run's `done`, list the run's files and merge them into
+   * the workspace Files pane (via agentFiles, the same path agent file
+   * events use) and onto the just-finished message (so they render as
+   * download chips even if `done` carried none). A failed list is
+   * silent — the files already streamed in still show. */
+  async function fetchTeamFiles(runId: string) {
+    try {
+      const base = await getLiveApiBase();
+      const res = await fetch(
+        `${base}/api/v1/team/files?user_id=${encodeURIComponent(userId)}&session_id=${encodeURIComponent(currentSession)}&run_id=${encodeURIComponent(runId)}`
+      );
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      const files: WorkspaceFile[] = Array.isArray((data as { files?: unknown }).files)
+        ? ((data as { files: WorkspaceFile[] }).files)
+        : Array.isArray(data)
+          ? (data as WorkspaceFile[])
+          : [];
+      if (!files.length) return;
+      setAgentFiles((prev) => {
+        const merged = [...prev];
+        for (const f of files) {
+          const i = merged.findIndex((x) => x.path === f.path);
+          if (i >= 0) merged[i] = f;
+          else merged.push(f);
+        }
+        return merged;
+      });
+      setMessages((prev) => {
+        const next = [...prev];
+        const idx = [...next].reverse().findIndex((m) => m.role === "assistant" && m.agent);
+        if (idx < 0) return prev;
+        const at = next.length - 1 - idx;
+        const existing = next[at].files ?? [];
+        const merged = [...existing];
+        for (const f of files) {
+          const i = merged.findIndex((x) => x.path === f.path);
+          if (i >= 0) merged[i] = f;
+          else merged.push(f);
+        }
+        next[at] = { ...next[at], files: merged };
+        return next;
+      });
+    } catch {
+      /* silent — streamed-in files still show */
+    }
   }
 
   /* graceful agent when engine is off: plan + reason via direct models */
@@ -2144,6 +2434,12 @@ export function Workspace() {
                 userId={userId}
                 disabled={streaming}
               />
+              <TeamPanel
+                onRunTeam={() => void handleRunTeam()}
+                running={teamRunning}
+                lastResult={teamResult}
+                disabled={streaming}
+              />
             </div>
           ) : (
             <div className="mx-auto w-full max-w-3xl space-y-7 px-4 pb-10 pt-6">
@@ -2231,6 +2527,16 @@ export function Workspace() {
         )}
 
         {renderSkillHint()}
+
+        {messages.length > 0 && (
+          <TeamPanel
+            compact
+            onRunTeam={() => void handleRunTeam()}
+            running={teamRunning}
+            lastResult={teamResult}
+            disabled={streaming}
+          />
+        )}
 
         <Composer
           value={query}
