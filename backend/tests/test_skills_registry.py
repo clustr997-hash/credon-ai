@@ -27,6 +27,8 @@ EXPECTED_SKILLS = {
     "docx",
     "exam-prep",
     "expense-calculator",
+    "humanizer",
+    "last-30-days",
     "pdf",
     "pptx",
     "research-report",

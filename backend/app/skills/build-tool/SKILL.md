@@ -21,6 +21,10 @@ mode: agent
    without running it.
 5. Needs a working model to write and run the code. If no model is live,
    say so honestly instead of faking files or a run report.
+6. Ponytail rule — reuse first: before writing new code, check what
+   already exists (a helper, a standard-library call, a built-in
+   template) and use that; write only the smallest change that works.
+   Never cut validation, error handling, or security to make it shorter.
 
 ## How the agent actually builds (backend/app/routes/agent.py)
 

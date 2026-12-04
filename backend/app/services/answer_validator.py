@@ -575,6 +575,531 @@ def strip_filler(answer: str) -> str:
     return out if out else answer
 
 
+# ── Humanizer (Credon trim of blader/humanizer, MIT) ─────────────
+#
+# The upstream skill (github.com/blader/humanizer) rewrites AI-written
+# text to sound human, built on Wikipedia's "Signs of AI writing" — 26
+# named patterns. This is a trimmed, deterministic Credon version of
+# it: the patterns with a safe, mechanical rewrite live here as
+# regexes; the ones that need judgement (forced triads, dash rhythm,
+# shallow -ing clauses, re-explaining the reader) live only in the
+# humanizer skill package (backend/app/skills/humanizer/SKILL.md),
+# where the model applies them with the full text in view.
+#
+# It is explicitly NOT a detector-evader: it rewrites stock AI
+# phrasing, never changes a claim, and detectors still flag most of
+# its output. It COMPLEMENTS the round-4 gates (detect_slop_phrasing
+# reports, strip_filler cuts vacuous openers/closers) — detect, then
+# rewrite — and never replaces them.
+#
+# Safety rules, in order:
+#   * Fenced code blocks, tables, blockquotes, maths and quoted text
+#     are never touched: they are split out / masked before any
+#     rewrite runs and restored byte for byte afterwards.
+#   * Every rewrite is a rephrase of stock phrasing only. No claim is
+#     added, removed or renumbered; a sentence is only dropped when it
+#     is a vacuous closer, a run-up, or a disclaimer that carries no
+#     information of its own.
+#   * Idempotent: every rewrite's output matches none of its own
+#     patterns, so a second run changes nothing.
+#   * No-op on clean text: when nothing matches, the input is
+#     returned unchanged, byte for byte.
+
+_MASK_PLACEHOLDER = "\ue000{idx}\ue001"
+
+# Spans masked out of prose before any rewrite runs: inline code,
+# LaTeX maths (a "$5 and $10" range is masked too — it is restored
+# byte for byte, so the worst case is a price the humanizer skips),
+# and double-quoted spans (quoted text is never rephrased).
+_MASK_RES = (
+    re.compile(r"`[^`\n]+`"),
+    re.compile(r"\$\$[^$\n]+\$\$"),
+    re.compile(r"\$[^$\n]{1,80}\$"),
+    re.compile(r'"[^"\n]{1,200}"'),
+)
+
+
+def _mask_spans(text: str) -> tuple[str, list[str]]:
+    spans: list[str] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        spans.append(m.group(0))
+        return _MASK_PLACEHOLDER.format(idx=len(spans) - 1)
+
+    for rx in _MASK_RES:
+        text = rx.sub(_repl, text)
+    return text, spans
+
+
+def _unmask_spans(text: str, spans: list[str]) -> str:
+    for i, span in enumerate(spans):
+        text = text.replace(_MASK_PLACEHOLDER.format(idx=i), span)
+    return text
+
+
+def _prefix_re(prefix: str) -> re.Pattern[str]:
+    """A sentence-leading stock phrase. Group 1 is the sentence
+    boundary, group 2 the first lowercase letter of what follows —
+    so _drop_sentence_prefix can re-capitalise it. Every group inside
+    `prefix` itself must be non-capturing."""
+    return re.compile(r"(^|[.!?]\s+)(?:" + prefix + r")([a-z])", re.IGNORECASE)
+
+
+def _drop_sentence_prefix(text: str, prefix_re: re.Pattern[str]) -> str:
+    """Drop a stock phrase that opens a sentence, re-capitalising the
+    word that follows it. Only fires at a sentence start — a
+    mid-sentence "at its core" stays put, because cutting it there
+    would break the sentence."""
+    return prefix_re.sub(lambda m: m.group(1) + m.group(2).upper(), text)
+
+
+def _swap_case(m: re.Match[str], replacement: str) -> str:
+    """Apply a word swap, keeping the original's capitalisation."""
+    text = m.expand(replacement)
+    if m.group(0)[:1].isupper():
+        return text[:1].upper() + text[1:]
+    return text
+
+
+# Pattern 1 — "not X but Y": state the point directly.
+_NOT_JUST_RE = re.compile(
+    r"\b(?:it'?s|it is|this is|that is) not just ([^,;.!?]+?),?\s+"
+    r"(?:it'?s|it is|this is|that is)\s+",
+    re.IGNORECASE,
+)
+_DOESNT_MEAN_RE = re.compile(
+    r"\bthis (?:doesn'?t|does not) mean [^.!?]+[.!?]\s+(?=[Ii]t means )",
+    re.IGNORECASE,
+)
+# Pattern 5 — arguing with no one.
+_ISNT_ABOUT_SENTENCE_RE = re.compile(
+    r"\b[Tt]his (?:isn'?t|is not) (?:mainly |just )?about [^.!?]+[.!?]\s+"
+    r"(?=[Ii]t'?s about )",
+)
+_ISNT_ABOUT_COMMA_RE = re.compile(
+    r"\b[Tt]his (?:isn'?t|is not) (?:mainly |just )?about [^,;.!?]+,?\s+"
+    r"(?:it'?s|it is) about\s+",
+    re.IGNORECASE,
+)
+_TEMPTING_APPROACH_RE = re.compile(
+    r"\b[Aa] tempting (?:approach|option|idea) would be [^.!?]+[.!?]\s*",
+)
+_NOT_SAYING_RE = _prefix_re(r"i'?m not saying [^,;]+,?\s+but\s+")
+
+# Pattern 2 — one-line closers, at the end of a paragraph. Only the
+# vacuous ones: a closer that states a real fact is not in this list.
+_CLOSER_RES = (
+    re.compile(r"\blet that sink in[.!]?\s*$", re.IGNORECASE),
+    re.compile(r"\bthat'?s the real (?:win|takeaway|point)[.!]?\s*$", re.IGNORECASE),
+    re.compile(r"\bthat says it all[.!]?\s*$", re.IGNORECASE),
+    re.compile(r"\bthis shows the importance of [^.!?]+[.!]?\s*$", re.IGNORECASE),
+    re.compile(r"\bhappy to help[.!]?\s*$", re.IGNORECASE),
+)
+
+# Pattern 4 — a staged run-up as the leading sentence. Each pattern
+# consumes the run-up sentence only when a real sentence follows it.
+_RUNUP_SENTENCE_RES = (
+    re.compile(
+        r"^(?:let'?s dive in|let'?s jump in|let'?s get started)[.!]?\s+",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^let'?s dive into [^.!?]+[.!?]\s+", re.IGNORECASE),
+    re.compile(r"^here'?s the thing[.:]?\s+", re.IGNORECASE),
+    re.compile(r"^honestly\?\s+", re.IGNORECASE),
+)
+
+# Pattern 22 — chatbot residue at the edges.
+_GREAT_QUESTION_RE = re.compile(
+    r"^(?:great|excellent|good) question![.!]?\s+", re.IGNORECASE
+)
+
+# Sentence-leading stock prefixes, in the order they must run: "at its
+# core, what really matters is…" needs the "at its core" cut first, and
+# "while details are limited…, it appears that…" needs the disclaimer
+# cut before the hedge. The comma is required in the disclaimer forms
+# so a real qualifier ("based on the information in the report") is
+# never eaten. "It appears" needs "that" — a bare "It appears on the
+# screen" is a real sentence, not a hedge.
+_SENTENCE_PREFIX_RES = (
+    # Pattern 3 — sayings that sound deep.
+    _prefix_re(r"at its core,?\s+"),
+    _prefix_re(r"what (?:really )?matters is\s+"),
+    _prefix_re(r"at the end of the day,?\s+"),
+    _prefix_re(r"when all is said and done,?\s+"),
+    # Pattern 4 — staged run-up ("the hard part is…").
+    _prefix_re(r"(?:the hard part|the tricky part) is\s+"),
+    # Pattern 13 — inflated significance ("Despite challenges, …").
+    _prefix_re(r"despite (?:the )?challenges,?\s+"),
+    # Pattern 17 — borrowed authority.
+    _prefix_re(r"experts (?:believe|say|agree|claim) that\s+"),
+    _prefix_re(r"studies show that\s+"),
+    # Pattern 23 — knowledge-limit disclaimers and hedged guesses.
+    _prefix_re(r"while details are limited[^,]*,\s+"),
+    _prefix_re(
+        r"based on (?:the )?(?:available )?(?:information|data|sources)"
+        r"[^,]{0,40},\s+"
+    ),
+    _prefix_re(r"it appears that\s+"),
+    # Pattern 26 — re-explaining what the reader knows.
+    _prefix_re(r"to answer your question(?: about [^,]{1,40})?,\s+"),
+    _prefix_re(r"as requested,?\s+"),
+    # Pattern 22 — chatbot residue ("Sure! …").
+    _prefix_re(r"sure!?\s+"),
+)
+
+# Pattern 9 — stacked qualifiers: two hedges in a row keep the first.
+_STACKED_MODAL_RE = re.compile(
+    r"\b((?:could|might|may|would)\s+)"
+    r"(potentially|possibly|perhaps|arguably)\s+"
+    r"(?:potentially|possibly|perhaps|arguably)\b",
+    re.IGNORECASE,
+)
+_STACKED_HEDGE_RE = re.compile(
+    r"\b(potentially|possibly|perhaps|arguably)\s+"
+    r"(?:potentially|possibly|perhaps|arguably)\b",
+    re.IGNORECASE,
+)
+
+# Patterns 12, 16, 18 — overused AI words, sales language, and
+# avoiding "is / are / has". Longest first, so "delve into" wins over
+# "delve" and "a plethora of" over "plethora". Every swap is a plain
+# word for a stock phrase; "boasts" and "features" only swap when an
+# article follows, so "he boasts about…" and the noun "features"
+# are never touched.
+_WORD_SWAPS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pattern, re.IGNORECASE), replacement)
+    for pattern, replacement in (
+        (r"\bdelve into\b", "look into"),
+        (r"\bdelve\b", "explore"),
+        (r"\bdiving into\b", "looking at"),
+        (r"\bdive into\b", "look at"),
+        (r"\bshowcasing\b", "showing"),
+        (r"\bin the realm of\b", "in"),
+        (r"\ba testament to\b", "proof of"),
+        (r"\btapestry of\b", "mix of"),
+        (r"\bnestled (?:within|in)\b", "in"),
+        (r"\bboasts\s+(a|an|the)\b", r"has \1"),
+        (r"\bbustling\b", "busy"),
+        (r"\bvibrant\b", "lively"),
+        (r"\bembark on\b", "begin"),
+        (r"\bseamless\b", "smooth"),
+        (r"\bcutting-edge\b", "latest"),
+        (r"\bgame-changer\b", "major change"),
+        (r"\bgame changer\b", "major change"),
+        (r"\bever-evolving\b", "changing"),
+        (r"\ba myriad of\b", "many"),
+        (r"\ba plethora of\b", "a lot of"),
+        (r"\bplethora\b", "a lot"),
+        (r"\bunlock the potential of\b", "make the most of"),
+        (r"\bplays a (?:pivotal|crucial) role in\b", "is important to"),
+        (r"\bplays a (?:pivotal|crucial) role\b", "matters"),
+        (r"\bserves as\b", "is"),
+        (r"\bfeatures\s+(a|an|the)\b", r"has \1"),
+        (r"\bbreathtaking\b", "beautiful"),
+        (r"\bhidden gem\b", "lesser-known spot"),
+        (r"\bmust-see\b", "worth seeing"),
+    )
+)
+
+# Pattern 13 — inflated significance.
+_PIVOTAL_CLAUSE_RE = re.compile(
+    r",\s*marking a pivotal moment[^.!?,]*", re.IGNORECASE
+)
+_PIVOTAL_SENTENCE_RE = re.compile(
+    r"\b[Tt]his marks a pivotal moment[.!?]\s*", re.IGNORECASE
+)
+_FUTURE_BRIGHT_RE = re.compile(
+    r"\b[Tt]he future looks bright[.!?]\s*", re.IGNORECASE
+)
+_THRIVE_RE = re.compile(r"\bcontinues to thrive\b", re.IGNORECASE)
+
+# Pattern 14 — vague connection or association.
+_LEADERSHIP_RE = re.compile(
+    r"\bassociated with the leadership of\s+", re.IGNORECASE
+)
+_CONNECTION_RE = re.compile(r"\bin connection with\b", re.IGNORECASE)
+
+# Pattern 25 — writing about the document instead of its subject.
+_TABLE_BELOW_RE = re.compile(
+    r"\b[Tt]he (table|figure|section|list) below\b", re.IGNORECASE
+)
+_AS_BELOW_RE = re.compile(
+    r"\bas (shown|described|discussed|mentioned) below\b", re.IGNORECASE
+)
+
+# Pattern 21 — curly quotation marks become straight ones.
+_CURLY_QUOTES = str.maketrans(
+    {"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"}
+)
+
+# Pattern 19 — bold as decoration on a line-leading label:
+# "**Performance:** …" becomes "Performance: …". A bold span that is
+# not a label (no colon) is left alone.
+_BOLD_LABEL_RE = re.compile(r"^(\s*)\*\*([^*]{1,80}?):\*\*\s+", re.MULTILINE)
+_BOLD_LABEL_COLON_OUT_RE = re.compile(
+    r"^(\s*)\*\*([^*]{1,80}?)\*\*:\s+", re.MULTILINE
+)
+
+# Pattern 20 — decorative headings: leading/trailing emoji and arrows.
+_EMOJI_RUN_RE = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2190-\u21FF\u2600-\u27BF\uFE0F]+"
+)
+_TITLE_WORD_RE = re.compile(r"[A-Z][a-z]+")
+
+# Pattern 7 — repeated sentence openings. First words that repeat in
+# ordinary prose (articles, "it", "this", "there") never merge; a run
+# of 3+ sentences opening on the same other word does.
+_REPEATED_OPENING_SKIP = {
+    "the", "a", "an", "it", "this", "that", "there", "i", "we", "you",
+    "he", "they", "and", "but", "so", "for", "in", "on", "at", "to",
+    "of", "with", "by", "as", "is", "are", "was", "were",
+}
+
+
+def _first_word(sentence: str) -> str:
+    m = re.match(r"[A-Za-z']+", sentence.strip())
+    return m.group(0).lower() if m else ""
+
+
+def _merge_run(run: list[str]) -> str:
+    """Merge a run of sentences that all open on the same word:
+    "She noted the cost. She noted the delay. She filed the report."
+    becomes "She noted the cost, noted the delay, and filed the
+    report." The repeated opener is dropped, never the content."""
+    bodies: list[str] = []
+    term = "."
+    for idx, sentence in enumerate(run):
+        body = sentence.strip()
+        m_term = re.search(r"[.!?]$", body)
+        if m_term:
+            term = m_term.group(0)
+            body = body[:-1]
+        if idx:
+            m_word = re.match(r"[A-Za-z']+\s+", body)
+            if m_word:
+                body = body[m_word.end() :]
+            if body:
+                body = body[:1].lower() + body[1:]
+        bodies.append(body)
+    merged = bodies[0]
+    if len(bodies) == 2:
+        merged += " and " + bodies[1]
+    else:
+        merged += ", " + ", ".join(bodies[1:-1]) + ", and " + bodies[-1]
+    return merged + term
+
+
+def _merge_repeated_openings(text: str) -> str:
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    if len(sentences) < 3:
+        return text
+    out: list[str] = []
+    i = 0
+    changed = False
+    while i < len(sentences):
+        first_word = _first_word(sentences[i])
+        j = i + 1
+        while j < len(sentences) and _first_word(sentences[j]) == first_word:
+            j += 1
+        if first_word and first_word not in _REPEATED_OPENING_SKIP and j - i >= 3:
+            out.append(_merge_run(sentences[i:j]))
+            changed = True
+            i = j
+        else:
+            out.append(sentences[i])
+            i += 1
+    return " ".join(out) if changed else text
+
+
+def _fix_heading_line(line: str) -> str:
+    """Patterns 20/21 for headings: drop leading/trailing emoji and
+    arrows, straighten curly quotes, and put an all-title-case heading
+    into sentence case. Anything else — a heading that is already
+    sentence case, or one carrying a proper noun or acronym — is left
+    alone."""
+    m = re.match(r"^(\s*#{1,6}\s+)(.*)$", line)
+    if not m:
+        return line
+    lead, title = m.group(1), m.group(2)
+    title = _EMOJI_RUN_RE.sub("", title).strip()
+    title = title.translate(_CURLY_QUOTES)
+    words = title.split()
+    if len(words) >= 3 and all(_TITLE_WORD_RE.fullmatch(w) for w in words):
+        title = words[0] + " " + " ".join(w.lower() for w in words[1:])
+    return lead + title
+
+
+def _humanize_paragraph(text: str, heading: str = "") -> str:
+    """Apply the sentence-level rewrites to one paragraph. Spans are
+    masked first (see _MASK_RES) and restored at the end, so no
+    rewrite can ever reach inside code, maths or quoted text."""
+    masked, spans = _mask_spans(text)
+    out = masked
+
+    # Pattern 2 — one-line closers at the end of the paragraph.
+    for _ in range(2):
+        for rx in _CLOSER_RES:
+            m = rx.search(out)
+            if m and out[: m.start()].strip():
+                out = out[: m.start()].rstrip()
+                break
+        else:
+            break
+
+    # Pattern 22 — leading chatbot residue.
+    m = _GREAT_QUESTION_RE.match(out)
+    if m and out[m.end() :].strip():
+        out = out[m.end() :]
+
+    # Pattern 4 — staged run-up sentences at the start.
+    for _ in range(2):
+        for rx in _RUNUP_SENTENCE_RES:
+            m = rx.match(out)
+            if m and out[m.end() :].strip():
+                out = out[m.end() :]
+                break
+        else:
+            break
+
+    # Pattern 24 — the first sentence just repeats the heading.
+    if heading:
+        echo_re = re.compile(
+            r"^" + re.escape(heading.strip())
+            + r"\s+(?:matters|is important|is key)[.!?]\s+",
+            re.IGNORECASE,
+        )
+        m = echo_re.match(out)
+        if m and out[m.end() :].strip():
+            out = out[m.end() :]
+
+    # Pattern 1 — "not X but Y" (state the point directly).
+    out = _NOT_JUST_RE.sub(
+        lambda m: ("It" if m.group(0)[0].isupper() else "it") + "'s ", out
+    )
+    out = _DOESNT_MEAN_RE.sub("", out)
+
+    # Pattern 5 — arguing with no one.
+    out = _ISNT_ABOUT_SENTENCE_RE.sub("", out)
+    out = _ISNT_ABOUT_COMMA_RE.sub(
+        lambda m: ("It" if m.group(0)[0].isupper() else "it") + "'s about ",
+        out,
+    )
+    m = _TEMPTING_APPROACH_RE.search(out)
+    if m and (out[: m.start()].strip() or out[m.end() :].strip()):
+        out = out[: m.start()] + out[m.end() :]
+    out = _drop_sentence_prefix(out, _NOT_SAYING_RE)
+
+    # Sentence-leading stock prefixes (patterns 3, 4, 13, 17, 23, 26).
+    for rx in _SENTENCE_PREFIX_RES:
+        out = _drop_sentence_prefix(out, rx)
+
+    # Pattern 7 — repeated sentence openings, merged.
+    out = _merge_repeated_openings(out)
+
+    # Pattern 9 — stacked qualifiers keep the first hedge only.
+    out = _STACKED_MODAL_RE.sub(lambda m: m.group(1) + m.group(2), out)
+    out = _STACKED_HEDGE_RE.sub(lambda m: m.group(1), out)
+
+    # Patterns 12, 16, 18 — overused AI words, sales language,
+    # and "serves as / features" for "is / has".
+    for rx, replacement in _WORD_SWAPS:
+        out = rx.sub(lambda m, r=replacement: _swap_case(m, r), out)
+
+    # Pattern 13 — inflated significance.
+    out = _PIVOTAL_CLAUSE_RE.sub("", out)
+    for rx in (_PIVOTAL_SENTENCE_RE, _FUTURE_BRIGHT_RE):
+        m = rx.search(out)
+        if m and (out[: m.start()].strip() or out[m.end() :].strip()):
+            out = out[: m.start()] + out[m.end() :]
+    out = _THRIVE_RE.sub("continues", out)
+
+    # Pattern 14 — vague connection or association.
+    out = _LEADERSHIP_RE.sub("led by ", out)
+    out = _CONNECTION_RE.sub("about", out)
+
+    # Pattern 15 — shallow -ing phrases: model-only (see SKILL.md).
+    # Pattern 25 — writing about the document, not its subject.
+    out = _TABLE_BELOW_RE.sub(
+        lambda m: _swap_case(m, "the " + m.group(1)), out
+    )
+    out = _AS_BELOW_RE.sub(lambda m: "as " + m.group(1), out)
+
+    # Pattern 21 — curly quotation marks become straight ones.
+    out = out.translate(_CURLY_QUOTES)
+
+    # Pattern 19 — bold as decoration on a line-leading label.
+    out = _BOLD_LABEL_RE.sub(r"\1\2: ", out)
+    out = _BOLD_LABEL_COLON_OUT_RE.sub(r"\1\2: ", out)
+
+    out = _unmask_spans(out, spans)
+    return out.strip()
+
+
+def _humanize_prose_block(block: str) -> str:
+    """Humanize one fence-free chunk: headings get the heading fixes,
+    table rows, blockquotes and indented code pass through untouched,
+    and every other run of lines is one paragraph that gets the
+    sentence rewrites."""
+    lines = block.split("\n")
+    out: list[str] = []
+    para: list[str] = []
+    heading = ""
+
+    def _flush() -> None:
+        nonlocal para
+        if para:
+            out.append(_humanize_paragraph("\n".join(para), heading=heading))
+            para = []
+
+    for line in lines:
+        stripped = line.strip()
+        if _ATX_HEADING_LINE_RE.match(stripped):
+            _flush()
+            fixed = _fix_heading_line(line)
+            out.append(fixed)
+            heading = re.sub(r"^#{1,6}\s+", "", fixed.strip())
+        elif not stripped:
+            _flush()
+            out.append(line)
+        elif (
+            stripped.startswith("|")
+            or stripped.startswith(">")
+            or line.startswith("    ")
+            or line.startswith("\t")
+        ):
+            _flush()
+            out.append(line)
+        else:
+            para.append(line)
+    _flush()
+    return "\n".join(out)
+
+
+def humanize_answer(answer: str) -> str:
+    """Rewrite stock AI phrasing so an answer reads like a person
+    wrote it — the 26-pattern Humanizer, trimmed to the rewrites that
+    are safe to do mechanically (see the section header above).
+
+    Fenced code blocks pass through untouched; inside the prose,
+    tables, blockquotes, indented code, inline code, maths and quoted
+    text are protected the same way. When nothing matches, the answer
+    is returned unchanged, byte for byte. Running it twice changes
+    nothing the second time.
+    """
+    if not answer or not answer.strip():
+        return answer
+    # Odd indices are the fenced blocks themselves (re.split with a
+    # capturing group alternates prose / fence / prose …).
+    parts = re.split(r"(```.*?```)", answer, flags=re.DOTALL)
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1 or not part.strip():
+            out.append(part)
+            continue
+        out.append(_humanize_prose_block(part))
+    return "".join(out)
+
+
 def _strip_code_spans(text: str) -> str:
     """Remove fenced code blocks and inline code / LaTeX spans so a
     number inside code or maths is never read as a factual claim."""
@@ -746,13 +1271,15 @@ def clean_final_answer(
     from generate_agent_sync and never passes through the chat
     sanitizer, so it needs this: filler first (so a trailing "I hope
     this helps!" is still trailing when it is stripped — the
-    sanitizer's note would otherwise land after it), then strip
-    unverified model claims, then headings left empty by either
-    strip. Returns (cleaned_answer, removed_model_claims). Each step
-    is a no-op when there is nothing to remove, so a clean answer
-    passes through unchanged.
+    sanitizer's note would otherwise land after it), then the
+    humanizer rewrite (stock AI phrasing → plain words; a no-op on
+    clean text), then strip unverified model claims, then headings
+    left empty by either strip. Returns (cleaned_answer,
+    removed_model_claims). Each step is a no-op when there is nothing
+    to remove, so a clean answer passes through unchanged.
     """
     cleaned = strip_filler(answer)
+    cleaned = humanize_answer(cleaned)
     cleaned, claims = sanitize_unverified_model_claims(cleaned, sources or [], query=query)
     cleaned = strip_empty_sections(cleaned)
     return cleaned, claims

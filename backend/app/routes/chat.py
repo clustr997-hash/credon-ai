@@ -54,6 +54,7 @@ from app.services.answer_validator import (
     trim_answer_suggestions,
     sanitize_unverified_model_claims,
     finalize_truncated_answer,
+    humanize_answer,
     strip_empty_sections,
     strip_filler,
 )
@@ -920,6 +921,10 @@ def _clean_answer(text: str) -> str:
     # helps!") — the stream path never ran the filler gate (round-4
     # Track 2), so strip them here before the answer is shown/saved.
     out = strip_filler(out)
+    # Stock AI phrasing ("It's not just X, it's Y", "delve into",
+    # "Let that sink in") — the humanizer rewrite, a no-op on clean
+    # text; code, tables, maths, citations and quotes pass through.
+    out = humanize_answer(out)
     out = re.sub(r"\n{3,}", "\n\n", out)
     return out.strip()
 

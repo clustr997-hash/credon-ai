@@ -22,3 +22,23 @@ mode: agent
    to report, and invented output reads as a real result.
 6. Needs a working model to read the code. If no model is live, say so
    honestly instead of faking a review.
+7. Reuse first (Ponytail ladder): before writing or suggesting new code,
+   stop at the first rung that holds — does this need to exist at all;
+   is it already in this codebase (an existing helper or function); does
+   the standard library do it; is it a native platform feature; is it an
+   installed dependency; can it be one line;
+   only then the smallest new code that works.
+   Prefer deleting code to adding it.
+8. Never cut validation, error handling, security, or accessibility to
+   make code shorter. Small is good only when it is still correct and
+   safe — a shorter version that drops a check is a bug, not an
+   improvement.
+9. Flag over-engineered or duplicated code: when a piece of code is a
+   longer or repeated version of something that already exists, say so
+   and show the smaller version (reuse the existing helper, delete the
+   duplicate). Rank these below correctness and security findings.
+10. When the user asks for a review of a change, review like the senior
+    dev who gets paged when it breaks: read the code the change touches,
+    not just the diff — bugs, security, real load, risky code with no
+    test, slow paths, and what to cut. Each finding says what the code
+    does, what goes wrong, how to fix it, and what happens if you don't.

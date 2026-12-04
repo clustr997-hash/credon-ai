@@ -604,9 +604,14 @@ def generate_grounded_answer(
     # pass — this covers the callers that never go through _clean_answer
     # (cognitive engine, document summaries).
     try:
-        from app.services.answer_validator import strip_empty_sections, strip_filler
+        from app.services.answer_validator import (
+            humanize_answer,
+            strip_empty_sections,
+            strip_filler,
+        )
 
         result = strip_filler(result)
+        result = humanize_answer(result)
         result = strip_empty_sections(result)
     except Exception:
         pass
@@ -850,11 +855,17 @@ def generate_followup_from_context(
     except Exception:
         pass
 
-    # Same filler gate as the main path (round 4, Track 2).
+    # Same filler gate as the main path (round 4, Track 2), plus the
+    # humanizer rewrite so document summaries read less like AI too.
     try:
-        from app.services.answer_validator import strip_empty_sections, strip_filler
+        from app.services.answer_validator import (
+            humanize_answer,
+            strip_empty_sections,
+            strip_filler,
+        )
 
         result = strip_filler(result)
+        result = humanize_answer(result)
         result = strip_empty_sections(result)
     except Exception:
         pass
