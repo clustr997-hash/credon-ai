@@ -1,0 +1,4 @@
+# Pinned to the versions verified in the sandbox on 4 Dec 2026
+# (crewai 1.15.49, Python 3.12).
+crewai==1.15.49
+pytest==9.2.0
