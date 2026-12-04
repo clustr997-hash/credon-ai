@@ -383,10 +383,26 @@ def save_profile(user_id: str, body: ProfileBody) -> dict[str, Any]:
 def storage_status() -> dict[str, Any]:
     """Which store chat history actually lands in, and whether it is
     durable. The UI shows "saved on this device only" when the
-    backend is local_file instead of pretending a chat is synced."""
+    backend is local_file instead of pretending a chat is synced.
+
+    Round 4.2: also reports the knowledge store (Supabase Postgres)
+    health in the same payload, so the UI can name WHICH backend is
+    down and what to do — the sidebar warning used to say only
+    "cloud sync is unavailable" with no backend, no reason, no fix.
+    ``detail`` / ``what_happens`` come from chat_store; ``knowledge``
+    carries postgres_health() including its ``fix`` when the Supabase
+    DSN needs the pooler URL (a human env change, not a code fix).
+    """
     from app.services.chat_store import storage_status as _chat_storage_status
 
-    return _chat_storage_status()
+    status = _chat_storage_status()
+    try:
+        from app.services.knowledge_store import postgres_health as _pg_health
+
+        status["knowledge"] = _pg_health()
+    except Exception:
+        status["knowledge"] = {"configured": False, "ok": False, "error": "health_check_failed"}
+    return status
 
 # NOTE (1 Dec 2026 dead-code audit): the share-snapshot endpoints
 # (POST /share, GET /share/{share_id}, shares.json) were removed. The

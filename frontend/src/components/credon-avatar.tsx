@@ -594,7 +594,7 @@ export function CredonAvatar({
 
       <style jsx>{`
         .credon-avatar-idle {
-          animation: credon-avatar-idle-bob 4s ease-in-out infinite;
+          animation: credon-avatar-idle-bob 3.2s ease-in-out infinite;
         }
         .credon-avatar-idle .credon-avatar-eye {
           transform-box: fill-box;
@@ -785,7 +785,7 @@ export function CredonAvatar({
         }
         @keyframes credon-avatar-idle-bob {
           0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-1.5px); }
+          50% { transform: translateY(-2.5px); }
         }
         @keyframes credon-avatar-blink {
           0%, 91%, 100% { transform: scaleY(1); }

@@ -602,6 +602,23 @@ def _model_failure_note() -> str:
         configured.append("Gemini")
     if not configured:
         return "No model key is configured on this deployment, so no model could be attempted."
+    # Round 4.2: when a model call actually failed, name the provider
+    # and the real error (recorded by app.services.models) instead of
+    # only saying the chain was tried — a starved or rate-limited Groq
+    # call is a different failure from a dead key, and the user can
+    # only act on the real one. Falls back to the generic line when
+    # nothing was recorded (e.g. the model path was never reached).
+    try:
+        from app.services.models import format_model_error as _format_model_error
+
+        _recorded = _format_model_error()
+    except Exception:
+        _recorded = ""
+    if _recorded:
+        return (
+            f"I asked the model ({', '.join(configured)}) and none of them "
+            f"returned a usable answer. Last failure: {_recorded}."
+        )
     return (
         f"I asked the model ({', '.join(configured)}) and none of them "
         "returned a usable answer."
@@ -1414,6 +1431,35 @@ def _document_context_from_payload(payload: ChatRequest) -> str:
     return doc.strip()
 
 
+def _recent_attached_document(user_id: str) -> str:
+    """The user's attached document, recovered from the knowledge
+    store, for a follow-up asked AFTER the attach message.
+
+    The frontend clears attachments after every send, so a second
+    message ("tell me about it") carries no document_context — the
+    backend only still has the file because the attach message also
+    ingested it (routes/ingest.py stores the extracted text). Only
+    when the user has exactly ONE stored document is it unambiguous
+    which file "it" is; with several, guessing would answer from the
+    wrong file, so return "" and let the normal follow-up path answer
+    from the previous turn instead. Read-only: knowledge_store.py
+    itself is not touched.
+    """
+    try:
+        from app.services.knowledge_store import list_user_documents
+
+        docs = list_user_documents(user_id)
+    except Exception:
+        return ""
+    if len(docs) != 1:
+        return ""
+    text = str((docs[0] or {}).get("text") or "").strip()
+    if not text:
+        return ""
+    title = str((docs[0] or {}).get("title") or "document").strip()
+    return f"Document: {title}\n{text[:12000]}"
+
+
 def _document_source(doc: str) -> dict[str, Any]:
     """The attached file as a first-class source, listed first so
     synthesis grounds on it before web results."""
@@ -1508,6 +1554,17 @@ _DOCUMENT_SUMMARY_PATTERNS = [
     r"\b(summary|key points|main points|takeaways|overview)\b.{0,40}\b(attached|this|the|my|uploaded)\b.{0,20}\b(document|pdf|file|paper|notes?)\b",
     # "what is in / describe / explain the attached document"
     r"\b(what('s| is) in|describe|explain|tell me about)\b.{0,30}\b(attached|this|the|my|uploaded)\b.{0,20}\b(document|pdf|file|paper)\b",
+    # "tell me about it", "what is it about?", "describe it", "what
+    # does it say" — the user just attached the file, so "it/this/
+    # that" can only be the file. The caller only runs this when a
+    # document IS attached, so these can never fire on a bare question
+    # with no file. Without them the most natural phrasing for "tell
+    # me about the file I just attached" missed every document branch
+    # and fell through to the model/web path (live 3 Dec 2026:
+    # quiz.pdf + "tell me about it" came back as a random web
+    # snippet about IDIS, and on the phone as a same-name stranger).
+    r"\b(tell me about|what('s| is) (it|this|that) about|what does (it|this|that) say|what('s| is) in (it|this|that))\b",
+    r"\b(describe|explain|discuss|summar(is|iz)e)\b.{0,20}\b(it|this|that)\b",
 ]
 
 
@@ -1622,6 +1679,14 @@ def _looks_like_heading(line: str) -> bool:
     if not s or len(s) > 80 or len(s) < 3:
         return False
     if s[-1] in ".?!":
+        return False
+    # An answer line is never a heading: in a Q&A document every
+    # "Ans: Gratitude" line is Title Case with no ending punctuation,
+    # so the heuristic below promoted each one to a section — the
+    # summary's "What's in this document" list then read "CREDON AI,
+    # Ans: Gratitude, Ans: Kindness, ..." instead of the document's
+    # real structure (live quiz.pdf, 3 Dec 2026).
+    if re.match(r"(?i)ans(wer)?\s*:", s):
         return False
     if s.lower().rstrip(":") in _KNOWN_SECTION_WORDS:
         return True
@@ -1852,6 +1917,23 @@ def _summarise_document(doc: str, target_language: str, query: str = "") -> str:
     key_points = [s for _, idx, s in ranked[3:9] if idx not in summary_idx]
     key_points.sort(key=lambda s: sentences.index(s))
 
+    # A question paper / quiz is Q&A-shaped: its real structure is
+    # the question list, not the headings the heuristic finds. List
+    # the questions (with their answers when the document gives them)
+    # first, and skip the heading list below — for a quiz it only
+    # repeats the same lines as fake sections.
+    question_lines: list[str] = []
+    for _q in _extract_document_questions(doc):
+        _q_text = str(_q.get("text") or "").strip()
+        _ans_m = re.search(r"\s+Ans:\s*(.+)$", _q_text)
+        if _ans_m:
+            question_lines.append(
+                f"{_q['label']} {_q_text[: _ans_m.start()].strip()} — Ans: {_ans_m.group(1).strip()}{_q.get('marks') or ''}"
+            )
+        elif _q_text:
+            question_lines.append(f"{_q['label']} {_q_text}{_q.get('marks') or ''}")
+    has_questions = len(question_lines) >= 4
+
     # Structure: headings in document order, with pages when known.
     structure = ""
     if parsed["headings"]:
@@ -1919,7 +2001,12 @@ def _summarise_document(doc: str, target_language: str, query: str = "") -> str:
     # Empty bodies are dropped at the join below.
     if intent == "key_points":
         parts = list(reversed(parts))
-    if structure:
+    if has_questions:
+        parts.insert(
+            0,
+            ("**Questions in this document**", "\n".join(f"- {line}" for line in question_lines)),
+        )
+    if structure and not has_questions:
         if intent == "describe":
             parts.insert(0, ("**What's in this document**", structure))
         else:
@@ -1951,6 +2038,11 @@ def _extract_document_questions(doc: str) -> list[dict[str, str]]:
         # Drop a trailing exam header ("Summer 2022 — DBMS (BTAIC402),")
         # that belongs to the next question's line.
         chunk = re.sub(r"\s*(Summer|Winter)\s+\d{4}\s*[—–-].*?,\s*$", "", chunk)
+        # Drop a trailing generator footer ("Generated by Credon AI |
+        # Page 1/1"): the last question's chunk runs to the end of the
+        # text, so the footer would otherwise ride along as part of
+        # its answer (quiz.pdf Q10, 3 Dec 2026).
+        chunk = re.sub(r"\s*Generated by\b.*?\|\s*Page\s*\d+\s*/\s*\d+\s*$", "", chunk)
         chunk = re.sub(r"\(\s*\d+\s*marks?\s*\)\s*$", "", chunk).strip()
         label = m.group(0).strip()
         body = chunk[len(label):].strip(" :–—-")
@@ -2269,7 +2361,18 @@ def chat(payload: ChatRequest) -> ChatResponse:
     # Never serve a cached answer when a file is attached with this
     # message: the cache is keyed on the query, so a cached "Answers"
     # from before the file was attached would ignore the document.
-    if not followup_mode and not reply_context and not has_attachment_marker and not _document_context_from_payload(payload):
+    # The same holds for a bare document ask with NO file in this
+    # request ("Answers", "tell me about it" as a follow-up): the
+    # answer depends on the document recovered below, which is not in
+    # the cache key either.
+    if (
+        not followup_mode
+        and not reply_context
+        and not has_attachment_marker
+        and not _document_context_from_payload(payload)
+        and not _is_document_summary_request(cleaned_query)
+        and not _is_document_task(cleaned_query)
+    ):
         cached = _response_cache_get(cache_key)
         if cached:
             cached_answer = str(cached.get("answer", "")).strip()
@@ -2345,6 +2448,15 @@ def chat(payload: ChatRequest) -> ChatResponse:
     # ("Answers") is answered FROM the file; an unreadable file gets the
     # honest can't-read reply instead of a web search.
     doc = _document_context_from_payload(payload)
+    if not doc and not reply_context and (
+        _is_document_summary_request(cleaned_query) or _is_document_task(cleaned_query)
+    ):
+        # Follow-up asked AFTER the attach message: the file rides no
+        # longer with this request (the frontend clears attachments on
+        # send), but the attach message ingested it. Recover it when it
+        # is unambiguous; with a previous assistant turn to answer from
+        # (reply_context) the follow-up branch below keeps that instead.
+        doc = _recent_attached_document(payload.user_id)
     if doc:
         unreadable = _document_unreadable_note(doc)
         if unreadable and (_is_document_task(cleaned_query) or _mentions_attached_file(cleaned_query)):
@@ -2664,10 +2776,20 @@ def chat(payload: ChatRequest) -> ChatResponse:
     if instant_mode:
         # No Brain shortcut: the real model answers, even with web off.
         # If it cannot, generate_grounded_answer returns an honest fallback.
+        # The attached document rides along as the FIRST (and here only)
+        # source: this used to pass [] unconditionally, so in the default
+        # chat mode — web off, Think off, i.e. every normal message —
+        # the file was dropped entirely before the answer was built
+        # (live 3 Dec 2026: quiz.pdf + "tell me about it" answered
+        # from a random web snippet while the document sat unused).
+        # Only the narrow task/summary branches above ever saw the
+        # file; every other question about it ("What is Q3's answer?")
+        # hit this branch with no document at all.
+        instant_sources = [_document_source(doc)] if doc else []
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
         fast_answer = generate_grounded_answer(
             working_query,
-            [],
+            instant_sources,
             target_language,
             model=chosen_model,
             thinking="",
@@ -2686,7 +2808,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
         suggestions = extract_suggestions(answer, query=cleaned_query)
         answer = trim_answer_suggestions(answer)
         instant_confidence: Literal["high", "medium", "low"] = "low" if _is_honest_fallback(answer) else "high"
-        save_message(payload.user_id, payload.session_id, "assistant", answer)
+        save_message(payload.user_id, payload.session_id, "assistant", answer, sources=_source_payload(instant_sources))
         if not _is_honest_fallback(answer):
             learn_from_conversation(cleaned_query, answer, "high")
         elapsed = int((perf_counter() - start) * 1000)
@@ -2694,7 +2816,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
             answer=answer,
             language=target_language,
             confidence=instant_confidence,
-            sources=[],
+            sources=_source_models(instant_sources),
             images=[],
             suggestions=suggestions,
             thinking="",
@@ -2969,7 +3091,17 @@ def chat_stream(payload: ChatRequest):
     # Never serve a cached answer when a file is attached with this
     # message: the cache is keyed on the query, so a cached "Answers"
     # from before the file was attached would ignore the document.
-    if not followup_mode and not reply_context and not has_attachment_marker and not _document_context_from_payload(payload):
+    # The same holds for a bare document ask with NO file in this
+    # request (see the sync handler): the answer depends on the
+    # document recovered below, which is not in the cache key either.
+    if (
+        not followup_mode
+        and not reply_context
+        and not has_attachment_marker
+        and not _document_context_from_payload(payload)
+        and not _is_document_summary_request(cleaned_query)
+        and not _is_document_task(cleaned_query)
+    ):
         cached = _response_cache_get(cache_key)
         if cached and str(cached.get("answer", "")).strip():
             cached_answer = str(cached.get("answer", "")).strip()
@@ -3049,6 +3181,13 @@ def chat_stream(payload: ChatRequest):
     # follow-up, and that path would answer from the previous turn instead
     # of the file.
     doc = _document_context_from_payload(payload)
+    if not doc and not reply_context and (
+        _is_document_summary_request(cleaned_query) or _is_document_task(cleaned_query)
+    ):
+        # Same follow-up recovery as the non-stream handler (see there):
+        # the file is gone from this request but was ingested with the
+        # attach message; recover it when it is the user's only document.
+        doc = _recent_attached_document(payload.user_id)
     if doc:
         unreadable = _document_unreadable_note(doc)
         if unreadable and (_is_document_task(cleaned_query) or _mentions_attached_file(cleaned_query)):
@@ -3491,10 +3630,13 @@ def chat_stream(payload: ChatRequest):
     if instant_mode:
         # No Brain shortcut: the real model answers, even with web off.
         # If it cannot, generate_grounded_answer returns an honest fallback.
+        # Same document drop as the sync path (see there): the attached
+        # document is the first source here, never [].
+        instant_sources = [_document_source(doc)] if doc else []
         chosen_model = payload.model or _choose_internal_model(cleaned_query, False)
         fast_answer = generate_grounded_answer(
             working_query,
-            [],
+            instant_sources,
             target_language,
             model=chosen_model,
             thinking="",
@@ -3513,14 +3655,14 @@ def chat_stream(payload: ChatRequest):
         suggestions = extract_suggestions(answer_text, query=cleaned_query)
         answer_text = trim_answer_suggestions(answer_text)
         instant_confidence = "low" if _is_honest_fallback(answer_text) else "high"
-        save_message(payload.user_id, payload.session_id, "assistant", answer_text)
+        save_message(payload.user_id, payload.session_id, "assistant", answer_text, sources=_source_payload(instant_sources))
         if not _is_honest_fallback(answer_text):
             learn_from_conversation(cleaned_query, answer_text, "high")
         elapsed = int((perf_counter() - start) * 1000)
 
         def _instant_events():
             yield f"data: {_json.dumps({'type': 'token', 'content': answer_text})}\n\n"
-            yield f"data: {_json.dumps({'type': 'done', 'confidence': instant_confidence, 'sources': [], 'images': [], 'suggestions': suggestions, 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'instant_mode_stream', 'reason': 'web_off_deepthink_off', 'score': 1.0}}})}\n\n"
+            yield f"data: {_json.dumps({'type': 'done', 'confidence': instant_confidence, 'sources': _source_payload(instant_sources), 'images': [], 'suggestions': suggestions, 'latency_ms': elapsed, 'metadata': {'routing': {'selected_route': 'instant_mode_stream', 'reason': 'web_off_deepthink_off', 'score': 1.0}}})}\n\n"
 
         return StreamingResponse(_instant_events(), media_type="text/event-stream")
 

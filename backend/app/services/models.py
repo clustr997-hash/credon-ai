@@ -187,6 +187,143 @@ def _groq_default_model() -> str:
     return model if model.startswith("groq:") else f"groq:{model}"
 
 
+# ── Groq chat-call parameters (round 4.2) ────────────────────────
+# The health probe sends max_tokens=128 + temperature=0 on a one-word
+# prompt and Groq answers "OK" — but the chat path sent NO token budget
+# and NO reasoning_effort on a ~2,500-token system prompt to
+# openai/gpt-oss-20b, a reasoning model whose default
+# max_completion_tokens is 1024 and whose default reasoning_effort is
+# "medium". Reasoning tokens come out of the same 1024-token budget, so
+# on a long instruction-heavy prompt the model can spend the whole
+# budget thinking and return finish_reason="length" with empty content
+# — which this module read as "no usable text" and silently downgraded
+# to web snippets, while the probe stayed green. The probe and the
+# vision path already knew this (main.py probe comment;
+# image_vision.py reasoning_effort="none"). Chat now sends an explicit
+# budget + low reasoning effort on every Groq call. "none" is NOT valid
+# for gpt-oss (Groq rejects it with 400) — only low/medium/high — so
+# "low" is the floor. Non-gpt-oss Groq models get the budget only:
+# sending reasoning_effort to a Llama model would 400.
+def _groq_max_completion_tokens() -> int:
+    try:
+        value = int(os.getenv("GROQ_MAX_COMPLETION_TOKENS", "2048").strip() or "2048")
+    except ValueError:
+        value = 2048
+    return max(512, min(8192, value))
+
+
+def _groq_reasoning_effort() -> str:
+    effort = os.getenv("GROQ_REASONING_EFFORT", "low").strip().lower() or "low"
+    return effort if effort in {"low", "medium", "high"} else "low"
+
+
+def _groq_chat_params(
+    api_model: str, *, max_completion_tokens: int | None = None
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "max_completion_tokens": max_completion_tokens or _groq_max_completion_tokens()
+    }
+    if "gpt-oss" in api_model:
+        params["reasoning_effort"] = _groq_reasoning_effort()
+    return params
+
+
+# ── Last cloud-model error (round 4.2) ───────────────────────────
+# Every cloud failure mode used to collapse to "" with only a print(),
+# so the fallback could only say the generic "no model is available" —
+# false when Groq is up but the call was starved (finish_reason=length)
+# or rate-limited (429). The last failure is recorded here (provider,
+# model, HTTP status, short scrubbed detail, whether a retry could
+# help) and cleared on any successful generation, so fallbacks can name
+# the real error instead of guessing. Never holds a credential: details
+# come from status codes and short provider messages, scrubbed of any
+# key-shaped token.
+_LAST_CLOUD_ERROR: dict[str, Any] = {}
+
+_STATUS_LABELS: dict[int, str] = {
+    400: "bad request",
+    401: "key rejected",
+    402: "out of balance",
+    403: "forbidden",
+    404: "model not found",
+    429: "rate limited",
+    500: "provider error",
+    502: "provider error",
+    503: "provider error",
+}
+
+
+_PROVIDER_LABELS: dict[str, str] = {
+    "deepseek": "DeepSeek",
+    "groq": "Groq",
+    "gemini": "Gemini",
+    "openrouter": "OpenRouter",
+}
+
+
+def _scrub_error_detail(text: str) -> str:
+    cleaned = re.sub(r"sk-[A-Za-z0-9_\-]{4,}", "[redacted]", text or "")
+    cleaned = re.sub(r"gsk_[A-Za-z0-9_\-]{4,}", "[redacted]", cleaned)
+    return cleaned[:200]
+
+
+def _record_cloud_error(
+    provider: str,
+    api_model: str,
+    *,
+    status: int | None = None,
+    detail: str = "",
+    retryable: bool = True,
+    label: str | None = None,
+) -> None:
+    global _LAST_CLOUD_ERROR
+    resolved_label = (
+        label
+        or _STATUS_LABELS.get(status or 0, f"HTTP {status}" if status else "request failed")
+    )
+    _LAST_CLOUD_ERROR = {
+        "provider": provider,
+        "model": api_model,
+        "status": status,
+        "label": resolved_label,
+        "detail": _scrub_error_detail(detail),
+        "retryable": retryable,
+    }
+
+
+def _clear_cloud_error() -> None:
+    global _LAST_CLOUD_ERROR
+    _LAST_CLOUD_ERROR = {}
+
+
+def last_model_error() -> dict[str, Any]:
+    """Copy of the last recorded cloud-model failure, {} when the last
+    cloud call succeeded or none has failed yet."""
+    return dict(_LAST_CLOUD_ERROR)
+
+
+def format_model_error() -> str:
+    """One human sentence naming the last model failure, "" when none.
+
+    e.g. "Groq (openai/gpt-oss-20b) failed: rate limited (HTTP 429)". """
+    err = _LAST_CLOUD_ERROR
+    if not err:
+        return ""
+    provider = _PROVIDER_LABELS.get(
+        str(err.get("provider") or "model"), str(err.get("provider") or "model")
+    )
+    model = str(err.get("model") or "")
+    status = err.get("status")
+    label = str(err.get("label") or "failed")
+    detail = str(err.get("detail") or "")
+    base = f"{provider} ({model}) failed: {label}" if model else f"{provider} failed: {label}"
+    if status and int(status) >= 400:
+        base += f" (HTTP {status})"
+    if detail:
+        base += f" — {detail}"
+    return base
+
+
 def _openrouter_default_model() -> str:
     model = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
     return model if model.startswith("or:") else f"or:{model}"
@@ -421,6 +558,10 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
             return brain_answer
 
     # 2. Extract source content and synthesize from the sources only.
+    # (Initialised here, not inside the `if sources_text:` block: step 3
+    # below reads it to decide whether a document grounds the answer,
+    # and it must exist even when there is no sources block at all.)
+    parsed_sources: list[dict[str, str]] = []
     if sources_text:
         source_lines: list[str] = []
         current_source: list[str] = []
@@ -441,7 +582,6 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         # NOTE: the title pattern uses [ \t]* (not \s*) so an empty
         # title cannot swallow the newline and capture the "URL: ..."
         # line as the title.
-        parsed_sources: list[dict[str, str]] = []
         for src in source_lines[:4]:
             title_match = re.search(r"^Source \d+:[ \t]*(.+)$", src, re.MULTILINE)
             url_match = re.search(r"URL:\s*(.+)", src)
@@ -453,14 +593,21 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
             }
             # Drop sources with no URL or no content — they cannot be
             # cited or quoted, and labelling them "Source" is what made
-            # past answers unverifiable.
-            if entry["url"] and entry["snippet"]:
+            # past answers unverifiable. Exception: the attached
+            # document has no URL by design (it is cited by name and
+            # its content IS the document text) — dropping it here is
+            # how a doc passed into the model messages was discarded
+            # before synthesis, so doc questions fell through to the
+            # web search below.
+            is_doc_source = entry["title"] == "Attached document"
+            if entry["snippet"] and (entry["url"] or is_doc_source):
                 entry["title"] = _source_display_title(entry)
                 parsed_sources.append(entry)
 
         if not is_agent_synthesis and parsed_sources:
             synthesised = _answer_from_sources_improved(
-                question, parsed_sources, lang, context_text=context_text
+                question, parsed_sources, lang, context_text=context_text,
+                model_error=format_model_error(),
             )
             if synthesised:
                 return synthesised
@@ -470,12 +617,19 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     # pages, nothing about ID3). Shape it to the subject first.
     # Never for agent synthesis: the "question" is a multi-thousand-char
     # work log, not a search query — querying with it wastes a slow web
-    # call and can only return off-topic snippets. If the synthesis
-    # still cannot build a coherent answer (no source covers the
-    # subject, fragments only, junk only), fall through to the honest
-    # fallback — the old code pasted raw snippets here, which is how
-    # cut-off fragments and Facebook welcome pages reached users.
-    if not is_agent_synthesis:
+    # call and can only return off-topic snippets. Never when a
+    # document source was parsed above either: the attached file
+    # grounds the answer, and a web search on the question can only
+    # return strangers' profiles or random snippets about the words
+    # in it. If the synthesis still cannot build a coherent answer
+    # (no source covers the subject, fragments only, junk only), fall
+    # through to the honest fallback — the old code pasted raw snippets
+    # here, which is how cut-off fragments and Facebook welcome pages
+    # reached users.
+    has_doc_source = any(
+        e.get("title") == "Attached document" for e in parsed_sources
+    )
+    if not is_agent_synthesis and not has_doc_source:
         try:
             from .retrieval_v2 import retrieve_sources
 
@@ -484,7 +638,8 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
             web_sources = []
         if web_sources:
             synthesised = _answer_from_sources_improved(
-                question, web_sources, lang, context_text=context_text
+                question, web_sources, lang, context_text=context_text,
+                model_error=format_model_error(),
             )
             if synthesised:
                 return synthesised
@@ -494,6 +649,13 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
     # sentence plus what would help.
     # (Keep the "wasn't able to find a strong answer" wording: the
     # free-model-fallback tests assert on it.)
+    # Round 4.2: name the real failure when one was recorded — "no
+    # model is available" is false when Groq is up but the call was
+    # starved or rate-limited, and the user cannot act on a generic
+    # claim. The error line is appended, never substituted, so the
+    # asserted wording above stays intact.
+    _model_err = format_model_error()
+    _model_err_line = f"\n\nModel failure: {_model_err}" if _model_err else ""
     if lang == "hinglish":
         return (
             "Main iska verified answer abhi nahi de sakta — the model wasn't available "
@@ -501,6 +663,7 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
             "Kya madad karega:\n"
             "- Ek working model key (DeepSeek top-up, ya free Groq/Gemini key)\n"
             "- Question ko exact topic ke saath dobara likhna"
+            + _model_err_line
         )
     return (
         "I wasn't able to find a strong answer for this right now — no model is available "
@@ -508,6 +671,7 @@ def _fallback_builtin_answer(messages: list[dict[str, str]]) -> str:
         "What would help:\n"
         "- A working model key (a DeepSeek top-up, or a free Groq/Gemini key)\n"
         "- Rephrasing with the exact topic — the full name, or the specific event"
+        + _model_err_line
     )
 
 
@@ -521,12 +685,31 @@ def generate_stream(
 
     cloud_candidates = _cloud_retry_candidates(chosen)
     for candidate in cloud_candidates:
+        # Identity check: _record_cloud_error replaces the dict object,
+        # so `is not` tells us whether THIS stream attempt recorded a
+        # fresh failure (a stale error from an earlier call must never
+        # skip a retry for this candidate).
+        err_before = _LAST_CLOUD_ERROR
         had_cloud_output = False
         for token in _generate_cloud_stream(messages, candidate):
             had_cloud_output = True
             yield token
         if had_cloud_output:
             return
+
+        # A definitive stream failure (401/402/429/400, or the token
+        # budget exhausted mid-reasoning) fails identically on a sync
+        # retry and only burns quota/latency — move to the next
+        # provider instead. Transient failures (timeout, 5xx, empty
+        # stream of unknown cause) still get the sync retry.
+        err = _LAST_CLOUD_ERROR
+        if (
+            err is not err_before
+            and not err.get("retryable", True)
+            and err.get("provider") == _cloud_provider_for_model(candidate)
+        ):
+            print(f"[Credon] Skipping sync retry for {candidate}: {err.get('detail')}")
+            continue
 
         cloud_text = _generate_cloud_sync(messages, candidate)
         if cloud_text:
@@ -580,15 +763,24 @@ def generate_sync(
     messages: list[dict[str, str]],
     model: str | None = None,
     timeout: int = 35,
+    cloud_exhausted: bool = False,
 ) -> str:
-    """Synchronous generation with deterministic fallback: selected → cloud → local → Brain."""
+    """Synchronous generation with deterministic fallback: selected → cloud → local → Brain.
+
+    cloud_exhausted=True skips both cloud loops: the caller (the
+    orchestrator's sequential fallback) already walked the whole cloud
+    chain and every candidate failed, so re-walking it here would fire
+    the same failing calls again — doubling Groq calls against the
+    free tier's 8,000 TPM cap for a failure that is already known.
+    """
     chosen = normalize_model_id(model) if model else default_model()
     mode = _runtime_mode()
 
-    for candidate in _cloud_retry_candidates(chosen):
-        cloud_text = _generate_cloud_sync(messages, candidate, timeout=timeout)
-        if cloud_text:
-            return cloud_text
+    if not cloud_exhausted:
+        for candidate in _cloud_retry_candidates(chosen):
+            cloud_text = _generate_cloud_sync(messages, candidate, timeout=timeout)
+            if cloud_text:
+                return cloud_text
 
     if mode == "cloud":
         return _fallback_builtin_answer(messages)
@@ -612,10 +804,11 @@ def generate_sync(
         except Exception as exc:
             print(f"[Credon] Model sync error ({candidate}): {exc}")
 
-    for candidate in _cloud_retry_candidates(chosen):
-        cloud_text = _generate_cloud_sync(messages, candidate, timeout=timeout)
-        if cloud_text:
-            return cloud_text
+    if not cloud_exhausted:
+        for candidate in _cloud_retry_candidates(chosen):
+            cloud_text = _generate_cloud_sync(messages, candidate, timeout=timeout)
+            if cloud_text:
+                return cloud_text
 
     return _fallback_builtin_answer(messages)
 
@@ -650,8 +843,11 @@ def generate_agent_sync(messages: list[dict[str, str]]) -> str:
         if remaining <= 0:
             break
         timeout = min(AGENT_TIMEOUT_SEC, max(5, int(remaining)))
+        # Agent synthesis outputs are long (cheat-sheets, code, plans),
+        # so the Groq budget is 4096, not the 2048 chat default — a
+        # 2048 budget would truncate a full cheat-sheet + quiz.
         text = _generate_cloud_sync(messages, candidate, timeout=timeout,
-                                    temperature=0)
+                                    temperature=0, max_completion_tokens=4096)
         if text.strip():
             return text.strip()
     print("[Credon] agent model call returned no usable text")
@@ -709,7 +905,8 @@ def cloud_retry_candidates(chosen: str) -> list[str]:
 
 
 def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35,
-                         temperature: float | None = None) -> str:
+                         temperature: float | None = None,
+                         max_completion_tokens: int | None = None) -> str:
     from . import mesh
 
     provider = _cloud_provider_for_model(model)
@@ -735,6 +932,14 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: in
             # approved run un-runnable (new code → new approval, forever).
             # Chat callers leave this unset and keep provider defaults.
             body["temperature"] = temperature
+        if provider == "groq":
+            # Round 4.2: without an explicit budget gpt-oss-20b reasons
+            # at medium effort inside Groq's 1024-token default and can
+            # return empty content with finish_reason=length on a long
+            # chat prompt while the tiny health probe stays green.
+            body.update(_groq_chat_params(
+                _cloud_api_model(model), max_completion_tokens=max_completion_tokens
+            ))
         resp = requests.post(
             f"{base_url.rstrip('/')}/chat/completions",
             headers=_provider_headers(provider, api_key),
@@ -743,40 +948,102 @@ def _generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: in
         )
         if resp.status_code in (429, 500, 502, 503):
             mesh.report_cooldown(provider, resp.status_code)
+            _record_cloud_error(
+                provider, _cloud_api_model(model),
+                status=resp.status_code,
+                detail="no usable answer — the request was not completed",
+                retryable=resp.status_code in (500, 502, 503),
+            )
             return ""
         resp.raise_for_status()
         data = resp.json()
-        text = (
-            data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "")
-            .strip()
-        )
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message", {}) or {}
+        text = (message.get("content", "") or "").strip()
         if text:
             print(f"[Credon] model served by {provider}:{_cloud_api_model(model)}")
             mesh.record_usage(provider, tokens)
             mesh.report_success(provider, (time.time() - started) * 1000)
-        return text
+            _clear_cloud_error()
+            return text
+        # Empty content is a failure with a specific cause, not a
+        # generic "no model": a reasoning model that spent its token
+        # budget thinking returns finish_reason=length with the answer
+        # only in message.reasoning (never shown to the user), and a
+        # provider that answers with no text at all is a different
+        # failure from a dead key. Record it so the fallback can name
+        # it instead of claiming "no model is available".
+        finish_reason = str(choice.get("finish_reason") or "")
+        has_reasoning_only = bool((message.get("reasoning") or "").strip())
+        if finish_reason == "length":
+            detail = "token budget exhausted (finish_reason=length) — the model spent its output budget reasoning and wrote no visible answer"
+        elif has_reasoning_only:
+            detail = "returned reasoning only, no visible answer"
+        else:
+            detail = "empty completion (no text generated)"
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            detail=detail,
+            retryable=finish_reason != "length",
+            label="empty completion",
+        )
+        return ""
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else 0
         if status in (429, 500, 502, 503):
             mesh.report_cooldown(provider, status)
+        detail = ""
+        try:
+            detail = str((exc.response.json().get("error", {}) or {}).get("message", "") or "")
+        except Exception:
+            detail = ""
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            status=status or None,
+            detail=detail or "request rejected",
+            retryable=status in (500, 502, 503),
+        )
         print(f"[Credon] Cloud model error ({provider}:{_cloud_api_model(model)}): {exc}")
+        return ""
+    except requests.Timeout:
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            detail="timed out (no response)",
+            retryable=True,
+        )
+        print(f"[Credon] Cloud model error ({provider}:{_cloud_api_model(model)}): timeout")
         return ""
     except Exception as exc:
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            detail=str(exc),
+            retryable=True,
+        )
         print(f"[Credon] Cloud model error ({provider}:{_cloud_api_model(model)}): {exc}")
         return ""
 
 
-def generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35) -> str:
+def generate_cloud_sync(messages: list[dict[str, str]], model: str, timeout: int = 35,
+                        max_completion_tokens: int | None = None) -> str:
     """Public wrapper for cloud sync generation."""
-    return _generate_cloud_sync(messages, model, timeout=timeout)
+    return _generate_cloud_sync(messages, model, timeout=timeout,
+                                max_completion_tokens=max_completion_tokens)
 
 
 def _generate_cloud_stream(
-    messages: list[dict[str, str]], model: str
+    messages: list[dict[str, str]], model: str,
+    max_completion_tokens: int | None = None,
 ) -> Generator[str, None, None]:
-    """Stream tokens from any OpenAI-compatible cloud provider (mesh-aware)."""
+    """Stream tokens from any OpenAI-compatible cloud provider (mesh-aware).
+
+    Reasoning deltas (delta.reasoning / delta.reasoning_content) are
+    deliberately NEVER yielded: they are the model's internal thinking,
+    and the system prompt forbids revealing it. Only visible content
+    tokens are yielded. A stream that ends with no visible content
+    records the failure (see _record_cloud_error) so the caller can
+    tell a starved call from a dead key instead of silently falling
+    through to web snippets.
+    """
     from . import mesh
 
     provider = _cloud_provider_for_model(model)
@@ -791,22 +1058,36 @@ def _generate_cloud_stream(
     first_token_at = 0.0
     try:
         import json as _json
+        body: dict[str, Any] = {
+            "model": _cloud_api_model(model),
+            "messages": messages,
+            "stream": True,
+        }
+        if provider == "groq":
+            # Same explicit budget as the sync call (round 4.2): the
+            # stream starves identically without it.
+            body.update(_groq_chat_params(
+                _cloud_api_model(model), max_completion_tokens=max_completion_tokens
+            ))
         resp = requests.post(
             f"{base_url.rstrip('/')}/chat/completions",
             headers=_provider_headers(provider, api_key),
-            json={
-                "model": _cloud_api_model(model),
-                "messages": messages,
-                "stream": True,
-            },
+            json=body,
             stream=True,
             timeout=30,
         )
         if resp.status_code in (429, 500, 502, 503):
             mesh.report_cooldown(provider, resp.status_code)
+            _record_cloud_error(
+                provider, _cloud_api_model(model),
+                status=resp.status_code,
+                detail="no usable answer — the request was not completed",
+                retryable=resp.status_code in (500, 502, 503),
+            )
             return
         resp.raise_for_status()
         emitted = False
+        finish_reason = ""
         for line in resp.iter_lines():
             if not line:
                 continue
@@ -818,7 +1099,10 @@ def _generate_cloud_stream(
                 break
             try:
                 chunk = _json.loads(payload_str)
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                choice = (chunk.get("choices") or [{}])[0]
+                if choice.get("finish_reason"):
+                    finish_reason = str(choice.get("finish_reason"))
+                delta = choice.get("delta", {}) or {}
                 token = delta.get("content", "")
                 if token:
                     if not emitted:
@@ -826,13 +1110,52 @@ def _generate_cloud_stream(
                         print(f"[Credon] model served by {provider}:{_cloud_api_model(model)}")
                         mesh.report_success(provider, (first_token_at - started) * 1000)
                         mesh.record_usage(provider, tokens)
+                        _clear_cloud_error()
                     emitted = True
                     yield token
             except _json.JSONDecodeError:
                 continue
         if not emitted:
             mesh.report_cooldown(provider, 0)
+            if finish_reason == "length":
+                detail = "token budget exhausted (finish_reason=length) — the model spent its output budget reasoning and wrote no visible answer"
+            else:
+                detail = "stream ended with no visible content"
+            _record_cloud_error(
+                provider, _cloud_api_model(model),
+                detail=detail,
+                retryable=finish_reason != "length",
+                label="empty completion",
+            )
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else 0
+        if status in (429, 500, 502, 503):
+            mesh.report_cooldown(provider, status)
+        detail = ""
+        try:
+            detail = str((exc.response.json().get("error", {}) or {}).get("message", "") or "")
+        except Exception:
+            detail = ""
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            status=status or None,
+            detail=detail or "request rejected",
+            retryable=status in (500, 502, 503),
+        )
+        print(f"[Credon] Cloud stream error ({provider}:{_cloud_api_model(model)}): {exc}")
+    except requests.Timeout:
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            detail="timed out (no response)",
+            retryable=True,
+        )
+        print(f"[Credon] Cloud stream error ({provider}:{_cloud_api_model(model)}): timeout")
     except Exception as exc:
+        _record_cloud_error(
+            provider, _cloud_api_model(model),
+            detail=str(exc),
+            retryable=True,
+        )
         print(f"[Credon] Cloud stream error ({provider}:{_cloud_api_model(model)}): {exc}")
 
 

@@ -14,6 +14,9 @@ type ProviderCheck = {
   ok: boolean;
   http_status?: number;
   error?: string;
+  /** Round 4.2: actionable fix + flag when a human env change is needed. */
+  fix?: string;
+  needs_env_change?: boolean;
 };
 
 type ProvidersResponse = {
@@ -32,7 +35,7 @@ const GROUPS: { key: string; title: string; blurb: string }[] = [
   { key: "engine", title: "Credon engine", blurb: "The backend that answers, plans and runs agent jobs." },
   { key: "models", title: "Model providers", blurb: "The free-tier models Credon falls back through, in order. When all of these are down, Credon cannot generate fresh answers." },
   { key: "search", title: "Web search", blurb: "Live search used to check answers against real sources." },
-  { key: "storage", title: "Storage", blurb: "Where signed-in chats and saved files live. If both stores are down, the engine keeps chats and notes in its own on-disk store instead, so your work still saves — it just doesn't sync to other devices until a store is back." },
+  { key: "storage", title: "Storage", blurb: "Where signed-in chats and saved files live — chats need Firestore, saved notes use Supabase (Firestore as fallback). If both stores are down, the engine keeps chats and notes in its own on-disk store instead, so your work still saves — it just doesn't sync to other devices until a store is back, and a server restart can wipe it." },
 ];
 
 const MODEL_ORDER = ["deepseek", "groq", "openrouter", "gemini", "cerebras", "ollama"];
@@ -52,7 +55,18 @@ function shortError(error?: string): string {
   if (lower.includes("401")) return "401 — key rejected";
   if (lower.includes("missing_api_key")) return "No API key configured";
   if (lower.includes("disabled_by_env")) return "Disabled";
-  if (lower.includes("client_init_failed")) return "Could not start";
+  // Round 4.2: the backend now reports the REAL Firestore failure
+  // (bad key, missing service-account file, …) after the prefix —
+  // show it instead of the old flat "Could not start", which told
+  // nobody what to fix. Same for the Supabase IPv6-only host: name
+  // the cause and let the row's fix text carry the remedy.
+  if (lower.includes("service_account_file_missing")) return "Service-account file missing on Render";
+  if (lower.includes("client_init_failed")) {
+    const detail = error.split(/client_init_failed:\s*/i)[1]?.trim() || error;
+    return detail.length > 140 ? `${detail.slice(0, 140)}…` : detail;
+  }
+  if (lower.includes("failed to resolve host") || lower.includes("name or service not known"))
+    return "Direct Supabase host is IPv6-only — needs the pooler URL";
   return error.length > 90 ? `${error.slice(0, 90)}…` : error;
 }
 
@@ -134,16 +148,20 @@ export default function StatusPage() {
         // own on-disk store when Firestore/Supabase is down (see
         // chat_store / knowledge_store local fallback). Say so on the
         // row itself instead of leaving the contradiction standing.
+        // Round 4.2: also print the fix when the backend supplies one
+        // (Supabase pooler URL) — the remedy is a human env change,
+        // and the status page is where it should be readable.
         const down = !c.ok && c.configured;
+        const baseNote = c.ok
+          ? "Connected"
+          : down && !engineDown
+            ? `${shortError(c.error)} — chats and notes still save to the engine's on-disk store for now, so nothing is lost; sync across devices resumes when a store is back`
+            : shortError(c.error);
         next.push({
           label,
           group: "storage",
           state: c.ok ? "up" : c.configured ? "down" : "off",
-          note: c.ok
-            ? "Connected"
-            : down && !engineDown
-              ? `${shortError(c.error)} — chats and notes still save to the engine's on-disk store for now, so nothing is lost; sync across devices resumes when a store is back`
-              : shortError(c.error),
+          note: c.fix && down ? `${baseNote} Fix: ${c.fix}` : baseNote,
         });
       }
     } catch {

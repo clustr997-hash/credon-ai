@@ -346,6 +346,8 @@ export type UserProfile = {
 export type StorageStatus = {
   backend: "firestore" | "local_file";
   durable: boolean;
+  detail?: string;
+  what_happens?: string;
   firestore?: { configured?: boolean; ok?: boolean; error?: string };
 };
 

@@ -101,6 +101,11 @@ export function Sidebar({
    * restart/redeploy. Say so under the chat list instead of letting
    * the user discover it when their chats vanish. Null = unknown yet. */
   const [durableSync, setDurableSync] = useState<boolean | null>(null);
+  /* Backend-supplied reason for the sync state (see storage_status()):
+   * names the backend that is down and what survives, so the sidebar
+   * quotes the real cause instead of a generic "cloud sync is
+   * unavailable". Null = unknown yet / older backend without it. */
+  const [syncDetail, setSyncDetail] = useState<{ detail?: string; what_happens?: string } | null>(null);
 
   useEffect(() => {
     if (!open) setSearch("");
@@ -110,7 +115,10 @@ export function Sidebar({
     let live = true;
     fetchStorageStatus()
       .then((s) => {
-        if (live && s) setDurableSync(s.durable);
+        if (live && s) {
+          setDurableSync(s.durable);
+          setSyncDetail({ detail: s.detail, what_happens: s.what_happens });
+        }
       })
       .catch(() => {});
     return () => {
@@ -275,7 +283,8 @@ export function Sidebar({
         )}
         {durableSync === false && !isGuest && (
           <p className="mt-3 px-2 text-[11.5px] leading-relaxed" style={{ color: "var(--text-faint)" }}>
-            Chats are saving on this device only right now — cloud sync is unavailable, so they may not survive an app update. They will sync again once the connection is fixed.
+            {syncDetail?.detail || "Chats are saving on this device only right now — cloud sync is unavailable, so they may not survive an app update. They will sync again once the connection is fixed."}
+            {syncDetail?.what_happens ? ` ${syncDetail.what_happens}` : ""}
           </p>
         )}
       </nav>

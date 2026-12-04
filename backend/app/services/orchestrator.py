@@ -232,7 +232,14 @@ def orchestrate_sync(
         f"[Credon] No sequential candidate usable after {tried} tried in {elapsed}s, "
         "falling back to single-model generation"
     )
-    return _single_model_sync(messages, model=model_hint)
+    # Round 4.2: the cloud chain was already walked above (or the 30s
+    # budget ran out mid-chain), so re-walking it inside
+    # _single_model_sync would fire the same failing calls again —
+    # doubling Groq calls against the free tier's 8,000 TPM cap for a
+    # failure that is already known. cloud_exhausted skips both cloud
+    # loops there and goes straight to Ollama / the Brain fallback,
+    # which now names the recorded failure honestly.
+    return _single_model_sync(messages, model=model_hint, cloud_exhausted=True)
 
 
 def orchestrate_stream(

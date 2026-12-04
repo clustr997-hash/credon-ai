@@ -1704,6 +1704,19 @@ def _coherent_points(
     subject = _subject_term(query)
     subject_stem = _stem(subject) if subject else None
 
+    # Candidate election needs a SUBJECT stem, not just any query word.
+    # "tell me about it" has no specific terms (tell/about are generic),
+    # so the old overlap on generic stems let any snippet containing
+    # "about" win — an IDIS-user snippet became the "answer" to a
+    # quiz-PDF question, and a Unix-groups snippet the "answer" to
+    # "What is 2 + 2?". With no specific term there is nothing to
+    # verify a sentence against: return None and let the caller answer
+    # honestly instead. (query_stems above stays for the supporting-
+    # point filter, which is unchanged.)
+    subject_stems = {_stem(w) for w in _specific_terms(query)}
+    if not subject_stems:
+        return None
+
     # Main point: the complete sentence, anywhere in the kept sources,
     # that best matches the question.
     candidates: list[tuple[float, float, int, str, dict[str, Any]]] = []
@@ -1715,7 +1728,7 @@ def _coherent_points(
             s_stems = {
                 _stem(w) for w in re.findall(r"[a-z0-9]{3,}", sentence.lower())
             }
-            overlap = len(query_stems & s_stems)
+            overlap = len(subject_stems & s_stems)
             if overlap == 0:
                 continue
             bonus = 0.5 if subject_stem and subject_stem in s_stems else 0.0
@@ -1782,6 +1795,7 @@ def _answer_from_sources_improved(
     sources: list[dict[str, Any]],
     target_language: str,
     context_text: str = "",
+    model_error: str = "",
 ) -> str:
     """Coherence-checked source synthesis.
 
@@ -1867,29 +1881,42 @@ def _answer_from_sources_improved(
     # document — because the document was dropped before synthesis
     # (see _coherent_points) and the note never looked at `used`.
     disclaimer = ""
-    if len(used) < 2 or points["ambiguity_note"]:
+    # Round 4.2: the note fires whenever the answer is thin OR a model
+    # call actually failed — a 2-source synthesis used to carry NO note
+    # at all, so a web-only answer read as a confident model answer.
+    # And when the failure is known, the note names it: "no model is
+    # available right now" is false when Groq is up but the call was
+    # starved or rate-limited. With no recorded error the wording is
+    # exactly the old one.
+    if len(used) < 2 or points["ambiguity_note"] or model_error:
         used_doc = any(_is_user_document_source(s) for s in used)
         used_web = any(
             str(s.get("url") or "").strip().startswith(("http://", "https://"))
             for s in used
         )
+        if model_error:
+            model_clause = f" — the model answer failed ({model_error})"
+            model_clause_hi = f" — model ka jawab fail ho gaya ({model_error})"
+        else:
+            model_clause = " — no model is available right now"
+            model_clause_hi = " — abhi koi model available nahi hai"
         if used_doc and not used_web:
             disclaimer = (
-                "\n\n_Note: this is put together from your attached document — no model is available right now — so please check the document before relying on it._"
+                f"\n\n_Note: this is put together from your attached document{model_clause} — so please check the document before relying on it._"
                 if target_language != "hinglish"
-                else "\n\n_Note: yeh jawab aapke attached document se banaya gaya hai — abhi koi model available nahi hai — isliye document ko check kar lena._"
+                else f"\n\n_Note: yeh jawab aapke attached document se banaya gaya hai{model_clause_hi} — isliye document ko check kar lena._"
             )
         elif used_doc and used_web:
             disclaimer = (
-                "\n\n_Note: this is put together from your attached document and web sources — no model is available right now — so please check the sources before relying on it._"
+                f"\n\n_Note: this is put together from your attached document and web sources{model_clause} — so please check the sources before relying on it._"
                 if target_language != "hinglish"
-                else "\n\n_Note: yeh jawab aapke attached document aur web sources se banaya gaya hai — abhi koi model available nahi hai — isliye sources ko check kar lena._"
+                else f"\n\n_Note: yeh jawab aapke attached document aur web sources se banaya gaya hai{model_clause_hi} — isliye sources ko check kar lena._"
             )
         else:
             disclaimer = (
-                "\n\n_Note: this is put together from web sources only — no model is available right now — so please check the source links before relying on it._"
+                f"\n\n_Note: this is put together from web sources only{model_clause} — so please check the source links before relying on it._"
                 if target_language != "hinglish"
-                else "\n\n_Note: yeh jawab sirf web sources se banaya gaya hai — abhi koi model available nahi hai — isliye source links ko check kar lena._"
+                else f"\n\n_Note: yeh jawab sirf web sources se banaya gaya hai{model_clause_hi} — isliye source links ko check kar lena._"
             )
 
     if target_language == "hinglish":

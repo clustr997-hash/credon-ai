@@ -65,6 +65,18 @@ def _now_iso() -> str:
 
 
 _FIRESTORE_WARNED = False
+# Last Firestore initialisation failure, for health reporting. The
+# live /health/providers used to report only the opaque string
+# "client_init_failed" while the real reason (bad key, missing file,
+# wrong project) went only to the Render stdout log — nobody reading
+# /status could tell what to fix. _firebase_client records the reason
+# here (never a credential value) and firestore_health() surfaces it.
+_FIREBASE_LAST_ERROR: str | None = None
+
+
+def _record_firebase_error(message: str) -> None:
+    global _FIREBASE_LAST_ERROR
+    _FIREBASE_LAST_ERROR = str(message)[:300]
 
 
 def _warn_firestore_once(message: str) -> None:
@@ -104,6 +116,11 @@ def _firebase_client() -> Any | None:
     if firebase_admin is None or credentials is None or firestore is None:
         return None
 
+    # Fresh attempt, fresh diagnosis: never report a stale failure
+    # from an earlier call in this process.
+    global _FIREBASE_LAST_ERROR
+    _FIREBASE_LAST_ERROR = None
+
     try:
         service_account_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
         resolved_service_account_path = None
@@ -135,18 +152,31 @@ def _firebase_client() -> Any | None:
                         )
                     )
                 else:
+                    # No usable credentials at all. A service-account
+                    # path that points at nothing is the common
+                    # misconfiguration on Render: the env var is set
+                    # (so health reports "configured") but the file
+                    # was never shipped with the deploy.
+                    if resolved_service_account_path and not os.path.exists(resolved_service_account_path):
+                        _record_firebase_error(
+                            f"service_account_file_missing: {resolved_service_account_path}"
+                        )
                     return None
-            except ValueError:
+            except ValueError as exc:
                 # Either the app was already initialised by a racing
                 # thread (fine — fall through to firestore.client()),
                 # or the credentials are invalid (Certificate raised).
                 # In the latter case there is still no app, so the
                 # client() call below raises and the outer handler
-                # returns None instead of propagating.
-                pass
+                # returns None instead of propagating. Only record
+                # the non-race failure, so health reports the real
+                # reason instead of the bare "client_init_failed".
+                if "already exists" not in str(exc):
+                    _record_firebase_error(str(exc))
 
         return firestore.client()
     except Exception as exc:
+        _record_firebase_error(str(exc))
         _warn_firestore_once(str(exc)[:200])
         return None
 
@@ -175,10 +205,34 @@ def firestore_health() -> dict[str, Any]:
     if not (has_inline_creds or has_sa_file):
         return {"configured": False, "ok": False, "error": "missing_FIREBASE_credentials"}
 
+    # A service-account path that names a file which is not on this
+    # host is "configured" but can never initialise — say so plainly
+    # instead of the opaque client_init_failed, so the fix (ship the
+    # file, or switch to the inline env vars) is obvious.
+    if has_sa_file and not has_inline_creds:
+        sa_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH", "")
+        candidate = Path(sa_path)
+        if not candidate.is_absolute():
+            candidate = Path(__file__).resolve().parents[3] / candidate
+        if not candidate.exists():
+            return {
+                "configured": True,
+                "ok": False,
+                "error": (
+                    f"service_account_file_missing: {sa_path} — the file does not exist on this host; "
+                    "either ship the service-account JSON with the deploy, or set "
+                    "FIREBASE_PROJECT_ID / FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY instead"
+                ),
+            }
+
     try:
         client = _firebase_client()
         if client is None:
-            return {"configured": True, "ok": False, "error": "client_init_failed"}
+            # The real reason, recorded by _firebase_client — a bad
+            # key, a wrong project, a network failure — instead of
+            # the bare "client_init_failed" that told nobody anything.
+            detail = _FIREBASE_LAST_ERROR or "unknown — see Render logs for 'warning: firestore unavailable'"
+            return {"configured": True, "ok": False, "error": f"client_init_failed: {detail}"}
         # Lightweight connectivity probe: reading an empty collection succeeds
         # quickly when credentials + network are valid.
         list(client.collection("__health__").limit(1).stream())
@@ -620,9 +674,31 @@ def storage_status() -> dict[str, Any]:
     """
     health = firestore_health()
     durable = bool(health.get("ok"))
+    if durable:
+        detail = "Firestore is connected — chats and notes sync across devices."
+        what_happens = ""
+    else:
+        # Name the backend that is down AND the consequence, in one
+        # sentence the sidebar can quote verbatim: the old warning
+        # said only "cloud sync is unavailable", which never said
+        # which cloud, why, or what survives. The on-disk file is
+        # wiped by Render on every restart/redeploy — that is the
+        # "chats disappear" mechanism, and the user deserves to know.
+        reason = str(health.get("error") or "unknown")
+        detail = (
+            f"Firestore is down ({reason}) — chats and notes save only "
+            "to the engine's on-disk file for now."
+        )
+        what_happens = (
+            "Chats saved in this period survive reloads, but Render wipes that file on every "
+            "restart/redeploy, so they will not appear on your other devices and can be lost. "
+            "They will sync again once Firestore is fixed — fixing it deletes nothing."
+        )
     return {
         "backend": "firestore" if durable else "local_file",
         "durable": durable,
+        "detail": detail,
+        "what_happens": what_happens,
         "firestore": health,
         "local_file": {
             "path": "backend/data/chat_store.json",

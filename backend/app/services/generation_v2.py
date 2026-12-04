@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timezone, timedelta
 from typing import Any, Generator
 
-from app.services.models import generate_stream, generate_sync
+from app.services.models import format_model_error, generate_stream, generate_sync
 
 # ── Prompts ──────────────────────────────────────────────────────
 
@@ -367,7 +367,9 @@ def _fallback_answer(
     # answer from these sources, it returns "" and we fall through to
     # the honest fallback below — never paste raw fragments.
     if sources:
-        synthesised = _answer_from_sources_improved(query, sources, target_language)
+        synthesised = _answer_from_sources_improved(
+            query, sources, target_language, model_error=format_model_error()
+        )
         if synthesised:
             return synthesised
 
@@ -391,7 +393,21 @@ def _fallback_answer(
     )
     query = re.sub(r"\s+", " ", query).strip()
     web_sources: list[dict[str, Any]] = []
-    _needs_web, _ = should_search_web(query)
+    # A question about an attached document never searches the web:
+    # the file grounds the answer, and a search on the question can
+    # only return strangers' profiles or random snippets about the
+    # words in it (the live quiz-PDF failure). The doc is visible in
+    # the sources we already have — a URL-less "Attached document"
+    # entry — so pass that through as has_pdf.
+    _has_doc = any(
+        str(s.get("title") or "") == "Attached document"
+        or (
+            not str(s.get("url") or "").strip()
+            and str(s.get("source_type") or "") == "knowledge"
+        )
+        for s in (sources or [])
+    )
+    _needs_web, _ = should_search_web(query, has_pdf=_has_doc)
     if _needs_web:
         try:
             from .retrieval_v2 import retrieve_sources
@@ -400,24 +416,33 @@ def _fallback_answer(
         except Exception:
             web_sources = []
     if web_sources:
-        synthesised = _answer_from_sources_improved(query, web_sources, target_language)
+        synthesised = _answer_from_sources_improved(
+            query, web_sources, target_language, model_error=format_model_error()
+        )
         if synthesised:
             return synthesised
 
     # PRIORITY 3: honest fallback — never invent an answer, never echo
     # the question back as a heading. One short sentence plus what
-    # would help.
+    # would help. Round 4.2: when a model call actually failed, name
+    # the provider and the real error — "the model wasn't available"
+    # is false when Groq is up but the call was starved or
+    # rate-limited.
+    _model_err = format_model_error()
+    _model_err_line = f"\n\nModel failure: {_model_err}" if _model_err else ""
     if target_language == "hinglish":
         return (
             "Main iska verified answer abhi nahi de sakta — the model wasn't available "
             "aur reliable sources nahi mile.\n\n"
             "Kya madad karega: ek working model key, ya question ko exact topic ke saath dobara likhna."
+            + _model_err_line
         )
 
     return (
         "I couldn't verify an answer for this right now — the model wasn't available "
         "and I found no reliable sources.\n\n"
         "What would help: a working model key, or rephrasing with the exact topic."
+        + _model_err_line
     )
 
 
@@ -642,6 +667,13 @@ def _followup_depth_answer(context: str, target_language: str) -> str:
     quotes fragments or social-profile pages.
     """
     if any(m in (context or "").lower() for m in _HONEST_FALLBACK_MARKERS):
+        return ""
+    # Never add web depth to a document-grounded answer: the previous
+    # answer cites the document itself ("(p. N)" page citations are
+    # the document summariser's signature), so its topic terms come
+    # from the file — web sentences about those terms would be
+    # off-topic content injected into a document conversation.
+    if re.search(r"\(p\. \d+", context or ""):
         return ""
     from .credon_brain import (
         _complete_sentences,

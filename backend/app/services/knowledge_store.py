@@ -24,6 +24,7 @@ except Exception:
     psycopg = None  # type: ignore[assignment]
     dict_row = None  # type: ignore[assignment]
 
+from app.services.chat_store import _clean_private_key
 from app.services.models import generate_embedding
 
 _STORE_LOCK = Lock()
@@ -46,16 +47,63 @@ def _postgres_ready() -> bool:
     return bool(psycopg is not None and _postgres_dsn())
 
 
+def _supabase_dsn_host(dsn: str) -> str:
+    """Hostname of a Postgres DSN, or "" when it has none/unparseable."""
+    try:
+        from urllib.parse import urlparse
+
+        return (urlparse(dsn).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+# Exact fix for the direct-host failure (round 4.2, live 3 Dec 2026):
+# Supabase's direct `db.<ref>.supabase.co` host is IPv6-only and does
+# not resolve from Render, so every Postgres attempt fails at DNS.
+# The region is NOT derivable from the project ref, so code cannot
+# rewrite the URL itself — a human must copy the pooler string from
+# the Supabase dashboard. This text is the instruction, surfaced in
+# /health/providers and /status so nobody has to guess it.
+_SUPABASE_POOLER_FIX = (
+    "In Render → credon-ai-backend → Environment, replace SUPABASE_DB_URL with the "
+    "Transaction pooler connection string from Supabase Dashboard → Settings → Database "
+    "(host 'aws-0-<region>.pooler.supabase.com', user 'postgres.<project-ref>', port 6543), "
+    "then redeploy. Or set KNOWLEDGE_STORE_BACKEND=firestore to skip Postgres entirely."
+)
+
+
+def _is_direct_supabase_host(host: str) -> bool:
+    return host.startswith("db.") and host.endswith(".supabase.co")
+
+
 def postgres_health() -> dict[str, Any]:
     """Return Supabase/Postgres readiness without raising.
 
     Checks the configured DSN, pgvector extension, and the knowledge_chunks table
     used by Credon's retrieval store.
     """
-    if psycopg is None:
-        return {"configured": False, "ok": False, "error": "psycopg_not_installed"}
     if not _postgres_dsn():
         return {"configured": False, "ok": False, "error": "missing_SUPABASE_DB_URL"}
+    # Fail fast with the fix, before any connect attempt: the direct
+    # host never resolves from this host, so connecting would only
+    # reproduce the same DNS error — and this branch is deterministic
+    # offline (no network, no driver call), which is what the tests pin.
+    # It runs before the psycopg check on purpose: a bad DSN is the
+    # more useful diagnosis, and the check needs no driver at all.
+    _host = _supabase_dsn_host(_postgres_dsn())
+    if _is_direct_supabase_host(_host):
+        return {
+            "configured": True,
+            "ok": False,
+            "error": (
+                f"failed to resolve host '{_host}': the direct 'db.<ref>.supabase.co' host "
+                "is IPv6-only and not resolvable from this host."
+            ),
+            "fix": _SUPABASE_POOLER_FIX,
+            "needs_env_change": True,
+        }
+    if psycopg is None:
+        return {"configured": False, "ok": False, "error": "psycopg_not_installed"}
     try:
         pg = cast(Any, psycopg)
         with pg.connect(_postgres_dsn(), connect_timeout=5) as conn:
@@ -75,6 +123,8 @@ def postgres_health() -> dict[str, Any]:
     except Exception as exc:
         message = str(exc)
         hint = ""
+        fix = ""
+        needs_env_change = False
         if "Name or service not known" in message or "could not translate host" in message:
             hint = (
                 " — the direct 'db.<ref>.supabase.co' host is IPv6-only and not resolvable from "
@@ -82,7 +132,13 @@ def postgres_health() -> dict[str, Any]:
                 "(host 'aws-0-<region>.pooler.supabase.com', user 'postgres.<project-ref>', "
                 "port 6543) in SUPABASE_DB_URL, or set KNOWLEDGE_STORE_BACKEND=firestore to skip Postgres."
             )
-        return {"configured": True, "ok": False, "error": message + hint}
+            fix = _SUPABASE_POOLER_FIX
+            needs_env_change = True
+        result: dict[str, Any] = {"configured": True, "ok": False, "error": message + hint}
+        if fix:
+            result["fix"] = fix
+            result["needs_env_change"] = needs_env_change
+        return result
 
 def _embedding_literal(embedding: list[float]) -> str:
     # pgvector text literal format: [0.1,0.2,...]
@@ -373,7 +429,10 @@ def _firebase_client() -> Any | None:
                         {
                             "type": "service_account",
                             "project_id": project_id,
-                            "private_key": private_key.replace("\\n", "\n"),
+                            # Same cleaning as chat_store: a key pasted
+                            # into Render with surrounding quotes and/or
+                            # literal \n sequences is unusable otherwise.
+                            "private_key": _clean_private_key(private_key),
                             "client_email": client_email,
                             "token_uri": "https://oauth2.googleapis.com/token",
                         }
