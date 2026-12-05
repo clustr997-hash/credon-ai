@@ -316,6 +316,10 @@ else:
     # capability 8.0 or higher" on the T4 (sm75). Derive the flags from the
     # BNB config so they can never drift from the model dtype again; print
     # them so the log shows them.
+    # NOTE (Version 5): this guard checks the REQUESTED dtype only. TRL 1.19
+    # re-casts the adapters to bf16 inside SFTTrainer.__init__ (see the V6
+    # fix below) -- the flags alone do not guarantee the grads' dtype. The
+    # post-trainer assert is what actually protects the run.
     _COMPUTE_DTYPE = BNB.bnb_4bit_compute_dtype
     _USE_BF16 = _COMPUTE_DTYPE == torch.bfloat16
     _USE_FP16 = _COMPUTE_DTYPE == torch.float16
@@ -361,6 +365,32 @@ else:
             gradient_checkpointing=True,
             gradient_checkpointing_kwargs={"use_reentrant": False},
         ),
+    )
+    # V6 FIX (Version 5 lesson -- root cause found, reproduced on CPU with the
+    # pinned stack): TRL 1.19's SFTTrainer SILENTLY casts every trainable
+    # adapter param to bf16 for quantized models (trl/trainer/sft_trainer.py:
+    # "When using QLoRA, the PEFT adapter weights are converted to bf16"),
+    # IGNORING the fp16 flags above and the fp16 model load. With fp16=True,
+    # Accelerate creates a GradScaler -- and GradScaler cannot unscale bf16
+    # gradients, so Version 5 died on the first step with the same error as
+    # Version 3 even though every marker in the editor was correct. The AMP
+    # guard above only checked the REQUESTED compute dtype (the BNB config),
+    # not the RESULT -- that is the hole. Fix: re-cast the trainable params
+    # back to the AMP target dtype AFTER the trainer is created (the optimizer
+    # is built inside trainer.train(), so it sees the corrected dtypes), then
+    # VERIFY the real dtypes instead of trusting the config. On a T4 the
+    # target is fp16; on Ampere+ it is bf16, where the cast is a no-op and
+    # no scaler exists anyway.
+    _ADAPTER_DTYPE = torch.float16 if _USE_FP16 else torch.bfloat16
+    _pre_cast_dtypes = sorted({str(p.dtype) for p in trainer.model.parameters() if p.requires_grad})
+    for _name, _param in trainer.model.named_parameters():
+        if _param.requires_grad:
+            _param.data = _param.data.to(_ADAPTER_DTYPE)
+    _trainable_dtypes = sorted({str(p.dtype) for p in trainer.model.parameters() if p.requires_grad})
+    print(f"Adapter dtype: TRL cast trainable params to {_pre_cast_dtypes}; re-cast to {_trainable_dtypes} (target {_ADAPTER_DTYPE})")
+    assert _trainable_dtypes == [str(_ADAPTER_DTYPE)], (
+        f"Trainable params are {_trainable_dtypes}, expected [{_ADAPTER_DTYPE}] -- "
+        "GradScaler would fail on bf16 grads. Check TRL's adapter cast."
     )
     print(f"Training: {len(rows)} examples, {NUM_EPOCHS} epochs, effective batch 8 (1 x 8), lr {LEARNING_RATE} cosine, warmup 10 steps")
     print(f"Checkpoints: every {SAVE_STEPS} steps into {OUT_DIR}/checkpoint-* (keep last {SAVE_TOTAL_LIMIT}); resume with RESUME_FROM_CHECKPOINT.")
